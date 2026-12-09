@@ -42,6 +42,17 @@ pub const TWIG: u8 = 22;
 /// all up close, where the leaves themselves are drawn in and around it, and
 /// half see-through from further off, so the twigs inside still show.
 pub const SHADE: u8 = 23;
+/// Birch: its white bark, the thin dark twigs that carry its leaves, and
+/// the hanging mass of leaves round them (as `TWIG` and `SHADE` are to the oak).
+pub const BIRCH: u8 = 24;
+pub const BIRCH_TWIG: u8 = 25;
+pub const BIRCH_SHADE: u8 = 26;
+/// The foliage masses of the camphor, the pine and the fir (as `SHADE` is
+/// the oak's), and the pine's red bark.
+pub const CAMPHOR_SHADE: u8 = 27;
+pub const PINE_SHADE: u8 = 28;
+pub const FIR_SHADE: u8 = 29;
+pub const PINE_BARK: u8 = 30;
 
 /// Materials that keep flat faces and sharp edges when meshed.
 pub fn is_hard(m: u8) -> bool {
@@ -410,6 +421,10 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
 
 // ------------------------------------------------------------------- caves ---
 
+/// The cave system is switched off for now (to be reworked): no tunnels or
+/// caverns are carved, and nothing is spent looking for them.
+pub const CAVES: bool = false;
+
 /// Raw cave noises (a, b, c). Tunnels are where a and b are both near zero;
 /// caverns where c is high.
 #[inline]
@@ -574,10 +589,14 @@ impl Prim {
     /// hanging underneath, not smooth eggs. `r` >= 2 adds leaf-sized detail.
     fn rough(&self, x: f32, z: f32) -> (f32, f32, f32) {
         // (`r` = 3 is the body of a big crown: lumps the size of a bough's foliage.)
-        let lobe = if self.r == 4.0 { ((self.h.x.min(self.h.z) * 0.55) as i32).max(8) } else if self.r >= 3.0 { 150 } else { ((self.h.x.min(self.h.z) * 0.8) as i32).max(8) };
+        let lobe = if self.r >= 4.0 { ((self.h.x.min(self.h.z) * 0.55) as i32).max(8) } else if self.r >= 3.0 { 150 } else { ((self.h.x.min(self.h.z) * 0.8) as i32).max(8) };
         // Each clump gets its own stretch of the noise.
         let (qx, qz) = ((x + self.c.y * 3.7) as i32, (z - self.c.y * 2.3) as i32);
         let n = noise3ch(qx, qz, lobe, SEED ^ 0x10B0);
+        if self.r == 5.0 {
+            // A birch's hanging foliage: narrow, ragged underneath.
+            return ((1.0 + 0.34 * n[0]).clamp(0.6, ROUGH_REACH), (0.85 + 0.30 * n[1]).clamp(0.5, ROUGH_REACH), (1.0 + 0.50 * n[2]).clamp(0.45, ROUGH_REACH));
+        }
         if self.r == 4.0 {
             // The mass of leaves round a spray of twigs: lumpy, domed on
             // top, and cut short underneath.

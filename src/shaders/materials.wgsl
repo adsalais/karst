@@ -45,6 +45,13 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
         }
         case 12u: { c = vec3<f32>(0.50, 0.47, 0.42); }                                        // pebble
         case 13u, 22u: { c = vec3<f32>(0.285, 0.245, 0.20); }                                        // bark
+        case 24u: { c = vec3<f32>(0.80, 0.79, 0.74); }                                        // birch bark
+        case 25u: { c = vec3<f32>(0.15, 0.105, 0.085); }                                      // birch twig
+        case 26u: { c = mix(vec3<f32>(0.07, 0.21, 0.06), vec3<f32>(0.17, 0.31, 0.06), 0.35 + 0.3 * r2); }  // birch leaves
+        case 27u: { c = mix(vec3<f32>(0.05, 0.19, 0.06), vec3<f32>(0.13, 0.28, 0.055), 0.35 + 0.3 * r2); }  // camphor leaves
+        case 28u: { c = mix(vec3<f32>(0.045, 0.15, 0.06), vec3<f32>(0.09, 0.20, 0.07), 0.35 + 0.3 * r2); }  // pine needles
+        case 29u: { c = mix(vec3<f32>(0.03, 0.12, 0.075), vec3<f32>(0.06, 0.17, 0.09), 0.35 + 0.3 * r2); }  // fir needles
+        case 30u: { c = vec3<f32>(0.30, 0.185, 0.125); }                                       // pine bark
         case 14u, 23u: { c = mix(vec3<f32>(0.035, 0.15, 0.065), vec3<f32>(0.10, 0.23, 0.055), 0.35 + 0.3 * r2); }  // leaves
         case 15u: { c = mix(vec3<f32>(0.03, 0.12, 0.075), vec3<f32>(0.06, 0.17, 0.09), 0.35 + 0.3 * r2); }  // needles
         case 16u: { c = vec3<f32>(0.70, 0.65, 0.54); }                                        // stone wall
@@ -291,6 +298,19 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
         let hue = vnoise(base, local, 1024) - 0.5 + 0.5 * (vnoise(base, local, 256) - 0.5);
         c *= mix(vec3<f32>(0.80, 0.96, 1.12), vec3<f32>(1.28, 1.10, 0.72), clamp(0.5 + hue * 1.6, 0.0, 1.0));
         return c * (1.0 + fine * 0.30 * fade + mid * 0.20);
+    } else if (m == 24u) {
+        // Birch bark: chalk white in faint bands, with short dark dashes
+        // across the trunk and rough black patches.
+        c *= 0.90 + 0.20 * vnoise(base, local * vec3<f32>(0.3, 1.6, 0.3), 32);
+        let dash = smoothstep(0.61, 0.64, vnoise(base, local * vec3<f32>(0.5, 3.2, 0.5), 8));
+        let scab = smoothstep(0.62, 0.66, 0.7 * vnoise(base, local * vec3<f32>(1.0, 0.4, 1.0), 40) + 0.3 * vnoise(base, local, 9));
+        c = mix(c, vec3<f32>(0.06, 0.055, 0.05), max(dash * 0.9, scab));
+        return c * (1.0 + fine * 0.15 * fade);
+    } else if (m == 30u) {
+        // Pine bark: reddish plates with dark cracks between them.
+        c *= 0.72 + 0.56 * vnoise(base, local * vec3<f32>(1.0, 0.3, 1.0), 11);
+        let crack = abs(vnoise(base, local * vec3<f32>(1.0, 0.35, 1.0), 13) - 0.5);
+        c *= 1.0 - 0.6 * (1.0 - smoothstep(0.0, 0.05, crack)) * fade;
     } else if (m == 13u || m == 22u) {
         // Bark: vertical streaks.
         c *= 0.75 + 0.5 * vnoise(base, local * vec3<f32>(1.0, 0.12, 1.0), 4);
@@ -309,7 +329,8 @@ fn bumped(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) -> vec3
         case 3u, 4u, 12u: { k = 0.5; scale = 16; }  // rock
         case 20u: { k = 0.7; scale = 4; }           // leaf litter
         case 14u, 15u: { k = 1.1; scale = 16; }     // foliage
-        case 13u, 22u: { k = 0.7; scale = 4; }           // bark
+        case 13u, 22u, 30u: { k = 0.7; scale = 4; }      // bark
+        case 24u: { k = 0.3; scale = 4; }           // birch bark: smooth
         case 18u: { k = 0.35; scale = 8; }          // roof
         case 16u, 9u: { k = 0.45; scale = 4; }      // masonry
         case 17u: { k = 0.3; scale = 4; }           // planks
@@ -369,7 +390,7 @@ fn recipe(m: u32, n: vec3<f32>) -> Recipe {
         case 20u: { r = Recipe(2u, vec3<i32>(36), 180, 1.3, 0.45, 0.35, 0.0); }              // leaf litter
         case 5u: { r = Recipe(2u, vec3<i32>(14), 126, 0.7, 0.22, 0.10, 0.2); }               // sand
         case 6u: { r = Recipe(2u, vec3<i32>(20), 160, 0.5, 0.08, 0.0, 0.5); }                // snow
-        case 13u, 22u: { r = Recipe(3u, vec3<i32>(34, 272, 34), 0, 3.6, 0.80, 0.60, 0.2); }       // bark: furrows run up the trunk
+        case 13u, 22u, 30u: { r = Recipe(3u, vec3<i32>(34, 272, 34), 0, 3.6, 0.80, 0.60, 0.2); }       // bark: furrows run up the trunk
         case 17u: {                                                                          // planks: grain runs along them
             r = Recipe(3u, vec3<i32>(26, 208, 26), 0, 0.9, 0.38, 0.25, 0.4);
             if (abs(n.y) > 0.7) { r.tiles = vec3<i32>(26, 26, 208); }

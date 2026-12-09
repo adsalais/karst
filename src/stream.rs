@@ -15,6 +15,7 @@
 //! * For drawing, a coarse chunk is replaced by its 64 finer chunks only once
 //!   all of them are ready, so there is never a hole while loading.
 
+use crate::occlusion::Occluders;
 use crate::chunk::{self, ChunkData, Node, Op, LEAF_FLAG};
 use crate::edits::OpLog;
 use crate::gpu::{Draw, Renderer, RingU};
@@ -161,7 +162,9 @@ fn worker(shared: Arc<Shared>, ops: Arc<RwLock<OpLog>>, tx: Sender<JobResult>) {
             let lo = IVec3::new((job.cx * CHUNK - 1) * s, i32::MIN / 2, (job.cz * CHUNK - 1) * s);
             let hi = IVec3::new((job.cx * CHUNK + CHUNK + 1) * s, i32::MAX / 2, (job.cz * CHUNK + CHUNK + 1) * s);
             let my_ops = ops.read().unwrap().query(lo, hi);
+            let t0 = std::time::Instant::now();
             let tile = t::column_tile(job.level, job.cx, job.cz);
+            chunk::STAGE_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, Atomic::Relaxed);
             job.items
                 .iter()
                 .map(|&(cy, ver)| (cy, ver, chunk::chunk_gen(job.level, IVec3::new(job.cx, cy, job.cz), &tile, &my_ops, job.mesh, job.detail)))
@@ -861,7 +864,11 @@ impl Streamer {
     /// its hand-over distance, and the coarser ring's chunks from where the
     /// fade begins. A fine chunk is only used once its whole 4x4x4 group has
     /// loaded; until then the coarser chunk is drawn in full.
-    pub fn draw_list(&self, view: &View, out: &mut Vec<Draw>) {
+    ///
+    /// With `occluders`, chunks hidden behind nearer things a frame or two
+    /// ago are left out too (see occlusion.rs). Returns how many.
+    pub fn draw_list(&self, view: &View, out: &mut Vec<Draw>, occluders: Option<&Occluders>) -> usize {
+        let mut hidden = 0;
         let View { pos: cam, fwd, right, up, tan_x, tan_y } = *view;
         out.clear();
         let mut found: Vec<(f32, Draw)> = Vec::new();
@@ -907,6 +914,17 @@ impl Streamer {
                 if z < -radius || centre.dot(right).abs() - z * tan_x > radius * sec_x || centre.dot(up).abs() - z * tan_y > radius * sec_y {
                     continue;
                 }
+                // Not the chunks around the camera: they are what hides the rest.
+                if let Some(o) = occluders
+                    && nearest > size as f32
+                {
+                    let pad = 4.0 * s + 60.0;
+                    let lo = c.as_dvec3() * size;
+                    if o.hides(lo - pad, lo + size + pad, cam) {
+                        hidden += 1;
+                        continue;
+                    }
+                }
                 found.push((z, Draw { first_index: ia.0, index_count: slot.idx_count, one_sided: slot.one_sided, base_vertex: va.0 as i32, instance: i as u32 }));
             }
         }
@@ -914,6 +932,7 @@ impl Streamer {
         // by the depth test before any shading work is spent on it.
         found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         out.extend(found.into_iter().map(|(_, d)| d));
+        hidden
     }
 }
 
