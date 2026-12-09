@@ -6,6 +6,48 @@
 // The display pass adds the result back. Stored after the readout text in
 // the work buffer: two sections of quarter-resolution pixels.
 
+// ------------------------------------------------------- auto-exposure ---
+// Like an eye or a camera: the exposure follows how bright the view is, so a
+// room lit by its windows or a moonlit night is not just black, and stepping
+// out into the sun is not just white. It only goes part of the way (night
+// stays darker than day) and it takes a moment, quicker toward dark-adapted
+// than a real eye but slow enough not to pump.
+const METER_KEY: f32 = 0.30;        // average brightness at which the exposure is left alone
+const METER_STRENGTH: f32 = 0.4;    // 0 = fixed exposure, 1 = every view ends up equally bright
+const METER_MIN: f32 = 0.5;
+const METER_MAX: f32 = 4.0;
+
+// Runs once per frame (only the first thread does anything): measures the
+// finished picture on a coarse grid and eases the exposure toward its goal.
+@compute @workgroup_size(8, 8)
+fn meter(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x != 0u || gid.y != 0u) {
+        return;
+    }
+    let cell = exposure_cell();
+    if (!feat(F_AUTO_EXPOSURE)) {
+        work[cell] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    // Average of the logarithm: a few very bright pixels (the sun) then
+    // count for little, as they do for the eye.
+    var sum = 0.0;
+    for (var j = 0u; j < 9u; j++) {
+        for (var k = 0u; k < 16u; k++) {
+            let p = vec2<u32>((2u * k + 1u) * params.width / 32u, (2u * j + 1u) * params.height / 18u);
+            sum += log(max(lum(work[image_base(0u) + p.y * params.width + p.x].rgb), 1e-4));
+        }
+    }
+    let goal = clamp(pow(METER_KEY / exp(sum / 144.0), METER_STRENGTH), METER_MIN, METER_MAX);
+    let old = work[cell];
+    var e = goal;
+    if (old.y > 0.5) {
+        // Getting used to the dark takes longer than to the light.
+        e = mix(old.x, goal, select(0.025, 0.06, goal < old.x));
+    }
+    work[cell] = vec4<f32>(e, 1.0, 0.0, 0.0);
+}
+
 fn bloom_dims() -> vec2<u32> {
     return vec2<u32>((params.width + 3u) / 4u, (params.height + 3u) / 4u);
 }
@@ -20,12 +62,11 @@ fn bloom_down(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= bd.x || gid.y >= bd.y) {
         return;
     }
-    let n_px = params.width * params.height;
     var sum = vec3<f32>(0.0);
     for (var k = 0u; k < 16u; k++) {
         let p = min(gid.xy * 4u + vec2<u32>(k & 3u, k >> 2u), vec2<u32>(params.width - 1u, params.height - 1u));
-        let a = work[2u * n_px + p.y * params.width + p.x];
-        let c = a.rgb / max(a.w, 1.0) * params.exposure;
+        let a = work[image_base(0u) + p.y * params.width + p.x];
+        let c = a.rgb / max(a.w, 1.0) * params.exposure * work[exposure_cell()].x;
         // Only what is brighter than white glows; one extreme pixel can't flood the screen.
         sum += min(max(c - vec3<f32>(1.3), vec3<f32>(0.0)), vec3<f32>(24.0));
     }

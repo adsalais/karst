@@ -75,6 +75,8 @@ fn lamp_vis(p: vec3<f32>, ring: u32, n: vec3<f32>, t_min: f32) -> f32 {
 //   lamp whether the lamp reaches the point. Like the sun's, its contribution
 //        is computed later at full resolution, so the relief of a lamp-lit
 //        wall is as crisp while walking as when standing still.
+const SHADOW_STEPS: u32 = 256u; // step limit of sun shadow rays
+
 struct Light {
     ind: vec3<f32>,
     vis: f32,
@@ -107,8 +109,12 @@ fn light_at(first: Surf) -> Light {
         if (gndl > 0.0 && sun_c.x > 0.0) {
             // Ignore voxels until the ray is `t_min` cells above the surface plane,
             // so the voxel staircase under a smooth slope doesn't shadow it.
-            let sh = trace(p, s.ring, sd, params.lod_secondary, 160u, min(s.t_min / max(gndl, 0.15), 10.0));
-            if (!sh.hit) {
+            // A ray that runs out of steps counts as blocked. Such rays are
+            // the long ones skimming the ground toward a low sun, and most of
+            // them are on their way into a hillside: counting them as clear
+            // let dawn light through the mountain the sun was still behind.
+            let sh = trace(p, s.ring, sd, params.lod_secondary, SHADOW_STEPS, min(s.t_min / max(gndl, 0.15), 10.0));
+            if (!sh.hit && !sh.spent) {
                 if (b == 0u) {
                     out.vis = 1.0;
                 } else {
@@ -127,7 +133,7 @@ fn light_at(first: Surf) -> Light {
             // light that will arrive *through* the leaves.
             let cell = params.rings[s.ring].cell;
             let sh = trace(s.pos + sd * (260.0 / cell), s.ring, sd, params.lod_secondary, 96u, 0.0);
-            if (!sh.hit) {
+            if (!sh.hit && !sh.spent) {
                 out.vis = -1.0;
             }
         }
@@ -136,32 +142,70 @@ fn light_at(first: Surf) -> Light {
         }
         if (b > 0u) {
             thr *= s.alb;
+            // Later bounces carry little light (most surfaces reflect a
+            // third or less). Follow only a share of those paths, the share
+            // being how much light is left, and count each followed path for
+            // all of them: the same light on average, for far fewer rays.
+            let keep = clamp(max(thr.x, max(thr.y, thr.z)), 0.1, 1.0);
+            if (rand() >= keep) {
+                break;
+            }
+            thr /= keep;
         }
         rd = cosine_dir(s.ns);
         if (dot(rd, s.n) < 0.02) {
             rd = normalize(rd + s.n * (0.04 - dot(rd, s.n)));
         }
-        s = surf_from_hit(trace(p, s.ring, rd, params.lod_secondary, 160u, min(s.t_min / max(dot(s.n, rd), 0.15), 10.0)));
+        let bounce = trace(p, s.ring, rd, params.lod_secondary, 160u, min(s.t_min / max(dot(s.n, rd), 0.15), 10.0));
+        if (bounce.spent) {
+            break;   // unknown, so no light from there (not the open sky's)
+        }
+        s = surf_from_hit(bounce);
     }
     return out;
 }
 
-// Fog that is thicker low down (valleys, over water) and thins with height.
+// The air between the eye and far things, as a landscape painter does it:
+// distance turns everything toward blue, first keeping its lights and darks
+// (blue hills, still with white snow), and only very far away fading into
+// the sky. Thicker low down (valleys, over water), thinner with height.
+const AIR_REACH: f32 = 260000.0;    // cm over which low air takes on most of the blue
+
 fn fogged(L: vec3<f32>, rd: vec3<f32>, dist_cm: f32) -> vec3<f32> {
     let cam_alt = -params.sun_dir.w;                       // camera height above the water line
     let mid_alt = max(cam_alt + 0.5 * rd.y * dist_cm, 0.0);
-    let density = 0.30 + 1.5 * exp(-mid_alt / 9000.0);
-    return mix(L, sky(rd, false), 1.0 - exp(-dist_cm / 700000.0 * density));
+    let depth = dist_cm / AIR_REACH * (0.35 + 1.0 * exp(-mid_alt / 12000.0));
+    // The air's own colour: the blue of the sky a third of the way up in
+    // that direction (so it follows the hour), deepened toward violet.
+    let flat = normalize(vec3<f32>(rd.x, 0.0, rd.z) + vec3<f32>(1e-5, 0.0, 0.0));
+    let blue = sky(normalize(flat + vec3<f32>(0.0, 0.45, 0.0)), false) * vec3<f32>(0.55, 0.66, 1.0);
+    let air = mix(blue, sky(rd, false), 1.0 - exp(-depth * 0.22));
+    return mix(air, L, exp(-depth));
 }
 
-fn pixel_dir(px: vec2<u32>, jitter: vec2<f32>) -> vec3<f32> {
+// Direction through point `at` of screen pixel `px` (0.5, 0.5 = its centre),
+// with the picture shifted by `shift` (clip units).
+fn screen_dir(px: vec2<u32>, at: vec2<f32>, shift: vec2<f32>) -> vec3<f32> {
     let res = vec2<f32>(f32(params.width), f32(params.height));
-    var uv = (vec2<f32>(px) + jitter) / res * 2.0 - 1.0;
+    var uv = (vec2<f32>(px) + at) / res * 2.0 - 1.0;
     uv.y = -uv.y;
+    uv -= shift;
     let tf = params.cam_fwd.w;
     return normalize(params.cam_fwd.xyz
         + params.cam_right.xyz * uv.x * tf * (res.x / res.y)
         + params.cam_up.xyz * uv.y * tf);
+}
+
+// The direction the mesh pass actually drew a pixel along. For anti-aliasing
+// the mesh is drawn shifted by a different fraction of a pixel every frame;
+// this takes that shift into account.
+fn pixel_dir(px: vec2<u32>, jitter: vec2<f32>) -> vec3<f32> {
+    return screen_dir(px, jitter, vec2<f32>(params.cam_right.w, params.cam_up.w));
+}
+
+// The direction through the exact centre of a pixel, whatever this frame's shift.
+fn centre_dir(px: vec2<u32>) -> vec3<f32> {
+    return screen_dir(px, vec2<f32>(0.5), vec2<f32>(0.0));
 }
 
 // ---------------------------------------------------------------- water ---
@@ -216,6 +260,11 @@ fn mirror(p: vec3<f32>, ring: u32, rr: vec3<f32>, t_min: f32, sky_detail: bool) 
     return fogged(lit, rr, h.dist);
 }
 
+// How far (in lighting pixels) the water's mirror rays are spread around
+// their pixel: a soft-edged spot about three pixels across.
+const MIRROR_SPREAD: f32 = 1.5;
+const MIRROR_SPREAD_STILL: f32 = 2.5;
+
 // What the water mirrors along camera ray `rd` at distance `t`.
 fn water_reflection(rd: vec3<f32>, t: f32) -> vec3<f32> {
     let r = params.rings[0];
@@ -236,9 +285,13 @@ fn is_glossy(mat: u32, above_water: f32) -> bool {
 
 // --------------------------------------------------------- sun shafts ---
 
-// Fraction of the first 60 m of the camera ray that is in sunlight: four
-// shadow rays at jittered points along it. Where trees or walls block the
-// sun, the mist along the ray stays dark; the gaps show as shafts of light.
+// Fraction of the first 60 m of the camera ray that is in sunlight: shadow
+// rays at jittered points along it. Where trees or walls block the sun, the
+// mist along the ray stays dark; the gaps show as shafts of light.
+// Mist has no edges: the result is averaged over frames and over
+// neighbouring pixels, so a single ray per pixel is enough.
+const SHAFT_RAYS: i32 = 1;
+
 fn sun_shafts(rd: vec3<f32>, dist: f32) -> f32 {
     if (sun_color().x <= 0.0) {
         return 0.0;
@@ -247,12 +300,12 @@ fn sun_shafts(rd: vec3<f32>, dist: f32) -> f32 {
     let r = params.rings[0];
     let j = rand();
     var lit = 0.0;
-    for (var k = 0; k < 4; k++) {
-        let t = range * (f32(k) + j) / 4.0;
+    for (var k = 0; k < SHAFT_RAYS; k++) {
+        let t = range * (f32(k) + j) / f32(SHAFT_RAYS);
         let h = trace(r.cam + rd * (t / r.cell), 0u, params.sun_dir.xyz, params.lod_secondary * 2.0, 96u, 0.0);
-        lit += select(1.0, 0.0, h.hit);
+        lit += select(1.0, 0.0, h.hit || h.spent);
     }
-    return lit / 4.0;
+    return lit / f32(SHAFT_RAYS);
 }
 
 // ------------------------------------------------- pass 1: trace + reuse ---
@@ -354,12 +407,21 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ld = light_dims();
-    if (gid.x >= ld.x || gid.y >= ld.y) {
+    // Which lighting pixel this thread works on. Threads are not laid out
+    // like the picture: the pixels that share a turn (see "settled pixels"
+    // below) are put side by side, in four vertical bands. The GPU runs
+    // neighbouring threads in lockstep, so a thread that skips its pixel only
+    // saves time if its neighbours skip theirs too. With turns scattered
+    // pixel by pixel, skipping three pixels in four saved almost nothing.
+    let band_w = (ld.x + 3u) / 4u;
+    let turn = gid.x / band_w;
+    let lp = vec2<u32>((gid.x % band_w) * 4u + ((turn + 2u * gid.y) & 3u), gid.y);
+    if (turn > 3u || lp.x >= ld.x || lp.y >= ld.y) {
         return;
     }
-    rng = pcg(gid.x + pcg(gid.y + pcg(params.frame)));
-    let i = (gid.y * ld.x + gid.x) * HS;
-    let fpx = light_sample_px(gid.xy);      // the screen pixel this lighting pixel samples this frame
+    rng = pcg(lp.x + pcg(lp.y + pcg(params.frame)));
+    let i = (lp.y * ld.x + lp.x) * HS;
+    let fpx = light_sample_px(lp);      // the screen pixel this lighting pixel samples this frame
     let lsf = f32(light_scale());
 
     // The visible surface: from the rasterized mesh, or from a voxel camera ray.
@@ -433,7 +495,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var h: Reuse;
     h.ok = false;
     if (s.ok && max_history > 0.0) {
-        h = reuse_history(gid.xy, rel, s.n, dist, blade_slack);
+        h = reuse_history(lp, rel, s.n, dist, blade_slack);
     }
     let tw = water_t(rd, dist);
 
@@ -447,7 +509,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ones and keep every sample they can get.
     let clear_cut = abs(abs(h.L.w) - 0.5) > 0.4 && abs(h.lamp - 0.5) > 0.4;
     let settled = feat(F_SKIP) && h.ok && !mirrors && max_history > 8.0 && h.count >= SETTLED && h.busy <= 0.0 && h.near <= 0.0 && clear_cut;
-    if (settled && ((gid.x + gid.y * 2u + params.frame) % SKIP_PERIOD) != 0u) {
+    if (settled && ((lp.x + lp.y * 2u + params.frame) % SKIP_PERIOD) != 0u) {
         hist_cur[i] = h.L;
         hist_cur[i + 1u] = vec4<f32>(rel, dist);
         hist_cur[i + 2u] = vec4<f32>(s.n, f32(info));
@@ -460,7 +522,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var refl = vec3<f32>(0.0);
     mirror_depth = 0.0;
     if (tw > 0.0) {
-        refl = min(water_reflection(rd, tw), vec3<f32>(60.0));
+        // The mirror ray goes through a random point of the patch of screen
+        // this lighting pixel stands for, a new one every frame, moving or
+        // not. The mirrored voxels are full of detail smaller than a pixel;
+        // a ray through the same point every frame (as it was while standing
+        // still) picks out a speckle of it, which the ripples then make
+        // sparkle. Averaged over frames, random points give the smooth image
+        // that used to appear only while walking.
+        let spread = (vec2<f32>(rand(), rand()) + vec2<f32>(rand(), rand()) - 1.0) * select(MIRROR_SPREAD, MIRROR_SPREAD_STILL, camera_still());
+        var rdw = pixel_dir(lp * light_scale(), (vec2<f32>(0.5) + spread) * lsf);
+        var twj = water_t(rdw, -1.0);
+        if (params.mode == 1u || twj <= 0.0) {
+            rdw = rd;
+            twj = tw;
+        }
+        refl = min(water_reflection(rdw, twj), vec3<f32>(60.0));
     }
 
     else if (s.ok && feat(F_REFLECT) && is_glossy(info & 0xffu, rel.y - params.sun_dir.w)) {
@@ -489,7 +565,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ndc = vec2<f32>(dot(params.prev_right.xyz, q) / (res.x / res.y * t * w), dot(params.prev_up.xyz, q) / (t * w));
             var fp = (vec2<f32>((ndc.x * 0.5 + 0.5) * res.x, (0.5 - ndc.y * 0.5) * res.y) - 0.5 - vec2<f32>(sample_off_prev())) / lsf;
             if (camera_still()) {
-                fp = vec2<f32>(gid.xy); // nothing moved: this pixel's own history, untouched
+                fp = vec2<f32>(lp); // nothing moved: this pixel's own history, untouched
             }
             let base = floor(fp);
             let f = fp - base;
@@ -509,10 +585,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             if (wsum > 0.0) {
-                // The flat mirror image has no noise to average away, only
-                // jagged edges. While the camera moves a short memory is
-                // enough for those, and it blurs far less.
-                refl = mix(sum / wsum, refl, select(0.35, 0.08, camera_still()));
+                // How much the new sample counts: about a seventh while
+                // the camera moves (enough memory to calm the image, short
+                // enough not to smear it), less and less while standing
+                // still, more right after the scene or the light changed.
+                // One rule for both, so stopping and starting do not show.
+                refl = mix(sum / wsum, refl, clamp(4.8 / params.cam_delta.w, 0.03, 1.0));
             }
         }
     }

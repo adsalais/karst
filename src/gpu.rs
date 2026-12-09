@@ -88,6 +88,9 @@ fn shader(parts: &[&str]) -> String {
 pub struct Draw {
     pub first_index: u32,
     pub index_count: u32,
+    /// The first `one_sided` of those indices are triangles that only show
+    /// their outer face; the rest show both (see `ChunkMesh`).
+    pub one_sided: u32,
     pub base_vertex: i32,
     /// Slot index: selects the chunk's entry in the instance buffer.
     pub instance: u32,
@@ -99,6 +102,9 @@ pub const OVERLAY_CHARS: usize = 160;
 const GPOS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const GNRM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Which side of a one-sided triangle is dropped. The mesher winds triangles
+/// counter-clockwise seen from outside; see `ChunkMesh`.
+const CULL_FACE: Option<wgpu::Face> = Some(wgpu::Face::Back);
 
 /// Measures how long the GPU spends in each pass (where the GPU supports it).
 struct GpuTimer {
@@ -122,9 +128,11 @@ struct GBuffer {
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    /// main, atrous0..3 (lighting resolution), composite (full), bloom passes (quarter)
+    /// main, atrous0..3 (lighting resolution), composite and taa (full), exposure meter and bloom passes (quarter)
     compute_pipelines: Vec<wgpu::ComputePipeline>,
     compute_bgl: wgpu::BindGroupLayout,
+    /// The repeating 3D texture of fine rock detail, and how it is sampled.
+    detail: (wgpu::TextureView, wgpu::Sampler),
     /// Two bind groups: the history buffers swap roles every frame.
     compute_bg: [wgpu::BindGroup; 2],
     parity: std::cell::Cell<usize>,
@@ -142,7 +150,10 @@ pub struct Renderer {
     /// call. None if the GPU cannot do that (or VOXEL_NO_BATCH is set): then
     /// each chunk is its own draw call.
     indirect_buf: Option<wgpu::Buffer>,
-    mesh_pipeline: wgpu::RenderPipeline,
+    /// Two versions of the mesh pipeline: one that drops triangles facing
+    /// away from the camera (solid ground, rock, walls), one that draws both
+    /// sides (tree crowns, skirts, blades, leaves).
+    mesh_pipeline: [wgpu::RenderPipeline; 2],
     mesh_bg: wgpu::BindGroup,
     gbuffer: GBuffer,
     max_pool_bytes: u64,
@@ -267,6 +278,22 @@ impl Renderer {
                 texture_entry(7),
                 storage_entry(8, cs, true),
                 storage_entry(9, cs, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: cs,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: cs,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -278,7 +305,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&compute_bgl)],
             immediate_size: 0,
         });
-        let compute_pipelines = ["main", "atrous0", "atrous1", "atrous2", "atrous3", "composite", "bloom_down", "bloom_h", "bloom_v", "bloom_h", "bloom_v"]
+        let compute_pipelines = ["main", "atrous0", "atrous1", "atrous2", "atrous3", "composite", "taa", "meter", "bloom_down", "bloom_h", "bloom_v", "bloom_h", "bloom_v"]
             .into_iter()
             .map(|entry| {
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -307,11 +334,13 @@ impl Renderer {
         let inst_buf = buffer("chunk instances", slots as u64 * 16, wgpu::BufferUsages::VERTEX | dst);
         let batch = device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) && std::env::var_os("VOXEL_NO_BATCH").is_none();
         println!("chunk draws: {}", if batch { "batched into one call" } else { "one call per chunk" });
-        let indirect_buf = batch.then(|| buffer("chunk draws", slots as u64 * 20, wgpu::BufferUsages::INDIRECT | dst));
+        // Room for two draws per chunk: its one-sided and its two-sided triangles.
+        let indirect_buf = batch.then(|| buffer("chunk draws", slots as u64 * 40, wgpu::BufferUsages::INDIRECT | dst));
         let gbuffer = Self::make_gbuffer(&device, width, height);
         let hist = [Self::make_hist(&device, width, height), Self::make_hist(&device, width, height)];
+        let detail = Self::make_detail(&device, &queue);
         let compute_bg = Self::make_compute_bgs(
-            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &supers_buf, &accum_buf, &gbuffer, &hist,
+            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &supers_buf, &accum_buf, &gbuffer, &hist, &detail,
         );
 
         // Mesh -> G-buffer pipeline.
@@ -328,7 +357,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&mesh_bgl)],
             immediate_size: 0,
         });
-        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mesh_pipeline = [CULL_FACE, None].map(|cull_mode| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mesh"),
             layout: Some(&mesh_layout),
             vertex: wgpu::VertexState {
@@ -354,7 +383,7 @@ impl Renderer {
                 compilation_options: Default::default(),
                 targets: &[Some(GPOS_FORMAT.into()), Some(GNRM_FORMAT.into())],
             }),
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
@@ -365,7 +394,7 @@ impl Renderer {
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
-        });
+        }));
         let mesh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh bg"),
             layout: &mesh_bgl,
@@ -425,6 +454,7 @@ impl Renderer {
             queue,
             compute_pipelines,
             compute_bgl,
+            detail,
             compute_bg,
             parity: std::cell::Cell::new(0),
             hist,
@@ -467,7 +497,8 @@ impl Renderer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("work"),
             // image sections + readout text + two quarter-resolution bloom sections
-            size: (w as u64 * h as u64 * 48).max(48) + OVERLAY_CHARS as u64 * 4 + (w as u64).div_ceil(4) * (h as u64).div_ceil(4) * 32 + 64,
+            // + the second copy of the picture (see image_base in common.wgsl)
+            size: (w as u64 * h as u64 * 48).max(48) + OVERLAY_CHARS as u64 * 4 + (w as u64).div_ceil(4) * (h as u64).div_ceil(4) * 32 + w as u64 * h as u64 * 16 + 64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -492,6 +523,43 @@ impl Renderer {
         GBuffer { pos: tex("g position", GPOS_FORMAT), nrm: tex("g normal", GNRM_FORMAT), depth: tex("depth", DEPTH_FORMAT) }
     }
 
+    /// Uploads the fine-detail texture (see `detail.rs`) with all its coarser versions.
+    fn make_detail(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, wgpu::Sampler) {
+        let levels = crate::detail::rock();
+        let n = crate::detail::SIZE as u32;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rock detail"),
+            size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n },
+            mip_level_count: levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        for (level, data) in levels.iter().enumerate() {
+            let m = n >> level;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(m * 4), rows_per_image: Some(m) },
+                wgpu::Extent3d { width: m, height: m, depth_or_array_layers: m },
+            );
+        }
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("detail sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        (tex.create_view(&Default::default()), sampler)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_compute_bgs(
         device: &wgpu::Device,
@@ -504,6 +572,7 @@ impl Renderer {
         work: &wgpu::Buffer,
         g: &GBuffer,
         hist: &[wgpu::Buffer; 2],
+        detail: &(wgpu::TextureView, wgpu::Sampler),
     ) -> [wgpu::BindGroup; 2] {
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
@@ -523,6 +592,8 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&g.nrm) },
                     e(8, prev),
                     e(9, cur),
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&detail.0) },
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&detail.1) },
                 ],
             })
         };
@@ -597,6 +668,7 @@ impl Renderer {
             &self.accum_buf,
             &self.gbuffer,
             &self.hist,
+            &self.detail,
         );
         if let Some(s) = &mut self.surface {
             s.bg = Self::make_blit_bg(&self.device, &s.bgl, &self.params_buf, &self.accum_buf);
@@ -779,22 +851,38 @@ impl Renderer {
                 multiview_mask: None,
             });
             if !draws.is_empty() {
-                pass.set_pipeline(&self.mesh_pipeline);
                 pass.set_bind_group(0, &self.mesh_bg, &[]);
                 pass.set_vertex_buffer(0, self.verts_buf.slice(..));
                 pass.set_vertex_buffer(1, self.inst_buf.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), wgpu::IndexFormat::Uint16);
+                // Each chunk's one-sided triangles, then each chunk's two-sided ones.
+                // (first index, index count, base vertex, instance), nearest chunk first.
+                let part = |two_sided: bool| {
+                    draws.iter().filter_map(move |d| {
+                        let (first, count) = if two_sided { (d.first_index + d.one_sided, d.index_count - d.one_sided) } else { (d.first_index, d.one_sided) };
+                        (count > 0).then_some((first, count, d.base_vertex, d.instance))
+                    })
+                };
                 if let Some(buf) = &self.indirect_buf {
-                    let args: Vec<wgpu::util::DrawIndexedIndirectArgs> = draws
-                        .iter()
-                        .map(|d| wgpu::util::DrawIndexedIndirectArgs { index_count: d.index_count, instance_count: 1, first_index: d.first_index, base_vertex: d.base_vertex, first_instance: d.instance })
-                        .collect();
-                    let bytes: Vec<u8> = args.iter().flat_map(|a| a.as_bytes().iter().copied()).collect();
-                    self.queue.write_buffer(buf, 0, &bytes);
-                    pass.multi_draw_indexed_indirect(buf, 0, draws.len() as u32);
+                    // Five words per draw: index count, instance count, first index, base vertex, first instance.
+                    let record = |(first, count, base, inst): (u32, u32, i32, u32)| [count, 1, first, base as u32, inst];
+                    let mut args: Vec<u32> = part(false).flat_map(record).collect();
+                    let n_one = args.len() as u32 / 5;
+                    args.extend(part(true).flat_map(record));
+                    let n_two = args.len() as u32 / 5 - n_one;
+                    self.queue.write_buffer(buf, 0, bytemuck::cast_slice(&args));
+                    for (pipeline, offset, n) in [(&self.mesh_pipeline[0], 0, n_one), (&self.mesh_pipeline[1], n_one as u64 * 20, n_two)] {
+                        if n > 0 {
+                            pass.set_pipeline(pipeline);
+                            pass.multi_draw_indexed_indirect(buf, offset, n);
+                        }
+                    }
                 } else {
-                    for d in draws {
-                        pass.draw_indexed(d.first_index..d.first_index + d.index_count, d.base_vertex, d.instance..d.instance + 1);
+                    for (pipeline, two_sided) in [(&self.mesh_pipeline[0], false), (&self.mesh_pipeline[1], true)] {
+                        pass.set_pipeline(pipeline);
+                        for (first, count, base, inst) in part(two_sided) {
+                            pass.draw_indexed(first..first + count, base, inst..inst + 1);
+                        }
                     }
                 }
             }
@@ -807,8 +895,8 @@ impl Renderer {
         let stages: [(&str, std::ops::Range<usize>, u32); 4] = [
             ("trace", 0..1, scale),   // rays + history, at lighting resolution
             ("denoise", 1..5, scale), // four blur iterations
-            ("shade", 5..6, 1),       // final shading at full resolution
-            ("bloom", 6..self.compute_pipelines.len(), 4),
+            ("shade", 5..7, 1),       // final shading and anti-aliasing at full resolution
+            ("bloom", 7..self.compute_pipelines.len(), 4),
         ];
         for (k, (label, pipelines, div)) in stages.into_iter().enumerate() {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -830,18 +918,7 @@ impl Renderer {
     /// Trace one sample per pixel and present it.
     pub fn render(&mut self, params: &Params, draws: &[Draw]) {
         // Collect the previous frame's pass timings, if they have arrived.
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        if let Some(t) = &mut self.timer
-            && t.state.load(std::sync::atomic::Ordering::Acquire) == 2 {
-                if let Ok(data) = t.read.slice(..).get_mapped_range() {
-                    let ticks: &[u64] = bytemuck::cast_slice(&data);
-                    for k in 0..6 {
-                        t.ms[k] = ticks[k * 2 + 1].saturating_sub(ticks[k * 2]) as f32 * t.ns_per_tick / 1e6;
-                    }
-                }
-                t.read.unmap();
-                t.state.store(0, std::sync::atomic::Ordering::Release);
-            }
+        self.collect_timings();
         let Some(s) = &self.surface else { return };
         let frame = match s.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -876,19 +953,7 @@ impl Renderer {
             pass.set_bind_group(0, &s.bg, &[]);
             pass.draw(0..3, 0..1);
         }
-        let measure = self.timer.as_ref().is_some_and(|t| t.state.load(std::sync::atomic::Ordering::Acquire) == 0);
-        if let (true, Some(t)) = (measure, &self.timer) {
-            enc.resolve_query_set(&t.set, 0..12, &t.resolve, 0);
-            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 96);
-        }
-        self.queue.submit([enc.finish()]);
-        if let (true, Some(t)) = (measure, &self.timer) {
-            t.state.store(1, std::sync::atomic::Ordering::Release);
-            let state = t.state.clone();
-            t.read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                state.store(if r.is_ok() { 2 } else { 0 }, std::sync::atomic::Ordering::Release);
-            });
-        }
+        self.submit_timed(enc, 0..12);
         self.queue.present(frame);
     }
 
@@ -899,10 +964,46 @@ impl Renderer {
     }
 
     /// Headless: trace without presenting.
-    pub fn trace_only(&self, params: &Params, draws: &[Draw]) {
+    pub fn trace_only(&mut self, params: &Params, draws: &[Draw]) {
+        self.collect_timings();
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.encode_frame(&mut enc, params, draws);
+        // No display pass here, so its two timestamps are never written.
+        self.submit_timed(enc, 0..10);
+    }
+
+    /// Read back the pass timings of an earlier frame, if they have arrived.
+    fn collect_timings(&mut self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        if let Some(t) = &mut self.timer
+            && t.state.load(std::sync::atomic::Ordering::Acquire) == 2 {
+                if let Ok(data) = t.read.slice(..).get_mapped_range() {
+                    let ticks: &[u64] = bytemuck::cast_slice(&data);
+                    for k in 0..6 {
+                        t.ms[k] = ticks[k * 2 + 1].saturating_sub(ticks[k * 2]) as f32 * t.ns_per_tick / 1e6;
+                    }
+                }
+                t.read.unmap();
+                t.state.store(0, std::sync::atomic::Ordering::Release);
+            }
+    }
+
+    /// Submit a frame, asking for its pass timings (`queries` = the timestamps
+    /// it wrote) unless an earlier request is still on its way back.
+    fn submit_timed(&self, mut enc: wgpu::CommandEncoder, queries: std::ops::Range<u32>) {
+        let measure = self.timer.as_ref().is_some_and(|t| t.state.load(std::sync::atomic::Ordering::Acquire) == 0);
+        if let (true, Some(t)) = (measure, &self.timer) {
+            enc.resolve_query_set(&t.set, queries.clone(), &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, queries.len() as u64 * 8);
+        }
         self.queue.submit([enc.finish()]);
+        if let (true, Some(t)) = (measure, &self.timer) {
+            t.state.store(1, std::sync::atomic::Ordering::Release);
+            let state = t.state.clone();
+            t.read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                state.store(if r.is_ok() { 2 } else { 0 }, std::sync::atomic::Ordering::Release);
+            });
+        }
     }
 
     /// Headless: run the display pass into a texture and read it back as sRGB8

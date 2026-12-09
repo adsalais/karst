@@ -39,6 +39,10 @@ cargo test --release
 | F1 | readout: frame time, GPU time per pass, triangles drawn, GPU memory |
 | F2 / F3 / F4 / F6 | switch sun shafts / parallax grass / contact shadows / glossy reflections, to see their cost |
 | F7 | lighting at half resolution (default) or full |
+| F11 | temporal anti-aliasing on (default) / off (then FXAA is used) |
+| F12 | automatic exposure on (default) / off |
+| X | fine detail textures on (default) / off |
+| Z | sharpening on (default) / off |
 | V | switch between the smooth view and the pure voxel view of the same world |
 | N | denoiser on / off |
 | B | bounces 0–3 (0 = direct light only) |
@@ -170,8 +174,8 @@ path as digging and building.
 - *Sun and bounce light are kept apart.* The denoiser cleans "is the sun
   visible" and "how much bounce light arrives"; the sun's effect is then
   computed per pixel with the detailed normal, so relief and shadow edges stay crisp.
-- *Sun shafts.* Five shadow rays along each camera ray find which parts of
-  the mist are sunlit; gaps between trees and window openings show as shafts
+- *Sun shafts.* One shadow ray from a random point along each camera ray
+  finds which parts of the mist are sunlit; gaps between trees and window openings show as shafts
   of light. Reused across frames like the rest of the lighting.
 - *Cloud shadows.* The cloud layer is one function of world position: the sky
   shows it from below and the ground receives its shadow, so they match and
@@ -187,7 +191,7 @@ path as digging and building.
 **Atmosphere and display**
 - Sky with horizon haze, sun glow and drifting clouds; ground mist and
   height fog.
-- Bloom (glow around very bright light), filmic tonemap, FXAA, vignette, dithering.
+- Bloom (glow around very bright light), filmic tonemap, temporal anti-aliasing, vignette, dithering.
 
 ## The hybrid renderer
 
@@ -427,7 +431,7 @@ compare "still moving" with "stopped" at the same camera position.
 - **F10** paints skipped pixels blue and traced ones red. In the test views
   52 % (walking) to 71 % of surface pixels were skipped per frame; the picture
   differed from skipping-off by 0.3 to 0.4 levels out of 255 on average.
-  `--features 15` turns skipping off, `--features 63` adds the F10 view.
+  `--features 975` turns skipping off, `--features 1023` adds the F10 view.
 
 ## Lamp light and water that look the same moving or still
 
@@ -442,3 +446,162 @@ compare "still moving" with "stopped" at the same camera position.
   was). The ripples are added in the shading pass at full resolution by
   looking the image up a little to the side, by an amount set by the tilt of
   the ripple.
+
+## Faster frames
+
+Measured on an RTX 3060 laptop GPU at 1280x720, walking (`--moving 300`):
+GPU time per frame fell from 8.0 to 6.0 ms in the meadow view and from 11.8
+to 8.3 ms among trees (`--ring 16`); at the default ring size 300 frames took
+3.4 s instead of 4.2 s.
+
+- **Per-pass GPU times in headless runs.** `--screenshot ... --moving N` now
+  prints the average milliseconds per pass, so a change can be measured
+  without a window.
+- **Sun shafts use one ray per pixel, not four.** Mist has no edges and is
+  already averaged over frames and neighbouring pixels.
+- **Later bounces are followed by chance.** After the first bounce a path
+  continues with a probability equal to the light it still carries, and
+  counts for the paths that stopped. Same light on average, fewer rays.
+- **Settled pixels that skip a frame sit together on the GPU.** The GPU runs
+  neighbouring threads in lockstep, so one skipped pixel between traced ones
+  saved nothing. Threads are now laid out in four bands by whose turn it is.
+- **Terrain triangles facing away are dropped.** The mesher winds solid
+  ground, rock and walls counter-clockwise seen from outside (it knows the
+  outside from the voxels), and puts them first in each chunk's index list.
+  Tree crowns, skirts, blades and leaves follow and still show both sides.
+- **No pinholes where detail levels hand over.** The two levels' tests could
+  both reject a pixel; back faces used to hide that. They now overlap a little.
+- **Shading** no longer works out the neighbouring ground's colour away from
+  a grass border, nor the same noise or the overhead sky twice.
+- **The draw list** only visits slots that hold a mesh (0.8 to 0.4 ms of CPU
+  per frame at the default ring size).
+
+Tried and dropped, because they measured no gain here: remembering tree nodes
+between ray steps, coarser voxels for bounce rays, link-time optimisation.
+
+## Lake reflections that look the same moving or still
+
+Standing still, the lake's mirror image turned grainy and sparkled; walking,
+it was smooth but flickered a little. Standing, each mirror ray went through
+the same point of its pixel every frame and picked out a speckle of the
+mirrored voxels; walking, the image was smoothed by being moved across the
+screen each frame, but had a short memory.
+
+- Each frame the mirror ray now goes through a new random point of a soft
+  spot around its pixel (`MIRROR_SPREAD` in `shaders/light_pass.wgsl`),
+  moving or not. The spot is wider while standing, to match the smoothing
+  that walking adds.
+- One rule sets how much a new sample counts: about a seventh while moving
+  (it was a third, hence the flicker), falling slowly while standing.
+
+On open water the fine grain now measures the same walking, one second after
+stopping and five seconds after (3.7 on the test's scale; it was 4.1 walking
+and 4.9 standing).
+
+## Temporal anti-aliasing
+
+Small things far away (trees across the lake) flickered while walking
+sideways: a tree a few pixels wide shows a different set of pixels each time
+it crosses a pixel boundary, and FXAA only smooths one frame at a time.
+
+- **Jitter and blend** (`taa` in `shaders/composite.wgsl`). Every frame the
+  mesh is drawn shifted by a different fraction of a pixel, and each pixel is
+  blended with what the same spot of the world showed last frame (found from
+  the pixel centre, sampled with a sharp filter, and kept within the range of
+  the pixel's present surroundings so stale colour cannot linger).
+- **Textures are shaded at the pixel centre**, whatever the shift, so the
+  jitter varies what an edge pixel shows without making fine texture shimmer.
+- **The detail-level cross-fade and loose leaves really fade now.** Their
+  speckle pattern changes every frame and the blend averages it.
+- Water keeps a shorter memory (its ripples move), which also keeps the lake
+  looking the same walking and standing.
+- F11, or `--features 927`, switches it off and FXAA back on. `--strafe CM`
+  with `--moving N` walks sideways in headless runs.
+
+Measured walking sideways at 3 cm a frame, by how far each frame is from the
+average of the frames before and after it: the far-shore trees went from 1.50
+to 0.76. The pass costs about 0.35 ms at 1280x720 on an RTX 3060.
+
+## No dawn light through the mountain
+
+With the sun still behind a mountain, patches of the valley floor were lit.
+A shadow ray toward a low sun skims the ground for a long way and can use up
+its step allowance before it reaches the mountain; it was then counted as
+having reached the sun. Now a ray that runs out of steps counts as blocked
+(`spent` in `shaders/lighting_core.wgsl`), and sun shadow rays get 256 steps
+instead of 160. In the dawn test view the lit area is exactly what a
+4000-step limit gives. Bounce rays that run out no longer bring in sky light
+either.
+
+Still open: at dawn and dusk the coarse voxels that far shadow rays use block
+a little more than the real terrain would, so slopes catch the first sun
+slightly late.
+
+## Automatic exposure
+
+The exposure was one fixed number, so night and dawn were close to black.
+Now it follows the brightness of the view, like an eye (`meter` in
+`shaders/bloom.wgsl`): once a frame the finished picture is measured at 144
+points (average of the logarithm, so the sun's disc counts for little) and
+the exposure eases toward a goal over a second or so, faster toward darker
+than toward brighter.
+
+It only goes part of the way (`METER_STRENGTH = 0.4`, at most 4x): night is
+readable but still night, and ordinary daylight is left about as it was.
+The exposure setting still applies on top. F12, or `--features 863`, switches
+it off. Cost: about 0.05 ms.
+
+Contact shadows also changed: their eight sample directions are now turned by
+a different angle for every pixel and frame, and the anti-aliasing blend
+averages them, instead of the same eight everywhere.
+
+Tried and dropped: replacing the random numbers of the lighting rays with
+evenly spread sequences. Spread across pixels, the regular pattern clashed
+with the blur and made the room noisier (error after 8 frames 3.0 -> 5.1);
+spread over time only, the gain was under 1%.
+
+## Detail finer than the voxels
+
+The voxels (4 cm) give the shape and the material. Detail below that is not
+geometry: it is read from a small 3D texture where a surface is shaded
+(`src/detail.rs`, `rock_detail` in `shaders/materials.wgsl`). So far only
+rock has one.
+
+- **The texture** is 128 texels a side, built at start-up from wrapping
+  noise: lumps, hairline creases, pits and grit. It stores a height and the
+  height's slope, and repeats every 32 cm: a quarter of a centimetre a texel.
+- **Read twice**, the second time seven times larger and turned, so the
+  repetition does not show and middle-sized relief comes with it.
+- **What it changes**: the slope tilts the normal (so the sun picks out the
+  grain), pits are darker and duller, high spots lighter and a little shinier.
+- **Distance**: the texture carries pre-blurred versions and each pixel reads
+  the one matching its size on the surface, so detail melts away instead of
+  shimmering. Measured: no added flicker while strafing, no measurable cost.
+- Not affected: silhouettes and traced shadows, which stay at voxel size.
+
+The picture is also sharpened lightly after anti-aliasing (`SHARPEN` in
+`shaders/blit.wgsl`): each pixel is pushed away from the average of its four
+neighbours, never beyond the darkest and brightest of them. It raises the
+strafing flicker of far trees a little (0.77 to 0.84; it was 1.50 before
+anti-aliasing).
+
+X and Z toggle the two; as `--features` bits they are 256 and 512 (the
+default is now 991).
+
+## Art direction: a painted background
+
+The look aims at hand-painted animation backgrounds rather than at a
+photograph: few, strong colours, and distance shown by colour.
+
+- **Sky** (`sky` in `shaders/materials.wgsl`): cobalt overhead paling to a
+  light blue (not white) at the horizon, a smaller glow round the sun, and
+  heaped white clouds with a clear outline and blue-violet rims.
+- **Distance turns blue** (`fogged` in `shaders/light_pass.wgsl`): far things
+  first take on the blue of the air while keeping their lights and darks
+  (blue hills with white snow), and only very far away fade into the sky.
+  `AIR_REACH` sets how soon.
+- **Palette**: darker, bluer greens for trees and forest against a
+  yellow-green meadow, warmer rock and sunlight, so sunlit and shaded sides
+  differ in colour (warm against blue) and not only in brightness.
+- **Grade** (`SATURATION`, `CONTRAST` in `shaders/blit.wgsl`): a little more
+  saturation and an S-shaped curve for firmer darks.

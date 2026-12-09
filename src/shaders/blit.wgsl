@@ -41,6 +41,10 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
+const SATURATION: f32 = 1.15;
+const CONTRAST: f32 = 0.35;
+const SHARPEN: f32 = 0.35;    // 0 = none; how far a pixel is pushed from its neighbours' average
+
 fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
@@ -49,8 +53,8 @@ fn aces(x: vec3<f32>) -> vec3<f32> {
 // lighting pass's work buffer.
 fn px(p: vec2<i32>) -> vec3<f32> {
     let q = clamp(p, vec2<i32>(0), vec2<i32>(i32(params.width) - 1, i32(params.height) - 1));
-    let a = accum[2u * params.width * params.height + u32(q.y) * params.width + u32(q.x)];
-    return aces(a.rgb / max(a.w, 1.0) * params.exposure);
+    let a = accum[image_base(0u) + u32(q.y) * params.width + u32(q.x)];
+    return aces(a.rgb / max(a.w, 1.0) * params.exposure * accum[exposure_cell()].x);
 }
 
 // Bilinear sample at a fractional pixel position.
@@ -64,8 +68,8 @@ fn tex(p: vec2<f32>) -> vec3<f32> {
 // Linear (not tonemapped) colour of one pixel.
 fn raw(p: vec2<i32>) -> vec3<f32> {
     let q = clamp(p, vec2<i32>(0), vec2<i32>(i32(params.width) - 1, i32(params.height) - 1));
-    let a = accum[2u * params.width * params.height + u32(q.y) * params.width + u32(q.x)];
-    return a.rgb / max(a.w, 1.0) * params.exposure;
+    let a = accum[image_base(0u) + u32(q.y) * params.width + u32(q.x)];
+    return a.rgb / max(a.w, 1.0) * params.exposure * accum[exposure_cell()].x;
 }
 
 // Bloom: the blurred glow of very bright light, computed at quarter resolution
@@ -118,15 +122,34 @@ fn fxaa(fc: vec2<f32>) -> vec3<f32> {
 fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let x = min(u32(fc.x), params.width - 1u);
     let y = min(u32(fc.y), params.height - 1u);
-    // A still image is already anti-aliased by averaging jittered frames.
+    // FXAA is only for when temporal anti-aliasing is switched off. (A still
+    // image is anti-aliased either way, by averaging jittered frames.)
     var c: vec3<f32>;
-    if (params.samples < 12u) {
+    if (params.samples < 12u && (u32(params.misc.x) & F_TAA) == 0u) {
         c = fxaa(fc.xy);
     } else {
-        c = px(vec2<i32>(i32(x), i32(y)));
+        let i = vec2<i32>(i32(x), i32(y));
+        c = px(i);
+        if (params.samples == 0u && (u32(params.misc.x) & F_SHARPEN) != 0u) {
+            // Blending frames softens the picture a little; this puts the
+            // crispness back: each pixel is pushed away from the average of
+            // its four neighbours, but never beyond the darkest and brightest
+            // of them, so edges get no halos.
+            let a = px(i + vec2<i32>(0, -1));
+            let b = px(i + vec2<i32>(-1, 0));
+            let d = px(i + vec2<i32>(1, 0));
+            let e = px(i + vec2<i32>(0, 1));
+            let lo = min(c, min(min(a, b), min(d, e)));
+            let hi = max(c, max(max(a, b), max(d, e)));
+            c = clamp(c + (c - (a + b + d + e) * 0.25) * SHARPEN, lo, hi);
+        }
     }
     let glow = bloom(fc.xy);
     c = c + glow / (vec3<f32>(1.0) + glow) * 0.75 * (vec3<f32>(1.0) - c);
+    // Colour grade: a little more saturation, as in a painted background.
+    // and firmer darks and lights (an S-shaped curve around the middle).
+    c = mix(c, c * c * (3.0 - 2.0 * c), CONTRAST);
+    c = max(mix(vec3<f32>(luma(c)), c, SATURATION), vec3<f32>(0.0));
     // Gentle darkening toward the corners.
     let uv = fc.xy / vec2<f32>(f32(params.width), f32(params.height)) - 0.5;
     c *= 1.0 - 0.45 * dot(uv, uv);

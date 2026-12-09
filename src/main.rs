@@ -32,6 +32,7 @@
 //!                 [--moving N] [--no-denoise]   (N frames with a moving camera; saves the last one)
 
 mod chunk;
+mod detail;
 mod edits;
 mod gpu;
 mod stream;
@@ -157,9 +158,21 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
     let lamp = (s.lamp - cam.pos).as_vec3();
     // The lamp flame flickers a little.
     let flame = 0.9 + 0.06 * (time * 9.0).sin() + 0.04 * (time * 23.0).sin();
-    // Sub-pixel jitter (for anti-aliasing as frames accumulate), in clip units.
-    let hash = |n: u32| (n.wrapping_mul(0x9E37_79B9) >> 8) as f32 / 16_777_216.0;
-    let jitter = if samples == 0 { [0.0, 0.0] } else { [(hash(frame) - 0.5) * 2.0 / w as f32, (hash(frame ^ 0x5bd1_e995) - 0.5) * 2.0 / h as f32] };
+    // Sub-pixel jitter for anti-aliasing, in clip units: every frame the
+    // picture is drawn shifted by a different fraction of a pixel, and the
+    // frames are blended. The shifts come from a sequence that covers the
+    // pixel evenly (Halton, bases 2 and 3).
+    let halton = |mut n: u32, base: u32| {
+        let (mut f, mut r) = (1.0f32, 0.0f32);
+        while n > 0 {
+            f /= base as f32;
+            r += f * (n % base) as f32;
+            n /= base;
+        }
+        r
+    };
+    let k = frame % 1024 + 1;
+    let jitter = if samples == 0 && s.features & 64 == 0 { [0.0, 0.0] } else { [(halton(k, 2) - 0.5) * 2.0 / w as f32, (halton(k, 3) - 0.5) * 2.0 / h as f32] };
     Params {
         width: w,
         height: h,
@@ -432,13 +445,17 @@ impl App {
                 self.samples = 0;
                 self.light_changed = true;
             }
-            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 | KeyCode::F6 | KeyCode::F8 | KeyCode::F10 => {
+            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 | KeyCode::F6 | KeyCode::F8 | KeyCode::F10 | KeyCode::F11 | KeyCode::F12 | KeyCode::KeyX | KeyCode::KeyZ => {
                 let (bit, name) = match code {
                     KeyCode::F2 => (1, "sun shafts"),
                     KeyCode::F3 => (2, "parallax grass"),
                     KeyCode::F4 => (4, "contact shadows"),
                     KeyCode::F6 => (8, "glossy reflections"),
                     KeyCode::F8 => (16, "tracing settled pixels every 4th frame only"),
+                    KeyCode::F11 => (64, "temporal anti-aliasing"),
+                    KeyCode::F12 => (128, "automatic exposure"),
+                    KeyCode::KeyX => (256, "fine detail textures"),
+                    KeyCode::KeyZ => (512, "sharpening"),
                     _ => (32, "showing skipped pixels (blue) and traced ones (red)"),
                 };
                 self.settings.features ^= bit;
@@ -709,7 +726,7 @@ fn main() {
         mesh: !args.iter().any(|a| a == "--voxels"),
         voxel_view: args.iter().any(|a| a == "--voxel-view"),
         denoise: !args.iter().any(|a| a == "--no-denoise"),
-        features: arg(&args, "--features").unwrap_or(31),
+        features: arg(&args, "--features").unwrap_or(991),
         tod: arg(&args, "--tod"),
         cycle: false,
         walk: !args.iter().any(|a| a == "--fly-mode"),
@@ -856,6 +873,7 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
         // Simulate walking and turning: every frame the camera moves, so each
         // frame gets one new sample per pixel. The image saved is the last frame.
         let mut prev = cam;
+        let mut pass_ms = [0.0f64; 5];
         for i in 0..moving {
             let (fwd, right, _) = cam.basis();
             // With --hold the camera stays put and only time advances: what
@@ -866,8 +884,13 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
             let settle: u32 = arg(args, "--settle").unwrap_or(0);
             let hold = args.iter().any(|a| a == "--hold") || i + settle >= moving;
             if !hold {
-                cam.pos += ((fwd * 4.0 + right * 3.0) * Vec3::new(1.0, 0.0, 1.0)).as_dvec3();
-                cam.yaw += 0.004;
+                if let Some(cm) = arg::<f32>(args, "--strafe") {
+                    // Step sideways only, `cm` per frame, looking the same way.
+                    cam.pos += (right * cm * Vec3::new(1.0, 0.0, 1.0)).as_dvec3();
+                } else {
+                    cam.pos += ((fwd * 4.0 + right * 3.0) * Vec3::new(1.0, 0.0, 1.0)).as_dvec3();
+                    cam.yaw += 0.004;
+                }
             }
             st.set_camera(cam.pos);
             st.pump(&mut r, Duration::from_millis(2));
@@ -875,7 +898,15 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
             let p = make_params(&cam, &prev, history_cap(&settings, if hold { i.saturating_sub(moving - settle.min(moving)) } else { 0 }, false), time + i as f32 / 60.0, &settings, &st, w, h, i, if hold { moving - settle.min(moving) } else { i }, 0, 2);
             r.trace_only(&p, &draws);
             r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            if let Some(ms) = r.gpu_ms() {
+                for (a, b) in pass_ms.iter_mut().zip(ms) {
+                    *a += b as f64 / moving as f64;
+                }
+            }
             prev = cam;
+        }
+        if r.gpu_ms().is_some() {
+            println!("GPU ms per frame: mesh {:.2}, trace {:.2}, blur {:.2}, shade {:.2}, bloom {:.2}", pass_ms[0], pass_ms[1], pass_ms[2], pass_ms[3], pass_ms[4]);
         }
         println!("rendered {moving} moving frames at {w}x{h} in {:.2} s (denoiser {})", t0.elapsed().as_secs_f64(), if settings.denoise { "on" } else { "off" });
     } else {
