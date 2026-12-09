@@ -8,7 +8,8 @@
 //! Chunk data lives in growable pools that are patched in place.
 
 use crate::chunk::{Node, Vert};
-use crate::stream::MAX_RINGS;
+use crate::occlusion::{DepthReduce, Occluders};
+use crate::stream::{MAX_RINGS, View};
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 
@@ -163,6 +164,12 @@ pub struct Renderer {
     surface: Option<SurfaceState>,
     offscreen: Option<Offscreen>,
     timer: Option<GpuTimer>,
+    /// Occlusion culling (see occlusion.rs): the pass that reduces each
+    /// frame's depth, the view to capture this frame with (None = do not),
+    /// and the latest grid to have come back.
+    occl: DepthReduce,
+    pub occl_view: Option<View>,
+    occluders: Option<Occluders>,
 }
 
 /// Headless stand-in for the window: the display pass renders into a texture.
@@ -357,6 +364,7 @@ impl Renderer {
         // Room for two draws per chunk: its one-sided and its two-sided triangles.
         let indirect_buf = batch.then(|| buffer("chunk draws", slots as u64 * 40, wgpu::BufferUsages::INDIRECT | dst));
         let gbuffer = Self::make_gbuffer(&device, width, height);
+        let occl = DepthReduce::new(&device, &gbuffer.pos, width, height);
         let hist = [Self::make_hist(&device, width, height), Self::make_hist(&device, width, height)];
         let detail = Self::make_detail(&device, &queue);
         let compute_bg = Self::make_compute_bgs(
@@ -498,6 +506,9 @@ impl Renderer {
             surface,
             offscreen,
             timer,
+            occl,
+            occl_view: None,
+            occluders: None,
         }
     }
 
@@ -830,6 +841,8 @@ impl Renderer {
         self.height = h;
         self.accum_buf = Self::make_accum(&self.device, w, h);
         self.gbuffer = Self::make_gbuffer(&self.device, w, h);
+        self.occl = DepthReduce::new(&self.device, &self.gbuffer.pos, w, h);
+        self.occluders = None;
         self.hist = [Self::make_hist(&self.device, w, h), Self::make_hist(&self.device, w, h)];
         if let Some(s) = &mut self.surface {
             s.config.width = w;
@@ -837,6 +850,11 @@ impl Renderer {
             s.surface.configure(&self.device, &s.config);
         }
         self.rebind();
+    }
+
+    /// What hid what a frame or two ago, for `Streamer::draw_list`.
+    pub fn occluders(&self) -> Option<&Occluders> {
+        self.occluders.as_ref()
     }
 
     pub fn gamma_correct(&self) -> bool {
@@ -910,6 +928,9 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if let Some(view) = self.occl_view {
+            self.occl.encode(enc, &self.queue, view);
         }
         // 2. Lighting: trace + reuse history, blur (4 iterations), composite.
         let parity = self.parity.get();
@@ -999,6 +1020,9 @@ impl Renderer {
     /// Read back the pass timings of an earlier frame, if they have arrived.
     fn collect_timings(&mut self) {
         let _ = self.device.poll(wgpu::PollType::Poll);
+        if let Some(o) = self.occl.collect() {
+            self.occluders = Some(o);
+        }
         if let Some(t) = &mut self.timer
             && t.state.load(std::sync::atomic::Ordering::Acquire) == 2 {
                 if let Ok(data) = t.read.slice(..).get_mapped_range() {
@@ -1021,6 +1045,7 @@ impl Renderer {
             enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, queries.len() as u64 * 8);
         }
         self.queue.submit([enc.finish()]);
+        self.occl.submitted();
         if let (true, Some(t)) = (measure, &self.timer) {
             t.state.store(1, std::sync::atomic::Ordering::Release);
             let state = t.state.clone();

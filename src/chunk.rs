@@ -96,6 +96,58 @@ fn local_prims(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Vec<Prim> {
     tile.feats.iter().copied().chain(ops.iter().map(Op::prim)).filter(|p| p.overlaps(lo, hi)).collect()
 }
 
+/// Which shapes can matter where in a padded chunk: for each block of
+/// `Bins::B`^3 cells, the shapes (by index, in order) whose bounding box
+/// comes within two cells of it. A tree is thousands of shapes, and a point
+/// is near a handful of them: testing them all for every point was four
+/// fifths of the loading time.
+struct Bins {
+    lists: Vec<Vec<u32>>,
+}
+
+impl Bins {
+    const B: usize = 6;
+    const NB: usize = PAD.div_ceil(Self::B);
+
+    /// `o` = the chunk's first padded cell.
+    fn new(l: u32, o: IVec3, ops: &[Prim]) -> Self {
+        if ops.is_empty() {
+            return Bins { lists: Vec::new() };
+        }
+        let sf = t::cell_size(l) as f32;
+        let mut lists = vec![Vec::new(); Self::NB * Self::NB * Self::NB];
+        let last = (PAD - 1) as f32;
+        for (i, op) in ops.iter().enumerate() {
+            let (bc, bh) = op.bounds();
+            // In cells of the chunk, with the two cells of reach and one to spare.
+            let lo = ((bc - bh) / sf - o.as_vec3() - 3.5).floor();
+            let hi = ((bc + bh) / sf - o.as_vec3() + 2.5).ceil();
+            if hi.min_element() < 0.0 || lo.max_element() > last {
+                continue;
+            }
+            let lo = (lo.clamp(Vec3::ZERO, Vec3::splat(last)).as_uvec3() / Self::B as u32).to_array().map(|v| v as usize);
+            let hi = (hi.clamp(Vec3::ZERO, Vec3::splat(last)).as_uvec3() / Self::B as u32).to_array().map(|v| v as usize);
+            for z in lo[2]..=hi[2] {
+                for y in lo[1]..=hi[1] {
+                    for x in lo[0]..=hi[0] {
+                        lists[x + Self::NB * (y + Self::NB * z)].push(i as u32);
+                    }
+                }
+            }
+        }
+        Bins { lists }
+    }
+
+    /// The shapes to test for padded cell (x, y, z).
+    #[inline]
+    fn at(&self, x: usize, y: usize, z: usize) -> &[u32] {
+        if self.lists.is_empty() {
+            return &[];
+        }
+        &self.lists[x / Self::B + Self::NB * (y / Self::B + Self::NB * (z / Self::B))]
+    }
+}
+
 /// 12-byte mesh vertex: position in 1/256 cell fixed point (offset by 4 cells),
 /// material + "hard edge" flag, signed-byte normal.
 #[repr(C)]
@@ -136,6 +188,9 @@ const FAR_CAVE_DEPTH: f32 = 2500.0;
 
 /// Should this chunk evaluate caves at all?
 fn wants_caves(l: u32, cc: IVec3, tile: &Tile) -> bool {
+    if !t::CAVES {
+        return false;
+    }
     let s = t::cell_size(l);
     let top_cm = ((cc.y * CHUNK + CHUNK + 1) * s) as f32;
     let bot_cm = ((cc.y * CHUNK - 1) * s) as f32;
@@ -372,11 +427,11 @@ fn carve(l: u32, o: IVec3, rows: i32, lat: &CaveLattice, tile: &Tile, cols: &mut
 }
 
 /// Material of a solid cell: the last build edit covering it, else natural.
-fn material(l: u32, p: IVec3, tile: &Tile, ci: usize, ops: &[Prim]) -> u8 {
-    if !ops.is_empty() {
+fn material(l: u32, p: IVec3, tile: &Tile, ci: usize, ops: &[Prim], near: &[u32]) -> u8 {
+    if !near.is_empty() {
         let sf = t::cell_size(l) as f32;
         let centre = (p.as_vec3() + 0.5) * sf;
-        for op in ops.iter().rev() {
+        for op in near.iter().rev().map(|&i| &ops[i as usize]) {
             if op.mat != t::AIR && op.dist(centre) <= 0.0 {
                 return op.mat;
             }
@@ -413,6 +468,7 @@ pub fn exposed_columns(cols: &[u128]) -> Option<Vec<u64>> {
 pub fn tree_build(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> Option<(Vec<Node>, Vec<u8>)> {
     let ex = exposed_columns(cols)?;
     let my_ops = local_prims(l, cc, tile, ops);
+    let bins = Bins::new(l, cc * CHUNK - IVec3::ONE, &my_ops);
     let c = CHUNK as usize;
     let mut mats: Vec<u8> = Vec::new();
     let mut mids: Vec<Node> = Vec::new();
@@ -450,7 +506,7 @@ pub fn tree_build(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> 
                                             mask |= 1u64 << (vx + vz * 4 + vy * 16);
                                             let p = cc * CHUNK + IVec3::new((bx + vx) as i32, (by + vy) as i32, (bz + vz) as i32);
                                             let ci = (bx + vx + 1) + (bz + vz + 1) * PAD;
-                                            rep = material(l, p, tile, ci, &my_ops);
+                                            rep = material(l, p, tile, ci, &my_ops, bins.at(bx + vx + 1, by + vy + 1, bz + vz + 1));
                                             mats.push(rep);
                                         }
                                     }
@@ -497,7 +553,7 @@ const SKIRT: f32 = 1.5;
 /// Signed "how solid" value at the centre of cell `p`, in cm: positive inside
 /// the ground. Its zero crossing is the smooth surface; its sign matches the
 /// occupancy bits.
-fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, lat: Option<&CaveLattice>, ops: &[Prim]) -> f32 {
+fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, lat: Option<&CaveLattice>, ops: &[Prim], near: &[u32]) -> f32 {
     let sf = t::cell_size(l) as f32;
     let c = (p.as_vec3() + 0.5) * sf;
     let depth = tile.h[ci] - c.y;
@@ -507,7 +563,7 @@ fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, lat: Option<&CaveLattice>, 
             let (tv, cv) = lat.sample(p);
             d = d.min(tv * TUNNEL_CM).min((-cv * CAVERN_CM).max(1400.0 - depth));
         }
-    for op in ops {
+    for op in near.iter().map(|&i| &ops[i as usize]) {
         // A shape only counts within two cells of its bounding box. Without
         // a limit, a shape a chunk never hears of (it lies outside the
         // chunk's margin, see `terrain::features`) could still be the
@@ -566,6 +622,7 @@ fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Cave
         [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
     let o = cc * CHUNK - IVec3::ONE;
     let has_builds = my_ops.iter().any(|op| op.mat != t::AIR);
+    let bins = Bins::new(l, o, my_ops);
     let mut dens = vec![f32::NAN; N * N * N];
     let mut vid = vec![u32::MAX; C * C * C];
     let mut verts: Vec<Vert> = Vec::new();
@@ -592,7 +649,7 @@ fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Cave
                     solid[k] = (cols[x + z * N] >> y) & 1 == 1;
                     let di = x + N * (z + N * y);
                     if dens[di].is_nan() {
-                        dens[di] = density(l, o + IVec3::new(x as i32, y as i32, z as i32), tile, x + z * N, lat, my_ops);
+                        dens[di] = density(l, o + IVec3::new(x as i32, y as i32, z as i32), tile, x + z * N, lat, my_ops, bins.at(x, y, z));
                     }
                     dv[k] = dens[di];
                 }
@@ -604,7 +661,7 @@ fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Cave
                         continue;
                     }
                     let (x, y, z) = (cx + (k & 1), cy + ((k >> 1) & 1), cz + ((k >> 2) & 1));
-                    let m = material(l, o + IVec3::new(x as i32, y as i32, z as i32), tile, x + z * N, my_ops);
+                    let m = material(l, o + IVec3::new(x as i32, y as i32, z as i32), tile, x + z * N, my_ops, bins.at(x, y, z));
                     if mat == 0 {
                         mat = m;
                     }
@@ -889,6 +946,25 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
     }
 }
 
+/// How a mass of foliage (`terrain::SHADE` and its kin) is filled with
+/// leaves: the material of its leaf cards, the bits that tell the shader
+/// which leaf to draw (bits 14 and 15), where in the mass its twigs start
+/// (-1 = bottom, 1 = top), the three elevations (radians) they leave at,
+/// and the size of its cards.
+fn shade_kind(mat: u8) -> Option<(u8, u16, f32, [f32; 3], f32)> {
+    Some(match mat {
+        t::SHADE => (t::LEAVES, 0, -0.35, [0.05, 0.45, 0.95], 1.0),
+        // A birch's twigs hang: they start near the top and fall.
+        t::BIRCH_SHADE => (t::LEAVES, 1 << 14, 0.75, [-0.45, -0.95, -1.35], 1.0),
+        t::CAMPHOR_SHADE => (t::LEAVES, 1 << 15, -0.35, [0.10, 0.50, 1.00], 1.0),
+        // A pine's shoots stand up out of its flat pads.
+        t::PINE_SHADE => (t::NEEDLES, 0, -0.5, [0.45, 0.85, 1.25], 1.0),
+        // A fir's sprays lie flat along the branch.
+        t::FIR_SHADE => (t::NEEDLES, 1 << 14, 0.0, [-0.20, 0.0, 0.22], 0.8),
+        _ => return None,
+    })
+}
+
 /// Leaves on the leafy twigs (`terrain::TWIG`) that run through this chunk.
 /// Each twig carries a row of cards along its length. A card lies along the
 /// twig, with the twig up its middle, and the shader draws leaves leaving
@@ -905,7 +981,8 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
     let origin = (cc * CHUNK * s).as_vec3();
     let size = (CHUNK * s) as f32;
     let verts = &mut net.verts;
-    for (ti, twig) in my_ops.iter().enumerate().filter(|(_, p)| p.mat == t::TWIG) {
+    for (ti, twig) in my_ops.iter().enumerate().filter(|(_, p)| p.mat == t::TWIG || p.mat == t::BIRCH_TWIG) {
+        let kind: u16 = if twig.mat == t::BIRCH_TWIG { 1 << 14 } else { 0 };
         let len = twig.h.length();
         let axis = twig.h / len.max(1.0);
         let level = axis.cross(Vec3::Y).normalize_or(Vec3::X);
@@ -939,7 +1016,7 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
                 for corner in 0..4u16 {
                     let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
                     let p = foot + across * (u - 0.5) * len + axis * v * len;
-                    verts.push(pack_x((p - origin) / sf, normal, t::LEAVES, 1 << 9 | corner << 10 | 1 << 13, 0.0));
+                    verts.push(pack_x((p - origin) / sf, normal, t::LEAVES, 1 << 9 | corner << 10 | 1 << 13 | kind, 0.0));
                 }
                 tris.push([base, base + 1, base + 2]);
                 tris.push([base + 2, base + 1, base + 3]);
@@ -959,16 +1036,17 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
     // each carries leaf cards along its length with a side shoot at every
     // step: layers of leaves that follow twigs. The mass lets sunlight
     // through (see the shadow ray in light_pass.wgsl), so they are lit.
-    for (bi, blob) in my_ops.iter().enumerate().filter(|(_, p)| p.mat == t::SHADE) {
+    for (bi, blob) in my_ops.iter().enumerate() {
+        let Some((leaf, kind, hub_at, tiers, card_scale)) = shade_kind(blob.mat) else { continue };
         let seed = t::hash3(blob.c.x as i32, blob.c.y as i32, blob.c.z as i32, 0xB10B);
-        let hub = blob.c - Vec3::Y * blob.h.y * 0.35;
+        let hub = blob.c + Vec3::Y * blob.h.y * hub_at;
         let twigs = ((blob.h.x + blob.h.z) / 13.0) as u32; // about 23 for a mass 3 m across
         for ti in 0..twigs {
             let h = t::hash3(seed as i32, ti as i32, 3, 0xB10C);
             let rf = |sh: u32| ((h >> sh) & 255) as f32 / 255.0;
             // Evenly round the hub, in three tiers: nearly level, rising, steep.
             let az = (ti as f32 + rf(0)) * 2.399_963;
-            let el = [0.05, 0.45, 0.95][(ti % 3) as usize] + (rf(8) - 0.5) * 0.3;
+            let el = tiers[(ti % 3) as usize] + (rf(8) - 0.5) * 0.3;
             let dir = Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos());
             let level = dir.cross(Vec3::Y).normalize_or(Vec3::X);
             for k in 0..18u32 {
@@ -993,7 +1071,7 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
                     for corner in 0..4u16 {
                         let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
                         let p = foot + across * (u - 0.5) * len + axis * v * len;
-                        verts.push(pack_x((p - origin) / sf, normal, t::LEAVES, 1 << 9 | corner << 10 | 1 << 13, 0.0));
+                        verts.push(pack_x((p - origin) / sf, normal, leaf, 1 << 9 | corner << 10 | 1 << 13 | kind, 0.0));
                     }
                     tris.push([base, base + 1, base + 2]);
                     tris.push([base + 2, base + 1, base + 3]);
@@ -1001,7 +1079,7 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
                 // Along the twig, rolled a little one way or the other.
                 let roll = (rk(0) - 0.5) * 1.8;
                 let across = (level * roll.cos() + dir.cross(level) * roll.sin()).normalize_or(level);
-                let scale = 0.8 + 0.4 * rk(8);
+                let scale = (0.8 + 0.4 * rk(8)) * card_scale;
                 card(dir, across, CARD * scale);
                 // And a side shoot, left then right, tilted up or down.
                 let to_side = if k % 2 == 0 { 1.0 } else { -1.0 };
@@ -1025,7 +1103,7 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
                         for corner in 0..4u16 {
                             let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
                             let p = at + across2 * (u - 0.5) * len + shoot * v * len;
-                            verts.push(pack_x((p - origin) / sf, normal, t::LEAVES, 1 << 9 | corner << 10 | 1 << 13, 0.0));
+                            verts.push(pack_x((p - origin) / sf, normal, leaf, 1 << 9 | corner << 10 | 1 << 13 | kind, 0.0));
                         }
                         tris.push([base, base + 1, base + 2]);
                         tris.push([base + 2, base + 1, base + 3]);
@@ -1104,35 +1182,56 @@ fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool]) -> Chun
 ///   recomputes the shared border vertices identically, so neighbouring
 ///   chunks join without gaps.
 ///
+/// Time spent in each stage of generation, summed over all threads
+/// (nanoseconds), for `--profile-load`.
+pub static STAGE_NS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub const STAGES: [&str; 10] = ["column tile", "mask", "ray-tracing tree", "shapes near", "surface points", "quads", "simplify", "skirts + grass + sprigs", "twig leaves", "pack"];
+
+fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
+    let t0 = std::time::Instant::now();
+    let out = f();
+    STAGE_NS[stage].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
 pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, ops: &[Op], blades_wanted: u8) -> ChunkMesh {
-    let my_ops = local_prims(l, cc, tile, ops);
-    let mut net = net_vertices(l, cc, tile, cols, lat, &my_ops);
+    let my_ops = timed(3, || local_prims(l, cc, tile, ops));
+    let mut net = timed(4, || net_vertices(l, cc, tile, cols, lat, &my_ops));
     if net.verts.is_empty() {
         return ChunkMesh::default();
     }
-    let (quads, inside_out) = net_quads(cols, &net.vid);
+    let (quads, inside_out) = timed(5, || net_quads(cols, &net.vid));
     if quads.is_empty() {
         return ChunkMesh::default();
     }
     let nv = net.verts.len();
-    let (mut tris, inside_out) = simplify(&mut net, &quads, &inside_out);
+    let (mut tris, inside_out) = timed(6, || simplify(&mut net, &quads, &inside_out));
     // The masses of leaves round twig sprays are drawn as a veil (see
     // `terrain::SHADE`): as foliage, marked.
-    for v in net.verts.iter_mut().filter(|v| v.mat as u8 == t::SHADE) {
-        v.mat = t::LEAVES as u16 | (v.mat & 0xff00) | 1 << 13;
+    // (Bit 14 marks birch foliage: other leaves, another colour.)
+    for v in net.verts.iter_mut() {
+        match v.mat as u8 {
+            m if shade_kind(m).is_some() => {
+                let (leaf, kind, ..) = shade_kind(m).unwrap();
+                v.mat = leaf as u16 | (v.mat & 0xff00) | 1 << 13 | kind;
+            }
+            _ => {}
+        }
     }
     let surface_tris = tris.len();
-    add_skirts(&mut net, &quads, &mut tris);
-    scatter(l, cc, &mut net, &mut tris, surface_tris, blades_wanted);
-    twig_leaves(l, cc, &my_ops, &mut net, &mut tris);
-    compact(&net, nv, &tris, &inside_out)
+    timed(7, || {
+        add_skirts(&mut net, &quads, &mut tris);
+        scatter(l, cc, &mut net, &mut tris, surface_tris, blades_wanted);
+    });
+    timed(8, || twig_leaves(l, cc, &my_ops, &mut net, &mut tris));
+    timed(9, || compact(&net, nv, &tris, &inside_out))
 }
 
 /// Generate one chunk. `mesh` = also build the smooth mesh.
 /// `detail` = also scatter real grass blades over it: 2 at full density, 1 thinned out (for further away).
 pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail: u8) -> Option<ChunkData> {
-    let Mask::Mixed(cols, lat) = chunk_mask(l, cc, tile, ops) else { return None };
-    let (nodes, mats) = tree_build(l, cc, tile, &cols, ops).unwrap_or_default();
+    let Mask::Mixed(cols, lat) = timed(1, || chunk_mask(l, cc, tile, ops)) else { return None };
+    let (nodes, mats) = timed(2, || tree_build(l, cc, tile, &cols, ops)).unwrap_or_default();
     let ChunkMesh { verts, idx, one_sided, .. } = if mesh { mesh_chunk(l, cc, tile, &cols, lat.as_ref(), ops, detail) } else { Default::default() };
     (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided })
 }

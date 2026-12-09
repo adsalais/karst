@@ -105,7 +105,27 @@ fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32)
         lamp_seen = lamp_any / wa;
         return any / wa;
     }
-    return vec4<f32>(0.0);
+    // None of the four saw a surface: this pixel is a leaf or a twig against
+    // the sky, and the lighting pixels round it all looked past it. Take the
+    // light of the nearest surfaces a little further out. (Without this such
+    // pixels were black: dark specks in thin foliage against a bright sky.)
+    for (var k = 0; k < 16; k++) {
+        let o = vec2<i32>(k % 4, k / 4) - 1;
+        let q = vec2<u32>(clamp(vec2<i32>(b) + o, vec2<i32>(0), vec2<i32>(ld) - 1));
+        let j = q.y * ld.x + q.x;
+        if (hist_cur[j * HS + 1u].w > 0.0) {
+            let w = 1.0 / (1.0 + dot(vec2<f32>(o) - f, vec2<f32>(o) - f));
+            any += work[n_px + j] * w;
+            lamp_any += hist_cur[j * HS + 4u].w * w;
+            wa += w;
+        }
+    }
+    if (wa > 0.0) {
+        lamp_seen = lamp_any / wa;
+        return any / wa;
+    }
+    // Still nothing: lit as open ground under the sky would be.
+    return vec4<f32>(sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.5, 1.0);
 }
 
 // The traced mirror image (water, glossy surfaces) for a screen pixel.
@@ -240,6 +260,17 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             ns = bumped(mat, ring, pos, n, g1.w);
             if (foliage) {
+                // Which tree (see `chunk::shade_kind`).
+                let kind = (info >> 14u) & 3u;
+                if (mat == 14u && kind == 1u) {
+                    alb *= vec3<f32>(1.42, 1.40, 0.95);   // birch: a light, fresh yellow-green
+                } else if (mat == 14u && kind == 2u) {
+                    alb *= vec3<f32>(1.10, 1.18, 0.80);   // camphor: bright and glossy
+                } else if (mat == 15u && kind == 0u && ((info >> 13u) & 1u) != 0u) {
+                    alb *= vec3<f32>(1.45, 1.30, 0.78);   // pine: a warmer green than the fir's
+                }
+            }
+            if (foliage) {
                 // Both fade where the sprigs dissolve with distance, so a far
                 // crown is one calm mass instead of bright specks on dark.
                 let near_leaf = 1.0 - smoothstep(3.0, 7.0, g1.w * 2.0 * params.cam_fwd.w / f32(params.height));
@@ -247,6 +278,16 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // The solid crown behind the sprigs: the dark, bluish
                     // inside of the tree that the leaves stand out against.
                     alb *= mix(vec3<f32>(0.42, 0.56, 0.74), vec3<f32>(0.85), near_leaf);
+                    if (((info >> 13u) & 1u) != 0u) {
+                        // A mass of leaves on twigs, seen from too far to
+                        // draw its leaves: the same three flat tones as the
+                        // leaves have, in patches the size of a spray, so it
+                        // reads as foliage and not as a moulded shape.
+                        let r0 = params.rings[ring];
+                        let base0 = r0.origin * (64 * i32(r0.cell));
+                        let tone = 0.6 * vnoise(base0, pos * r0.cell, 48) + 0.4 * vnoise(base0, pos * r0.cell, 160);
+                        alb *= 1.18 * select(select(1.0, 0.74, tone < 0.42), 1.26, tone > 0.56);
+                    }
                 } else {
                     // Sprigs in three flat tones, in patches, as painted.
                     let r0 = params.rings[ring];
@@ -285,6 +326,9 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let wxz = cam_xz() + g1.xz;                  // world position (cm)
         let above = g1.y - params.sun_dir.w;         // height above the water line (cm)
         var rough = roughness(mat);
+        if (foliage && ((info >> 9u) & 1u) == 0u) {
+            rough = 0.95;   // a mass of leaves has no sheen of its own (it looked like plastic)
+        }
         let rc = recipe(mat, n);
         if (feat(F_DETAIL) && rc.tex != 0u && g1.w < 6000.0) {
             // Finer than the voxels (see `recipe`): the low spots are darker

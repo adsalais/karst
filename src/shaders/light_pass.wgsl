@@ -21,7 +21,7 @@ fn surf_from_hit(h: Hit) -> Surf {
     s.ns = h.normal;
     s.alb = albedo(h.mat, h.cell, params.rings[h.ring].cell);
     s.emis = emission(h.mat);
-    s.foliage = h.mat == 14u || h.mat == 15u || h.mat == 23u;
+    s.foliage = h.mat == 14u || h.mat == 15u || is_shade(h.mat);
     s.lift = 0.02;
     s.t_min = 0.0;
     return s;
@@ -75,6 +75,11 @@ fn lamp_vis(p: vec3<f32>, ring: u32, n: vec3<f32>, t_min: f32) -> f32 {
 //   lamp whether the lamp reaches the point. Like the sun's, its contribution
 //        is computed later at full resolution, so the relief of a lamp-lit
 //        wall is as crisp while walking as when standing still.
+// The foliage masses round twigs: oak, birch, camphor, pine, fir.
+fn is_shade(m: u32) -> bool {
+    return m == 23u || (m >= 26u && m <= 29u);
+}
+
 const SHADOW_STEPS: u32 = 256u; // step limit of sun shadow rays
 
 struct Light {
@@ -120,11 +125,12 @@ fn light_at(first: Surf) -> Light {
             // mass are lit, less and less with depth, and the shade under
             // the tree is soft.
             var through = 1.0;
-            for (var k = 0u; k < 3u && b == 0u && sh.hit && sh.mat == 23u; k++) {
-                through *= 0.62;
+            // (A birch's foliage, material 26, is thinner: more gets through.)
+            for (var k = 0u; k < 2u && b == 0u && sh.hit && is_shade(sh.mat); k++) {
+                through *= select(0.62, 0.80, sh.mat == 26u);
                 sh = trace(sh.pos + sd * (70.0 / params.rings[sh.ring].cell), sh.ring, sd, params.lod_secondary, SHADOW_STEPS, 0.0);
             }
-            if (b == 0u && sh.hit && sh.mat == 23u) {
+            if (b == 0u && sh.hit && is_shade(sh.mat)) {
                 out.vis = through * 0.5;   // deep inside: a little still filters down
             }
             if (!sh.hit && !sh.spent) {

@@ -35,6 +35,7 @@ mod chunk;
 mod detail;
 mod edits;
 mod gpu;
+mod occlusion;
 mod stream;
 mod terrain;
 mod trees;
@@ -101,8 +102,13 @@ struct Settings {
     /// Walk with gravity and collision (otherwise fly).
     walk: bool,
     overlay: bool,
-    /// 1 = lighting traced for every pixel, 2 = at half resolution (4x fewer rays).
+    /// 1 = lighting traced for every pixel, 2 = at half resolution (4x fewer
+    /// rays), and so on; 0 = chosen by the program (see `light_scale_for`).
     light_scale: u32,
+    /// Leave out chunks hidden behind nearer ones (see occlusion.rs).
+    occlusion: bool,
+    /// What the program has chosen, from the frame rate (0 = nothing yet).
+    auto_scale: u32,
     /// World position of the lamp in the house (cm).
     lamp: DVec3,
 }
@@ -145,6 +151,19 @@ fn camera_still(cam: &Camera, prev: &Camera) -> bool {
 /// `motion` counts the frames in which the camera moved. It picks which of
 /// its 2x2 screen pixels each half-resolution lighting pixel looks at, so
 /// that pattern only changes while the camera moves.
+/// Lighting resolution as a divisor of the picture's. Left to choose (0), it
+/// is half, or a third for pictures above about full HD's worth of pixels
+/// at half: the number of rays, and their cost, grows with the pixels, and
+/// on a big screen a third is still as many lighting pixels as a small
+/// window has at half.
+fn light_scale_for(s: &Settings, w: u32, h: u32) -> u32 {
+    match s.light_scale {
+        0 if s.auto_scale != 0 => s.auto_scale,
+        0 => if w * h > 1_500_000 { 3 } else { 2 },
+        n => n,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Settings, st: &Streamer, w: u32, h: u32, frame: u32, motion: u32, samples: u32, display_flags: u32) -> Params {
     let still = camera_still(cam, prev);
@@ -200,20 +219,28 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
         prev_fwd: [pf.x, pf.y, pf.z, (prev.fov_y * 0.5).tan()],
         cam_delta: [delta.x, delta.y, delta.z, history],
         // The pure voxel view traces its camera rays in the same pass, so it stays at full resolution.
-        misc: [s.features as f32, moon as u32 as f32, sun_h, if s.voxel_view || !s.mesh { 1.0 } else { s.light_scale as f32 }],
+        misc: [s.features as f32, moon as u32 as f32, sun_h, if s.voxel_view || !s.mesh { 1.0 } else { light_scale_for(s, w, h) as f32 }],
         lamp: [lamp.x, lamp.y, lamp.z, flame],
         rings: st.ring_uniforms(cam.pos),
     }
 }
 
 /// Chunk meshes visible from the camera (none in the pure voxel view).
-fn visible(cam: &Camera, s: &Settings, st: &Streamer, w: u32, h: u32, out: &mut Vec<Draw>) {
+///
+/// With `occlusion`, chunks hidden behind nearer ones are left out, going
+/// by what the renderer saw a frame or two ago, and this frame is captured
+/// for the frames to come. Returns how many were left out.
+fn visible(cam: &Camera, s: &Settings, st: &Streamer, r: &mut Renderer, occlusion: bool, out: &mut Vec<Draw>) -> usize {
     out.clear();
+    r.occl_view = None;
     if s.mesh && !s.voxel_view {
-        let (f, r, u) = cam.basis();
+        let (f, right, u) = cam.basis();
         let tan_y = (cam.fov_y * 0.5).tan();
-        st.draw_list(&stream::View { pos: cam.pos, fwd: f, right: r, up: u, tan_x: tan_y * w as f32 / h as f32, tan_y }, out);
+        let view = stream::View { pos: cam.pos, fwd: f, right, up: u, tan_x: tan_y * r.width as f32 / r.height as f32, tan_y };
+        r.occl_view = occlusion.then_some(view);
+        return st.draw_list(&view, out, if occlusion { r.occluders() } else { None });
     }
+    0
 }
 
 fn save_ops(ops: &[Op], path: &str) -> std::io::Result<usize> {
@@ -324,6 +351,13 @@ struct App {
     walker: walk::Walker,
     /// Smoothed frame time (ms) for the readout.
     frame_ms: f32,
+    /// Automatic lighting resolution: seconds spent too slow, seconds with
+    /// room to spare, and seconds to wait after a change.
+    /// Chunks left out of the last frame as hidden.
+    hidden: usize,
+    auto_slow: f32,
+    auto_fast: f32,
+    auto_wait: f32,
     keys: HashSet<KeyCode>,
     draws: Vec<Draw>,
     grabbed: bool,
@@ -448,8 +482,9 @@ impl App {
             }
             KeyCode::F1 => self.settings.overlay = !self.settings.overlay,
             KeyCode::F7 => {
-                self.settings.light_scale = 3 - self.settings.light_scale;
-                println!("lighting at {} resolution", if self.settings.light_scale == 1 { "full" } else { "half" });
+                self.settings.light_scale = (self.settings.light_scale + 1) % 4;
+                self.settings.auto_scale = 0;
+                println!("lighting at {} resolution", ["automatic", "full", "half", "a third of the"][self.settings.light_scale as usize]);
                 self.samples = 0;
                 self.light_changed = true;
             }
@@ -524,9 +559,7 @@ impl ApplicationHandler for App {
             .with_inner_size(winit::dpi::LogicalSize::new(1280, 720));
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         let size = window.inner_size();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
-            el.owned_display_handle(),
-        )));
+        let instance = make_instance(|| wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(el.owned_display_handle())));
         let (n, r) = (self.settings.rings, self.settings.ring_chunks);
         let renderer = pollster::block_on(Renderer::new(
             instance,
@@ -642,7 +675,7 @@ impl ApplicationHandler for App {
                     self.motion = self.motion.wrapping_add(1);
                 }
                 let p = make_params(&self.cam, &self.prev_cam, history, self.time as f32, &self.settings, st, r.width, r.height, self.frame, self.motion, out_samples, r.gamma_correct() as u32 | load_flags);
-                visible(&self.cam, &self.settings, st, r.width, r.height, &mut self.draws);
+                self.hidden = visible(&self.cam, &self.settings, st, r, self.settings.occlusion, &mut self.draws);
                 r.render(&p, &self.draws);
                 self.prev_cam = self.cam;
                 self.light_changed = false;
@@ -650,6 +683,45 @@ impl ApplicationHandler for App {
                 self.samples += 1;
                 self.frames_since_title += 1;
                 self.frame_ms += (real_dt * 1000.0 - self.frame_ms) * 0.15;
+                // Lighting resolution follows the frame rate (when left to
+                // choose): coarser after a second under about 55 frames a
+                // second; finer again once the GPU's own timings say the
+                // finer lighting would still fit in a frame with room to
+                // spare, for four seconds. Each change restarts the
+                // lighting's history, so they are kept few and far between.
+                // (Going by the GPU's own time, not the frame's: a frame can
+                // be slow because new terrain is being built while you run,
+                // and coarser lighting does nothing for that.)
+                if self.settings.light_scale == 0 && !self.loading {
+                    let now_scale = light_scale_for(&self.settings, r.width, r.height);
+                    self.auto_wait = (self.auto_wait - real_dt).max(0.0);
+                    let gpu = r.gpu_ms().map(|ms| (ms.iter().sum::<f32>(), ms[1] + ms[2]));
+                    let too_slow = match gpu {
+                        Some((all, _)) => all > 16.0,
+                        None => self.frame_ms > 18.2 && st.outstanding == 0,
+                    };
+                    self.auto_slow = if too_slow { self.auto_slow + real_dt } else { 0.0 };
+                    let finer_fits = now_scale > 2 && gpu.is_some_and(|(all, light)| {
+                        let k = (now_scale as f32 / (now_scale - 1) as f32).powi(2);
+                        all + light * (k - 1.0) < 12.5
+                    });
+                    self.auto_fast = if finer_fits { self.auto_fast + real_dt } else { 0.0 };
+                    let next = if self.auto_wait > 0.0 {
+                        now_scale
+                    } else if self.auto_slow > 2.0 && now_scale < 3 {
+                        now_scale + 1
+                    } else if self.auto_fast > 4.0 {
+                        now_scale - 1
+                    } else {
+                        now_scale
+                    };
+                    if next != now_scale {
+                        self.settings.auto_scale = next;
+                        (self.auto_slow, self.auto_fast, self.auto_wait) = (0.0, 0.0, 3.0);
+                        self.samples = 0;
+                        self.light_changed = true;
+                    }
+                }
                 if self.frame.is_multiple_of(8) {
                     if self.settings.overlay {
                         let f = self.settings.features;
@@ -663,8 +735,8 @@ impl ApplicationHandler for App {
                             }
                             None => lines.push("NO GPU PASS TIMERS".into()),
                         }
-                        lines.push(format!("TRIS {:.2}M IN {}", self.draws.iter().map(|d| d.index_count as f64 / 3e6).sum::<f64>(), self.draws.len()));
-                        lines.push(format!("SH{} GR{} AO{} RF{} L1/{}", f & 1, f >> 1 & 1, f >> 2 & 1, f >> 3 & 1, self.settings.light_scale));
+                        lines.push(format!("TRIS {:.2}M IN {}-{}", self.draws.iter().map(|d| d.index_count as f64 / 3e6).sum::<f64>(), self.draws.len() + self.hidden, self.hidden));
+                        lines.push(format!("SH{} GR{} AO{} RF{} L1/{}", f & 1, f >> 1 & 1, f >> 2 & 1, f >> 3 & 1, light_scale_for(&self.settings, r.width, r.height)));
                         let hour = self.settings.tod.map_or("BY HAND".to_string(), |h| format!("{:.1}H", h));
                         lines.push(format!("{:.0}MB {} {}", st.gpu_bytes_used() as f64 / 1e6, if self.settings.walk { "WALK" } else { "FLY" }, hour));
                         r.write_overlay(Some(&lines));
@@ -743,7 +815,7 @@ fn main() {
         // Late afternoon: low warm sun, long shadows.
         sun_az: 1.3,
         sun_el: 0.36,
-        bounces: arg(&args, "--bounces").unwrap_or(2),
+        bounces: arg(&args, "--bounces").unwrap_or(1),
         exposure: 0.7,
         rings: 0,
         ring_chunks: 0,
@@ -756,7 +828,9 @@ fn main() {
         cycle: false,
         walk: !args.iter().any(|a| a == "--fly-mode"),
         overlay: true,
-        light_scale: arg(&args, "--light-scale").unwrap_or(2),
+        light_scale: arg(&args, "--light-scale").unwrap_or(0),
+        auto_scale: 0,
+        occlusion: !args.iter().any(|a| a == "--no-occlusion"),
         lamp: DVec3::new(
             (terrain::HOUSE_X as f32 + terrain::LAMP_POS[0]) as f64,
             (terrain::house_floor() + terrain::LAMP_POS[1]) as f64,
@@ -801,6 +875,10 @@ fn main() {
         keys: HashSet::new(),
         walker,
         frame_ms: 16.0,
+        hidden: 0,
+        auto_slow: 0.0,
+        auto_fast: 0.0,
+        auto_wait: 0.0,
         draws: Vec::new(),
         grabbed: false,
         raw_motion: false,
@@ -813,6 +891,22 @@ fn main() {
         frames_since_title: 0,
     };
     event_loop.run_app(&mut app).expect("run");
+}
+
+/// The graphics instance. On Windows: Vulkan if the machine has it, DirectX 12
+/// otherwise (unless `WGPU_BACKEND` names one). Elsewhere: the usual choice.
+fn make_instance(desc: impl Fn() -> wgpu::InstanceDescriptor) -> wgpu::Instance {
+    if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+        for backends in [wgpu::Backends::VULKAN, wgpu::Backends::DX12] {
+            let mut d = desc();
+            d.backends = backends;
+            let instance = wgpu::Instance::new(d);
+            if !pollster::block_on(instance.enumerate_adapters(backends)).is_empty() {
+                return instance;
+            }
+        }
+    }
+    wgpu::Instance::new(desc())
 }
 
 fn wait_loaded(st: &mut Streamer, r: &mut Renderer) {
@@ -831,13 +925,24 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
     let spp: u32 = arg(args, "--spp").unwrap_or(64);
     let (n, rc) = (settings.rings, settings.ring_chunks);
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let instance = make_instance(wgpu::InstanceDescriptor::new_without_display_handle_from_env);
     let mut r = pollster::block_on(Renderer::new(instance, None, w, h, Streamer::grid_words(n, rc), Streamer::supers_words(n, rc)));
     let mut st = Streamer::new(n, rc, settings.base, settings.mesh, &r);
 
     let t0 = Instant::now();
     st.set_camera(cam.pos);
     wait_loaded(&mut st, &mut r);
+    if std::env::args().any(|a| a == "--profile-load") {
+        // Where the loading time went: per stage, summed over the worker
+        // threads, and what that is in seconds of waiting.
+        let wall = t0.elapsed().as_secs_f64();
+        let ns: Vec<f64> = chunk::STAGE_NS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9).collect();
+        let total: f64 = ns.iter().sum();
+        println!("load profile: {wall:.1} s of waiting, {total:.0} s of work on the generation threads");
+        for (name, t) in chunk::STAGES.iter().zip(&ns) {
+            println!("  {name:<26}{:5.1} %  {t:7.1} s", 100.0 * t / total);
+        }
+    }
     println!(
         "loaded {} rings of {}^3 chunks ({} cm cells) in {:.1} s: {} chunks, {:.2} M triangles, {:.0} MB used on GPU ({:.0} MB reserved)",
         n,
@@ -895,6 +1000,7 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
     }
     let t0 = Instant::now();
     let mut draws = Vec::new();
+    let mut hidden = 0usize;
     let moving: u32 = arg(args, "--moving").unwrap_or(0);
     let time: f32 = arg(args, "--time").unwrap_or(0.0);
     if moving > 0 {
@@ -925,7 +1031,7 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
             }
             st.set_camera(cam.pos);
             st.pump(&mut r, Duration::from_millis(2));
-            visible(&cam, &settings, &st, w, h, &mut draws);
+            hidden = visible(&cam, &settings, &st, &mut r, settings.occlusion, &mut draws);
             let p = make_params(&cam, &prev, history_cap(&settings, if hold { i.saturating_sub(moving - settle.min(moving)) } else { 0 }, false), time + if freeze { 0.0 } else { i as f32 / 60.0 }, &settings, &st, w, h, i, if hold { moving - settle.min(moving) } else { i }, 0, 2);
             r.trace_only(&p, &draws);
             r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
@@ -939,9 +1045,14 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
         if r.gpu_ms().is_some() {
             println!("GPU ms per frame: mesh {:.2}, trace {:.2}, blur {:.2}, shade {:.2}, bloom {:.2}", pass_ms[0], pass_ms[1], pass_ms[2], pass_ms[3], pass_ms[4]);
         }
+        if settings.occlusion {
+            println!("occlusion: {hidden} chunks hidden, {} drawn, {:.2} M triangles", draws.len(), draws.iter().map(|d| d.index_count as f64 / 3e6).sum::<f64>());
+        } else {
+            println!("no occlusion: {} drawn, {:.2} M triangles", draws.len(), draws.iter().map(|d| d.index_count as f64 / 3e6).sum::<f64>());
+        }
         println!("rendered {moving} moving frames at {w}x{h} in {:.2} s (denoiser {})", t0.elapsed().as_secs_f64(), if settings.denoise { "on" } else { "off" });
     } else {
-        visible(&cam, &settings, &st, w, h, &mut draws);
+        visible(&cam, &settings, &st, &mut r, false, &mut draws);
         println!("drawing {} chunk meshes, {:.2} M triangles", draws.len(), draws.iter().map(|d| d.index_count as f64 / 3e6).sum::<f64>());
         for i in 0..spp {
             let p = make_params(&cam, &cam, history_cap(&settings, i, i == 0), time, &settings, &st, w, h, i, 0, i, 2);

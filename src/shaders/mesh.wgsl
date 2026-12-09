@@ -163,6 +163,112 @@ fn shoot(uv: vec2<f32>) -> bool {
     return leaf(p - vec2<f32>(0.0, 0.62), vec2<f32>(0.0, 1.0), 0.38);
 }
 
+// A camphor shoot: glossy leaves, smooth-edged, oval with a drawn-out point.
+fn camphor_leaf(d: vec2<f32>, dir: vec2<f32>, len: f32) -> bool {
+    let along = dot(d, dir) / len;
+    let side = abs(d.x * dir.y - d.y * dir.x);
+    if (along <= 0.02 || along >= 1.0) {
+        return false;
+    }
+    return side < 0.50 * len * pow(along, 0.6) * pow(1.0 - along, 0.85);
+}
+
+fn camphor_shoot(uv: vec2<f32>) -> bool {
+    let p = vec2<f32>(uv.x - 0.5, uv.y);
+    if (abs(p.x) < 0.010 && p.y < 0.66) {
+        return true;
+    }
+    for (var k = 0; k < 5; k++) {
+        let s = select(-1.0, 1.0, (k & 1) == 1);
+        let foot = vec2<f32>(0.0, 0.05 + f32(k) * 0.125);
+        if (camphor_leaf(p - foot, normalize(vec2<f32>(s * 0.78, 0.62)), 0.40)) {
+            return true;
+        }
+    }
+    return camphor_leaf(p - vec2<f32>(0.0, 0.62), vec2<f32>(0.0, 1.0), 0.36);
+}
+
+// A conifer twig `len` long up the middle of `p`, with needles `needle`
+// long from `y_from` up, both sides, slanting toward its tip (`slope` =
+// rise per unit sideways), one every `gap`.
+fn frond(p: vec2<f32>, len: f32, y_from: f32, needle: f32, slope: f32, gap: f32) -> bool {
+    if (abs(p.x) < 0.009 && p.y > 0.0 && p.y < len) {
+        return true;
+    }
+    let y0 = p.y - abs(p.x) * slope;   // where on the twig this needle starts
+    if (y0 < y_from || y0 > len) {
+        return false;
+    }
+    let reach = needle * (1.0 - 0.45 * (y0 - y_from) / (len - y_from)) / sqrt(1.0 + slope * slope);
+    return abs(p.x) < reach && fract(y0 / gap + 0.5 * step(0.0, p.x)) < 0.36;
+}
+
+// A pine shoot: a bare twig ending in a brush of long needles that fan
+// out and forward from its last third.
+fn pine_tuft(p: vec2<f32>) -> bool {
+    if (abs(p.x) < 0.010 && p.y > 0.0 && p.y < 0.5) {
+        return true;
+    }
+    for (var k = 0; k < 2; k++) {
+        let d = p - vec2<f32>(0.0, 0.30 + 0.18 * f32(k));
+        let r = length(d);
+        let a = atan2(d.x, d.y);   // 0 = along the twig
+        let n = floor(a / 0.14 + 0.5 * f32(k));
+        let reach = 0.36 + 0.10 * fract(sin(n * 12.9898 + f32(k)) * 43758.5453);
+        if (abs(a) < 1.35 && r > 0.02 && r < reach && abs(fract(a / 0.14 + 0.5 * f32(k)) - 0.5) * 0.14 * r < 0.0055) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A fir spray: a flat frond of short needles, with a side frond each way.
+fn fir_spray(p: vec2<f32>) -> bool {
+    if (frond(p, 0.92, 0.04, 0.11, 0.6, 0.032)) {
+        return true;
+    }
+    for (var k = 0; k < 2; k++) {
+        let s = select(-1.0, 1.0, k == 1);
+        let q = p - vec2<f32>(0.0, 0.22 + 0.2 * f32(k));
+        let dir = vec2<f32>(s * 0.72, 0.69);
+        let local = vec2<f32>(q.x * dir.y - q.y * dir.x, dot(q, dir));
+        if (frond(local, 0.52, 0.03, 0.09, 0.6, 0.032)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A birch twig: a thread with small leaves hanging off it on stalks, left
+// and right. The leaf is a rounded triangle with a drawn-out point and a
+// toothed edge.
+fn birch_leaf(d: vec2<f32>, dir: vec2<f32>, len: f32) -> bool {
+    let along = dot(d, dir) / len;
+    let side = abs(d.x * dir.y - d.y * dir.x);
+    if (along <= 0.0 || along >= 1.0) {
+        return side < 0.006 && along > -0.35 && along <= 0.0;   // its stalk
+    }
+    let body = min(along * 5.0, 1.0) * pow(1.0 - along, 0.75);
+    let teeth = 0.90 + 0.10 * cos(along * 60.0);
+    return side < 0.44 * len * body * teeth;
+}
+
+fn birch_shoot(uv: vec2<f32>) -> bool {
+    let p = vec2<f32>(uv.x - 0.5, uv.y);
+    if (abs(p.x) < 0.007 && p.y < 0.86) {
+        return true;
+    }
+    for (var k = 0; k < 6; k++) {
+        let s = select(-1.0, 1.0, (k & 1) == 1);
+        let dir = normalize(vec2<f32>(s * 0.90, 0.25 + 0.06 * f32(k % 3)));
+        let foot = vec2<f32>(0.0, 0.06 + f32(k) * 0.13) + dir * 0.09;
+        if (birch_leaf(p - foot, dir, 0.27)) {
+            return true;
+        }
+    }
+    return birch_leaf(p - vec2<f32>(0.0, 0.84), vec2<f32>(0.0, 1.0), 0.15);
+}
+
 struct FOut {
     @location(0) pos: vec4<f32>,
     @location(1) nrm: vec4<f32>,
@@ -207,7 +313,26 @@ fn fs(v: VOut) -> FOut {
     if ((mat == 14u || mat == 15u) && card) {
         // Sprigs dissolve before their leaves are pixel-sized (they would sparkle).
         let on_twig = ((v.info >> 13u) & 1u) != 0u;
-        if (pattern < smoothstep(3.0, 7.0, px_cm) || (on_twig && !shoot(v.uv)) || (!on_twig && !sprig(v.uv, mat == 15u))) {
+        // Which tree's leaves: bits 14 and 15 (see `chunk::shade_kind`).
+        let kind = (v.info >> 14u) & 3u;
+        var drawn = false;
+        if (!on_twig) {
+            drawn = sprig(v.uv, mat == 15u);
+        } else if (mat == 15u) {
+            let p = vec2<f32>(v.uv.x - 0.5, v.uv.y);
+            if (kind == 1u) {
+                drawn = fir_spray(p);
+            } else {
+                drawn = pine_tuft(p);
+            }
+        } else if (kind == 1u) {
+            drawn = birch_shoot(v.uv);
+        } else if (kind == 2u) {
+            drawn = camphor_shoot(v.uv);
+        } else {
+            drawn = shoot(v.uv);
+        }
+        if (pattern < smoothstep(3.0, 7.0, px_cm) || !drawn) {
             discard;
         }
         // (The normal is kept as it is, even seen from behind: a leaf is
@@ -234,12 +359,33 @@ fn fs(v: VOut) -> FOut {
         } else {
             k += 0.6 * mix(0.5, wnoise(v.wp / 8.0, 255), fine_w);
         }
-        let thr = mix(0.34, 0.57, (1.0 - facing) * (1.0 - facing)) * mix(0.72, 1.0, fine_w) * (1.0 - smoothstep(4.0, 9.0, px_cm));
+        var thr = mix(0.34, 0.57, (1.0 - facing) * (1.0 - facing)) * mix(0.72, 1.0, fine_w) * (1.0 - smoothstep(4.0, 9.0, px_cm));
+        let mass = ((v.info >> 13u) & 1u) != 0u;
+        if (mass) {
+            // A mass of leaves on twigs keeps a ragged outline from far
+            // away too: toward its silhouette most of it is cut away, in
+            // pieces the size of a spray of leaves (bigger ones further
+            // off, so they never shrink to sparkling pixels), and a few
+            // holes are left in its face.
+            let edge = (1.0 - facing) * (1.0 - facing);
+            let big = wnoise(v.wp / 128.0, 15);
+            k = mix(0.55 * wnoise(v.wp / 32.0, 63) + 0.45 * big, big, smoothstep(6.0, 16.0, px_cm));
+            thr = (0.27 + 0.55 * edge) * (1.0 - smoothstep(25.0, 50.0, px_cm));
+            if (mat == 14u && ((v.info >> 14u) & 3u) == 1u) {
+                // Birch: light, open foliage you see through, even from far away.
+                thr = (0.46 + 0.42 * edge) * (1.0 - 0.45 * smoothstep(25.0, 60.0, px_cm));
+            }
+        }
         if (k < thr) {
             discard;
         }
         if (dot(n, v.rel) > 0.0) {
             n = -n; // the inside surface, seen through a gap
+        }
+        if (mass) {
+            // Lit like its leaves, which mostly face the sky: a softer
+            // falling-off of the light round the shape than a solid has.
+            n = normalize(n + vec3<f32>(0.0, 0.55, 0.0));
         }
     }
     if (((v.info >> 8u) & 1u) != 0u) {

@@ -51,7 +51,7 @@ fn form(sp: Species) -> Form {
     match sp {
         Species::Oak => Form { height: (1300.0, 2100.0), girth: 0.036, fork: (0.26, 0.38), boughs: (5, 7), reach: (0.32, 0.44), pitch: (0.25, 0.80), rise: 0.40, clump: 0.125, flat: 0.68, lean: 0.07, leaf: t::LEAVES },
         Species::Camphor => Form { height: (2400.0, 3300.0), girth: 0.030, fork: (0.22, 0.32), boughs: (7, 9), reach: (0.36, 0.46), pitch: (0.20, 0.85), rise: 0.45, clump: 0.105, flat: 0.72, lean: 0.05, leaf: t::LEAVES },
-        Species::Birch => Form { height: (900.0, 1500.0), girth: 0.012, fork: (0.40, 0.55), boughs: (4, 6), reach: (0.15, 0.22), pitch: (0.70, 1.10), rise: 0.20, clump: 0.085, flat: 1.00, lean: 0.05, leaf: t::LEAVES },
+        Species::Birch => Form { height: (1100.0, 1800.0), girth: 0.0105, fork: (0.40, 0.55), boughs: (4, 6), reach: (0.15, 0.22), pitch: (0.70, 1.10), rise: 0.20, clump: 0.085, flat: 1.00, lean: 0.05, leaf: t::LEAVES },
         Species::Pine => Form { height: (800.0, 1500.0), girth: 0.020, fork: (0.50, 0.65), boughs: (4, 6), reach: (0.28, 0.40), pitch: (-0.05, 0.30), rise: 0.10, clump: 0.150, flat: 0.36, lean: 0.24, leaf: t::NEEDLES },
         Species::Fir => Form { height: (1400.0, 2700.0), girth: 0.016, fork: (0.12, 0.18), boughs: (7, 10), reach: (0.17, 0.22), pitch: (0.0, 0.0), rise: 0.0, clump: 0.0, flat: 0.0, lean: 0.03, leaf: t::NEEDLES },
         Species::Bush => Form { height: (110.0, 260.0), girth: 0.03, fork: (0.2, 0.3), boughs: (3, 6), reach: (0.35, 0.60), pitch: (0.2, 0.9), rise: 0.0, clump: 0.33, flat: 0.80, lean: 0.0, leaf: t::LEAVES },
@@ -86,6 +86,10 @@ struct Sink<'a> {
     s: f32,
     out: &'a mut Vec<Prim>,
     leaf: u8,
+    bark: u8,
+    /// The material of the foliage masses round twigs, and of the twigs in them.
+    shade: u8,
+    twig: u8,
     /// Bounding box of the clumps merged so far.
     merged: Option<(Vec3, Vec3)>,
     /// Leaves on twigs instead of masses of foliage, where the cells are fine enough.
@@ -95,7 +99,7 @@ struct Sink<'a> {
 impl Sink<'_> {
     fn stick(&mut self, a: Vec3, b: Vec3, r: f32) {
         if r >= self.s * 0.3 {
-            self.out.push(Prim::capsule(a, b, r, t::BARK));
+            self.out.push(Prim::capsule(a, b, r, self.bark));
         }
     }
 
@@ -135,7 +139,7 @@ impl Sink<'_> {
 /// Grows one tree standing at `foot` (cm) into `out`, for cells `s` cm wide.
 /// `age` scales it: 1 = full-grown, 0.3 = a young tree.
 pub fn grow(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut Vec<Prim>) {
-    grow_as(sp, foot, seed, age, s, out, false)
+    grow_as(sp, foot, seed, age, s, out, true)
 }
 
 /// As `grow`. With `twiggy`, a tree seen up close (4 cm cells) has no
@@ -149,7 +153,7 @@ pub fn grow_as(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut V
     let r0 = ht * f.girth * (0.6 + 0.4 * age);
     let lean = rng.around() * f.lean * rng.unit();
     let up = (Vec3::Y + lean).normalize();
-    let mut sink = Sink { s: s as f32, out, leaf: f.leaf, merged: None, twiggy };
+    let mut sink = Sink { s: s as f32, out, leaf: f.leaf, bark: t::BARK, shade: t::SHADE, twig: t::TWIG, merged: None, twiggy };
 
     if sp == Species::Bush {
         // Three habits: a rounded shrub of many small clumps, a low
@@ -160,7 +164,8 @@ pub fn grow_as(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut V
                     let rc = ht * rng.range((0.17, 0.30));
                     let c = foot + rng.around() * ht * rng.range((0.0, 0.45)) + Vec3::Y * rng.range((rc * 0.5, ht * 0.75));
                     sink.stick(foot - Vec3::Y * 8.0, c, 2.5);
-                    sink.clump(c, Vec3::new(rc * rng.range((0.8, 1.3)), rc * rng.range((0.6, 0.95)), rc * rng.range((0.8, 1.3))));
+                    let radii = Vec3::new(rc * rng.range((0.8, 1.3)), rc * rng.range((0.6, 0.95)), rc * rng.range((0.8, 1.3)));
+                    mass(&mut sink, &mut rng, c - Vec3::Y * radii.y * 0.5, c, radii);
                 }
             }
             1 => {
@@ -168,7 +173,8 @@ pub fn grow_as(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut V
                     let rc = ht * rng.range((0.20, 0.34));
                     let c = foot + rng.around() * ht * rng.range((0.1, 0.95)) + Vec3::Y * rc * rng.range((0.25, 0.6));
                     sink.stick(foot - Vec3::Y * 8.0, c, 2.5);
-                    sink.clump(c, Vec3::new(rc * rng.range((0.9, 1.4)), rc * 0.5, rc * rng.range((0.9, 1.4))));
+                    let radii = Vec3::new(rc * rng.range((0.9, 1.4)), rc * 0.5, rc * rng.range((0.9, 1.4)));
+                    mass(&mut sink, &mut rng, c - Vec3::Y * radii.y * 0.5, c, radii);
                 }
             }
             _ => {
@@ -181,7 +187,8 @@ pub fn grow_as(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut V
                     for _ in 0..2 {
                         let rc = tall * rng.range((0.10, 0.17));
                         let c = top + rng.around() * rc * 0.8 - Vec3::Y * rc * rng.range((0.0, 0.9));
-                        sink.clump(c, Vec3::new(rc * rng.range((0.8, 1.3)), rc * rng.range((0.6, 0.9)), rc * rng.range((0.8, 1.3))));
+                        let radii = Vec3::new(rc * rng.range((0.8, 1.3)), rc * rng.range((0.6, 0.9)), rc * rng.range((0.8, 1.3)));
+                        mass(&mut sink, &mut rng, top, c, radii);
                     }
                 }
             }
@@ -192,6 +199,11 @@ pub fn grow_as(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut V
 
     if sp == Species::Fir {
         let top = foot + up * ht;
+        (sink.shade, sink.leaf) = (t::FIR_SHADE, t::FIR_SHADE);
+        if sink.s <= 16.0 {
+            fir(&mut sink, &mut rng, foot, up, ht, r0);
+            return;
+        }
         sink.stick(foot - Vec3::Y * 30.0, foot + up * ht * 0.5, r0);
         sink.stick(foot + up * ht * 0.5, foot + up * ht * 0.92, r0 * 0.55);
         let tiers = rng.count(f.boughs);
@@ -217,8 +229,22 @@ pub fn grow_as(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut V
         return;
     }
 
-    if sp == Species::Oak {
-        oak(&mut sink, &mut rng, foot, up, ht, r0, age);
+    if sp == Species::Oak || sp == Species::Camphor {
+        if sp == Species::Camphor {
+            // Its own leaves, drawn in the masses only: its twigs are bare wood.
+            (sink.shade, sink.twig, sink.leaf) = (t::CAMPHOR_SHADE, t::BARK, t::CAMPHOR_SHADE);
+        }
+        oak(&mut sink, &mut rng, foot, up, ht, r0, age, if sp == Species::Oak { &OAK } else { &CAMPHOR });
+        sink.finish();
+        return;
+    }
+    if sp == Species::Pine {
+        pine(&mut sink, &mut rng, foot, up, ht, r0, age);
+        sink.finish();
+        return;
+    }
+    if sp == Species::Birch {
+        birch(&mut sink, &mut rng, foot, ht, r0, age);
         sink.finish();
         return;
     }
@@ -298,46 +324,86 @@ const OAK_PAD: f32 = 0.098;
 ///
 /// The crown is grown backwards: first the points on the dome where foliage
 /// should be, then limbs that divide until each point has its own twig.
-fn oak(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, age: f32) {
+/// The camphor shares this build, with other proportions (`habit`): a
+/// shorter, more massive trunk, more limbs, and a wider, fuller dome.
+struct Habit {
+    /// Height of the fork as a share of the tree's (and at least so many cm when full-grown).
+    fork: (f32, f32),
+    fork_min: f32,
+    /// How far the crown reaches sideways, as a share of the height.
+    reach: f32,
+    /// How many twig ends, against an oak's.
+    ends: f32,
+}
+
+const OAK: Habit = Habit { fork: (0.17, 0.25), fork_min: 330.0, reach: OAK_REACH, ends: 1.0 };
+const CAMPHOR: Habit = Habit { fork: (0.10, 0.15), fork_min: 260.0, reach: 0.52, ends: 1.3 };
+
+#[allow(clippy::too_many_arguments)]
+fn oak(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, age: f32, habit: &Habit) {
     // In a wood an oak is drawn up toward the light: a longer trunk and a
     // narrow crown. Alone in a field it spreads.
     let open = 1.0 - t::smoothstep(0.15, 0.5, t::forest(foot.x as i32, foot.z as i32));
     // (An old one carries its first limbs at least 3 m up.)
-    let fork_h = (ht * (rng.range((0.17, 0.25)) + 0.2 * (1.0 - open))).max(330.0 * age.min(1.0));
+    let fork_h = (ht * (rng.range(habit.fork) + 0.2 * (1.0 - open))).max(habit.fork_min * age.min(1.0));
     let fork = foot + up * fork_h;
-    // The trunk tapers from a swollen foot to the fork.
-    sink.stick(foot - Vec3::Y * 30.0, foot + up * r0 * 0.7, r0 * 1.12);
-    taper(sink, foot, foot + up * fork_h * 0.5 + rng.around() * r0 * 0.25, fork, r0 * 1.04, r0 * 0.86, 4);
-    // Buttress roots: each leaves the trunk a little way up, sweeps out and
-    // down, thins to nothing as it enters the ground, and forks on the way.
-    let roots = 5 + (rng.unit() * 3.0) as u32;
-    let turn = rng.unit() * t::TURN;
-    for i in 0..roots {
-        let az = turn + (i as f32 + rng.range((-0.3, 0.3))) * t::TURN / roots as f32;
-        let d = Vec3::new(az.cos(), 0.0, az.sin());
-        let side = Vec3::new(-d.z, 0.0, d.x);
-        let start = foot + d * r0 * 0.45 + Vec3::Y * r0 * rng.range((1.3, 2.3));
-        let reach = r0 * rng.range((2.6, 4.2));
-        let end = foot + (d + side * rng.range((-0.35, 0.35))) * reach - Vec3::Y * r0 * 0.45;
-        let knee = foot + d * (r0 * 1.25 + reach * 0.25) + side * reach * rng.range((-0.15, 0.15)) + Vec3::Y * r0 * rng.range((0.25, 0.5));
-        let thick = r0 * rng.range((0.34, 0.5));
-        taper(sink, start, knee, end, thick, thick * 0.22, 5);
-        // The fork: a thinner root leaving at the knee, to one side.
-        let to = if rng.unit() < 0.5 { 1.0 } else { -1.0 };
-        let end2 = knee + (d * 0.6 + side * to * rng.range((0.5, 0.9))) * reach * 0.6 - Vec3::Y * r0 * 0.7;
-        taper(sink, knee, knee.lerp(end2, 0.5) + Vec3::Y * r0 * 0.1, end2, thick * 0.6, thick * 0.15, 3);
+    // The trunk tapers from the fork down, and near the ground it spreads:
+    // a bell, wider and wider toward the soil.
+    let flare = r0 * 3.0;
+    let lean = rng.around() * r0 * 0.25;
+    if sink.s <= 64.0 {
+        taper(sink, foot + up * flare, foot + up * fork_h * 0.5 + lean, fork, r0 * 1.0, r0 * 0.86, 4);
+    }
+    let steps = if sink.s <= 64.0 { 6 } else { 1 };
+    for k in 0..steps {
+        let (h0, h1) = (flare * k as f32 / steps as f32, flare * (k + 1) as f32 / steps as f32);
+        let bell = 1.0 + 0.42 * (-(h0 + h1) * 0.5 / (r0 * 1.1)).exp();
+        let top = if steps == 1 { fork } else { foot + up * h1 };
+        sink.stick(foot + up * h0 - Vec3::Y * if k == 0 { 30.0 } else { 0.0 }, top, r0 * if steps == 1 { 0.95 } else { bell });
+    }
+    // The roots are that spreading carried on: each begins inside the bell
+    // as a ridge down the trunk's flank, low, runs out along the ground half
+    // buried, thinning, and sinks into the soil. Nothing stands off the
+    // trunk like a leg. They follow the ground on a slope.
+    if sink.s <= 64.0 {
+        let ground = |p: Vec3, sunk: f32| Vec3::new(p.x, t::base_height(p.x as i32, p.z as i32).min(foot.y + r0 * 2.0) - sunk, p.z);
+        let roots = 6 + (rng.unit() * 3.0) as u32;
+        let turn = rng.unit() * t::TURN;
+        for i in 0..roots {
+            let az = turn + (i as f32 + rng.range((-0.3, 0.3))) * t::TURN / roots as f32;
+            let d = Vec3::new(az.cos(), 0.0, az.sin());
+            let side = Vec3::new(-d.z, 0.0, d.x);
+            let big = rng.range((0.75, 1.3));
+            let thick = r0 * 0.62 * big;
+            let reach = r0 * rng.range((3.4, 5.2)) * big;
+            // The ridge: its top is inside the trunk, so it grows out of the
+            // bark gradually on the way down.
+            let start = foot + d * r0 * 0.62 + Vec3::Y * r0 * rng.range((1.5, 2.1));
+            let heel = ground(foot + d * r0 * 1.25, -thick * 0.35);
+            let run = (d + side * rng.range((-0.4, 0.4))).normalize();
+            let mid = ground(foot + d * r0 * 1.25 + run * reach * 0.45 + side * reach * rng.range((-0.1, 0.1)), thick * 0.05);
+            let end = ground(foot + d * r0 * 1.25 + run * reach, thick * 0.55);
+            taper(sink, start, start.lerp(heel, 0.6) - d * r0 * 0.1, heel, thick * 0.92, thick, 3);
+            taper(sink, heel, heel.lerp(mid, 0.5) + Vec3::Y * thick * 0.08, mid, thick, thick * 0.5, 4);
+            taper(sink, mid, mid.lerp(end, 0.5), end, thick * 0.5, thick * 0.16, 3);
+            // It forks on the way: a thinner root off to one side.
+            let to = if rng.unit() < 0.5 { 1.0 } else { -1.0 };
+            let from = heel.lerp(mid, rng.range((0.45, 0.9)));
+            let end2 = ground(from + (run * 0.7 + side * to * rng.range((0.5, 0.9))) * reach * 0.5, thick * 0.4);
+            taper(sink, from, from.lerp(end2, 0.5) + side * to * reach * 0.06, end2, thick * 0.55, thick * 0.13, 3);
+        }
     }
 
     // Points on the dome, evenly spread (a spiral), from a little below the
     // fork up to the top.
-    let n = (((13.0 + 17.0 * open) * age.powf(1.5)) as usize).clamp(5, 38);
-    let (rx, ry) = (ht * OAK_REACH * (0.75 + 0.25 * age) * (0.5 + 0.5 * open), ht - fork_h);
+    let n = (((13.0 + 17.0 * open) * age.powf(1.5) * habit.ends) as usize).clamp(5, (38.0 * habit.ends) as usize);
+    let (rx, ry) = (ht * habit.reach * (0.75 + 0.25 * age) * (0.5 + 0.5 * open), ht - fork_h);
     let turn0 = rng.unit() * t::TURN;
     let squash = rng.range((0.85, 1.0));
     let mut ends: Vec<(f32, Vec3)> = (0..n)
         .map(|i| {
             let az = turn0 + i as f32 * 2.399_963 + rng.range((-0.25, 0.25));
-            let y = 0.04 + 0.96 * (i as f32 + rng.unit()) / n as f32;
+            let y = 0.14 + 0.86 * (i as f32 + rng.unit()) / n as f32;
             let flat = (1.0 - y * y).max(0.0).sqrt();
             let k = rng.range((0.84, 1.0));
             (az.rem_euclid(t::TURN), fork + Vec3::new(az.cos() * flat * rx, y * ry * 0.96, az.sin() * flat * rx * squash) * k)
@@ -368,6 +434,229 @@ fn oak(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, a
     }
 }
 
+/// A mass of foliage at `c`, on a twig from `from`. Up close it is lumpy
+/// and filled with leaves on twigs (see `chunk::twig_leaves`); further off
+/// it is a plain clump, and small ones merge.
+fn mass(sink: &mut Sink, rng: &mut Rng, from: Vec3, c: Vec3, radii: Vec3) {
+    if sink.s > 16.0 {
+        sink.clump(c, radii);
+        return;
+    }
+    sink.out.push(Prim { c, h: radii, mat: sink.shade, shape: SPHERE, r: 4.0 });
+    if sink.s <= 4.0 {
+        for _ in 0..2 {
+            let tip = c + rng.around() * radii.x * rng.range((0.3, 0.8)) + Vec3::Y * radii.y * rng.range((-0.2, 0.6));
+            sink.out.push(Prim::capsule(from, tip, 3.0, sink.bark));
+        }
+    }
+}
+
+/// A pine of the shore, after the red pines of Japanese gardens and coasts:
+/// a crooked, leaning trunk in red plated bark, bare for half its height; a
+/// few long boughs that leave nearly level and turn up at the end; and the
+/// needles in flat-bottomed pads on top of them, like clouds, the shoots
+/// standing up out of each pad.
+fn pine(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, age: f32) {
+    (sink.bark, sink.shade, sink.leaf) = (t::PINE_BARK, t::PINE_SHADE, t::PINE_SHADE);
+    // The trunk: four pieces, each off at its own slant.
+    let mut knots = vec![foot];
+    let mut drift = Vec3::ZERO;
+    for k in 1..=4 {
+        drift += rng.around() * ht * rng.range((0.02, 0.06));
+        knots.push(foot + up * ht * 0.86 * k as f32 / 4.0 + drift);
+    }
+    let thick = |u: f32| (r0 * (1.0 - 0.68 * u)).max(2.5);
+    sink.stick(foot - Vec3::Y * 30.0, foot + Vec3::Y * r0 * 1.2, r0 * 1.25);
+    for k in 0..4 {
+        let (a, b) = (knots[k], knots[k + 1]);
+        let bulge = rng.around() * ht * 0.02;
+        if sink.s <= 64.0 {
+            taper(sink, a, a.lerp(b, 0.5) + bulge, b, thick(k as f32 / 4.0), thick((k + 1) as f32 / 4.0), 3);
+        } else {
+            sink.stick(a, b, thick((k as f32 + 0.5) / 4.0));
+        }
+    }
+    // A few roots showing at the foot.
+    if sink.s <= 16.0 {
+        for _ in 0..rng.count((2, 4)) {
+            let d = rng.around();
+            let end = foot + d * r0 * rng.range((2.5, 4.0));
+            let end = Vec3::new(end.x, t::base_height(end.x as i32, end.z as i32).min(foot.y + r0) - r0 * 0.3, end.z);
+            taper(sink, foot + d * r0 * 0.5 + Vec3::Y * r0 * 0.9, foot + d * r0 * 1.4 + Vec3::Y * r0 * 0.25, end, r0 * 0.42, r0 * 0.12, 3);
+        }
+    }
+    let at = |u: f32| {
+        let f = (u * 4.0).clamp(0.0, 3.999);
+        knots[f as usize].lerp(knots[f as usize + 1], f.fract())
+    };
+    let pad = |sink: &mut Sink, rng: &mut Rng, from: Vec3, c: Vec3, w: f32| {
+        let radii = Vec3::new(w * rng.range((1.15, 1.5)), w * rng.range((0.42, 0.55)), w * rng.range((1.15, 1.5)));
+        mass(sink, rng, from, c + Vec3::Y * radii.y * 0.4, radii);
+    };
+    let w0 = ht * 0.095;
+    let n = ((rng.count((5, 8)) as f32 * (0.5 + 0.5 * age)).round() as u32).max(3);
+    let turn = rng.unit() * t::TURN;
+    for i in 0..n {
+        let u = 0.48 + 0.47 * (i as f32 + rng.unit()) / n as f32;
+        let from = at(u);
+        let az = turn + i as f32 * 2.399_963 + rng.range((-0.4, 0.4));
+        let out = Vec3::new(az.cos(), 0.0, az.sin());
+        let len = ht * rng.range((0.20, 0.34)) * (1.25 - u * 0.7);
+        let mid = from + out * len * 0.55 + Vec3::Y * len * rng.range((-0.08, 0.10));
+        let tip = from + out * len + Vec3::Y * len * rng.range((0.12, 0.28));
+        let rb = (thick(u) * 0.5).max(3.0);
+        taper(sink, from, mid, tip, rb, (rb * 0.6).max(2.6), 3);
+        let on = |v: f32| from.lerp(mid, v).lerp(mid.lerp(tip, v), v);
+        // The pad at its end, and smaller ones back along it and beside it.
+        let w = w0 * rng.range((0.9, 1.25));
+        pad(sink, rng, tip, tip, w);
+        for _ in 0..rng.count((2, 3)) {
+            let v = rng.range((0.45, 0.95));
+            let side = Vec3::new(-out.z, 0.0, out.x) * rng.range((-1.0, 1.0)) * w0 * 1.3;
+            let c = on(v) + side + Vec3::Y * w0 * rng.range((0.15, 0.6));
+            sink.stick(on(v), c, 3.2);
+            let w = w0 * rng.range((0.6, 0.9));
+            pad(sink, rng, on(v), c, w);
+        }
+        sink.group();
+    }
+    // The top: pads round the end of the trunk.
+    let top = knots[4];
+    pad(sink, rng, top, top + Vec3::Y * w0 * 0.3, w0 * 1.2);
+    for _ in 0..2 {
+        let c = top + rng.around() * w0 * rng.range((0.9, 1.5)) - Vec3::Y * w0 * rng.range((0.0, 0.5));
+        sink.stick(top - Vec3::Y * w0 * 0.6, c, 3.2);
+        let w = w0 * rng.range((0.65, 0.95));
+        pad(sink, rng, top, c, w);
+    }
+}
+
+/// A fir up close: one straight stem to the tip, and whorls of branches
+/// round it all the way up, each a little shorter than the one below, so
+/// the tree is a spire. The branches droop under their own weight and lift
+/// at the end, and carry flat sprays of needles along their length.
+fn fir(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32) {
+    let top = foot + up * ht;
+    let thick = |u: f32| (r0 * (1.0 - 0.95 * u)).max(2.4);
+    sink.stick(foot - Vec3::Y * 30.0, foot + up * r0 * 1.5, r0 * 1.2);
+    for k in 0..5 {
+        let (u0, u1) = (k as f32 / 5.0, (k + 1) as f32 / 5.0);
+        sink.stick(foot.lerp(top, u0), foot.lerp(top, u1), thick((u0 + u1) * 0.5));
+    }
+    let start = rng.range((0.12, 0.18));
+    let whorls = ((ht / 115.0) as u32).clamp(6, 15);
+    let reach = ht * rng.range((0.17, 0.22)) * 1.1;
+    for w in 0..whorls {
+        let k = w as f32 / whorls as f32;
+        let p = foot.lerp(top, start + k * (1.0 - start) * 0.96);
+        let len = reach * (1.0 - 0.86 * k) * rng.range((0.85, 1.0));
+        let n = if k < 0.6 { 5 } else { 4 };
+        let turn = rng.unit() * t::TURN;
+        for b in 0..n {
+            let az = turn + (b as f32 + rng.range((-0.2, 0.2))) * t::TURN / n as f32;
+            let out = Vec3::new(az.cos(), 0.0, az.sin());
+            let sag = len * 0.16 * (1.0 - k);
+            let mid = p + out * len * 0.5 - Vec3::Y * sag;
+            let tip = p + out * len - Vec3::Y * sag * 0.6;
+            sink.stick(p, mid, (thick(k) * 0.3).max(2.4));
+            sink.stick(mid, tip, 2.4);
+            // Sprays: one at the end, and one halfway on the longer branches.
+            let spots: &[f32] = if len > 130.0 { &[0.5, 0.95] } else { &[0.8] };
+            for &v in spots {
+                let c = if v < 0.75 { p.lerp(mid, v * 2.0) } else { mid.lerp(tip, v * 2.0 - 1.0) };
+                let wide = len * if spots.len() == 2 { 0.30 } else { 0.42 };
+                sink.out.push(Prim { c, h: Vec3::new(wide, wide * 0.30 + 6.0, wide), mat: sink.shade, shape: SPHERE, r: 4.0 });
+            }
+        }
+    }
+    // The leader.
+    let w = ht * 0.018 + 14.0;
+    sink.out.push(Prim { c: top - up * w, h: Vec3::new(w, w * 2.2, w), mat: sink.shade, shape: SPHERE, r: 0.0 });
+}
+
+/// How far a birch's branches reach and how wide its hanging foliage is, as
+/// fractions of its height.
+const BIRCH_REACH: f32 = 0.17;
+const BIRCH_PAD: f32 = 0.034;
+
+/// A birch, after photographs: slender white stems, often two or three from
+/// one foot leaning apart and straightening as they rise, with no spreading
+/// roots; thin branches that leave the stem steeply upward and arch over;
+/// and light foliage hanging from them in strands, so the crown is a narrow,
+/// airy oval you can see the stems through.
+fn birch(sink: &mut Sink, rng: &mut Rng, foot: Vec3, ht: f32, r0: f32, age: f32) {
+    sink.bark = t::BIRCH;
+    sink.leaf = t::BIRCH_SHADE;
+    let pick = rng.unit();
+    let stems = if age < 0.5 || pick < 0.5 { 1 } else if pick < 0.8 { 2 } else { 3 };
+    let turn = rng.unit() * t::TURN;
+    for i in 0..stems {
+        let az = turn + (i as f32 + rng.range((-0.2, 0.2))) * t::TURN / stems as f32;
+        let d = Vec3::new(az.cos(), 0.0, az.sin());
+        let splay = if stems == 1 { rng.range((0.0, 0.07)) } else { rng.range((0.10, 0.22)) };
+        let h = ht * if i == 0 { 1.0 } else { rng.range((0.75, 0.95)) };
+        let r = r0 * if stems == 1 { 1.0 } else { 0.8 } * h / ht;
+        let base = foot + d * if stems == 1 { 0.0 } else { r * 0.7 };
+        let top = base + d * h * splay * 0.6 + Vec3::Y * h + rng.around() * h * 0.03;
+        let ctrl = base + d * h * splay * 0.9 + Vec3::Y * h * 0.45;
+        let at = |u: f32| base.lerp(ctrl, u).lerp(ctrl.lerp(top, u), u);
+        let thick = |u: f32| (r * (1.0 - 0.9 * u)).max(2.2);
+        // The stem, a little swollen where it meets the ground.
+        sink.stick(base - Vec3::Y * 30.0, base + Vec3::Y * r * 1.4, r * 1.22);
+        let n = if sink.s <= 64.0 { 7 } else { 1 };
+        for k in 0..n {
+            let (u0, u1) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
+            sink.stick(at(u0), at(u1), thick((u0 + u1) * 0.5));
+        }
+        // Branches, spiralling up the stem from a third of the way.
+        let nb = ((16.0 * age.powf(0.7)) as u32).max(6);
+        for k in 0..nb {
+            let u = 0.32 + 0.66 * (k as f32 + rng.unit()) / nb as f32;
+            let p = at(u);
+            let a = k as f32 * 2.399_963 + rng.unit();
+            let out = Vec3::new(a.cos(), 0.0, a.sin());
+            // Longest about halfway up: a narrow oval crown.
+            let shape = (1.0 - ((u - 0.5) / 0.55).powi(2)).max(0.25);
+            let len = ht * BIRCH_REACH * shape * rng.range((0.7, 1.1));
+            let bend = p + (out * 0.35 + Vec3::Y * 0.55) * len;
+            let end = p + out * len * 0.85 + Vec3::Y * len * 0.22;
+            let rb = (thick(u) * 0.4).max(2.3);
+            // (Thin wood is dark on a birch.)
+            sink.bark = if rb >= 3.6 { t::BIRCH } else { t::BARK };
+            taper(sink, p, bend, end, rb, (rb * 0.7).max(2.2), 2);
+            sink.bark = t::BIRCH;
+            let on = |v: f32| p.lerp(bend, v).lerp(bend.lerp(end, v), v);
+            for v in [0.5, 0.78, 1.0] {
+                let w = ht * BIRCH_PAD * shape.sqrt() * rng.range((0.8, 1.25));
+                let radii = Vec3::new(w * rng.range((1.0, 1.3)), w * rng.range((1.5, 2.1)), w * rng.range((1.0, 1.3)));
+                let c = on(v) - Vec3::Y * radii.y * 0.55 + rng.around() * w * 0.3;
+                hanging(sink, rng, on(v), c, radii);
+            }
+        }
+        // And the top of the stem.
+        let w = ht * BIRCH_PAD;
+        hanging(sink, rng, top, top - Vec3::Y * w * 0.6, Vec3::new(w, w * 1.7, w));
+        sink.group();
+    }
+}
+
+/// A mass of a birch's hanging foliage, below `from` on a branch. Up close
+/// it is filled with leaves on falling twigs (see `chunk::twig_leaves`), and
+/// a couple of those twigs are real.
+fn hanging(sink: &mut Sink, rng: &mut Rng, from: Vec3, c: Vec3, radii: Vec3) {
+    if sink.s > 16.0 {
+        sink.clump(c, radii);
+        return;
+    }
+    sink.out.push(Prim { c, h: radii, mat: t::BIRCH_SHADE, shape: SPHERE, r: 5.0 });
+    if sink.s <= 4.0 {
+        for _ in 0..2 {
+            let tip = from + rng.around() * radii.x * rng.range((0.4, 0.9)) - Vec3::Y * radii.y * rng.range((0.5, 1.1));
+            sink.out.push(Prim::capsule(from, tip, 3.0, t::BIRCH_TWIG));
+        }
+    }
+}
+
 /// A curved, tapering piece of wood from `a` to `b`, bending toward `ctrl`,
 /// as a chain of `n` sticks.
 fn taper(sink: &mut Sink, a: Vec3, ctrl: Vec3, b: Vec3, r_a: f32, r_b: f32, n: u32) {
@@ -375,6 +664,11 @@ fn taper(sink: &mut Sink, a: Vec3, ctrl: Vec3, b: Vec3, r_a: f32, r_b: f32, n: u
         let u = k as f32 / n as f32;
         a.lerp(ctrl, u).lerp(ctrl.lerp(b, u), u)
     };
+    if sink.s > 64.0 {
+        // Far away, one stick.
+        sink.stick(a, b, (r_a + r_b) * 0.5);
+        return;
+    }
     for k in 0..n {
         sink.stick(at(k), at(k + 1), r_a + (r_b - r_a) * (k as f32 + 0.5) / n as f32);
     }
@@ -415,13 +709,13 @@ fn limb(sink: &mut Sink, rng: &mut Rng, from: Vec3, r: f32, ends: &mut [Vec3], h
                 let from = elbow.lerp(to, rng.range((0.3, 0.9)));
                 sink.stick(from, at, 4.5);
                 let radii = Vec3::new(w * rng.range((1.25, 1.6)), w * rng.range((0.9, 1.15)), w * rng.range((1.25, 1.6)));
-                sink.out.push(Prim { c: at + Vec3::Y * w * 0.3, h: radii, mat: t::SHADE, shape: SPHERE, r: 4.0 });
+                sink.out.push(Prim { c: at + Vec3::Y * w * 0.3, h: radii, mat: sink.shade, shape: SPHERE, r: 4.0 });
                 let out_from = (at - from).normalize_or(Vec3::X);
                 for _ in 0..7 {
                     let d = (rng.around() + out_from * 0.4 + Vec3::Y * rng.range((-0.1, 0.9))).normalize_or(Vec3::X);
                     let tip = at + d * w * rng.range((0.7, 1.3));
                     if sink.s <= 4.0 {
-                        sink.out.push(Prim::capsule(at, tip, 3.4, t::TWIG));
+                        sink.out.push(Prim::capsule(at, tip, 3.4, sink.twig));
                     }
                 }
             }
@@ -460,6 +754,18 @@ fn spread(sp: Species) -> f32 {
     if sp == Species::Oak {
         return f.height.1 * (OAK_REACH + OAK_PAD * 4.2);
     }
+    if sp == Species::Camphor {
+        return f.height.1 * (CAMPHOR.reach + OAK_PAD * 4.2);
+    }
+    if sp == Species::Pine {
+        return f.height.1 * 1.0;
+    }
+    if sp == Species::Fir {
+        return f.height.1 * 0.42;
+    }
+    if sp == Species::Birch {
+        return f.height.1 * (0.19 + BIRCH_REACH + BIRCH_PAD * 3.0);
+    }
     f.height.1 * (f.reach.1 + f.clump * 5.2 + f.lean * 1.6 + 0.02)
 }
 
@@ -473,7 +779,7 @@ fn ground_for_tree(x: i32, z: i32, clear_of_house: i32) -> Option<f32> {
         return None;
     }
     let slope = (t::base_height(x + 80, z) - t::base_height(x - 80, z)).abs().max((t::base_height(x, z + 80) - t::base_height(x, z - 80)).abs()) / 160.0;
-    if slope > 0.55 || t::cave_field(x, ground as i32 - 60, z, false).0 < 0.001 {
+    if slope > 0.55 || (t::CAVES && t::cave_field(x, ground as i32 - 60, z, false).0 < 0.001) {
         return None;
     }
     Some(ground)
@@ -498,8 +804,21 @@ fn species_at(x: i32, z: i32, ground: f32, h: u32) -> Species {
     if pick < shore * 0.65 + 0.03 {
         return Species::Pine;
     }
-    let grove = t::noise2i(x, z, 5200, t::SEED ^ 0x7B1);
-    if pick > 1.0 - (0.14 + grove * 1.6).clamp(0.02, 0.85) { Species::Birch } else { Species::Oak }
+    Species::Oak
+}
+
+/// The hand-planted birch grove by the house (cm).
+const HOUSE_GROVE: (i32, i32) = (t::HOUSE_X - 1700, t::HOUSE_Z - 900);
+
+/// How strongly a spot belongs to a birch grove (0 = not at all). Birches
+/// do not stand alone: they spread from their roots into colonies, so they
+/// come as groves some tens of metres across, on open ground and at the
+/// edge of the woods.
+fn birch_grove(x: i32, z: i32) -> f32 {
+    let (dx, dz) = ((x - HOUSE_GROVE.0) as f32, (z - HOUSE_GROVE.1) as f32);
+    let planted = 1.0 - t::smoothstep(700.0, 1000.0, (dx * dx + dz * dz).sqrt());
+    let wild = t::smoothstep(0.24, 0.30, t::noise2i(x, z, 4200, t::SEED ^ 0x7B1) + 0.25 * t::noise2i(x, z, 900, t::SEED ^ 0x7B3));
+    planted.max(wild * (1.0 - t::smoothstep(0.55, 0.85, t::forest(x, z))))
 }
 
 /// One layer of the forest: a grid with at most one plant per cell.
@@ -512,7 +831,7 @@ struct Layer {
     max_cell: i32,
 }
 
-const LAYERS: [Layer; 4] = [
+const LAYERS: [Layer; 5] = [
     // Giants, far apart.
     Layer { cell: 2560, salt: 0xA1, chance: |d| (d - 0.55) * 0.9, max_cell: 256 },
     // The canopy, and lone trees out on the meadows.
@@ -521,6 +840,8 @@ const LAYERS: [Layer; 4] = [
     Layer { cell: 320, salt: 0xA3, chance: |d| d * 0.22, max_cell: 64 },
     // Bushes: thickest at the forest's edge.
     Layer { cell: 200, salt: 0xA4, chance: |d| 0.02 + 0.22 * (1.0 - (d - 0.35).abs() * 3.0).max(0.0), max_cell: 16 },
+    // Birch groves: close together, only inside a grove (see `birch_grove`).
+    Layer { cell: 270, salt: 0xA5, chance: |_| 0.62, max_cell: 256 },
 ];
 
 /// All tree shapes that can touch the box x0..x1, z0..z1 (cm), for cells `s` cm wide.
@@ -542,7 +863,8 @@ pub fn place(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<P
             0 => spread(Species::Camphor),
             1 => spread(Species::Oak).max(spread(Species::Pine)),
             2 => spread(Species::Oak) * 0.5,
-            _ => spread(Species::Bush),
+            3 => spread(Species::Bush),
+            _ => spread(Species::Birch),
         };
         let m = widest.ceil() as i32 + g;
         for gz in (z0 - m).div_euclid(g)..=(z1 + m).div_euclid(g) {
@@ -551,7 +873,9 @@ pub fn place(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<P
                 let h2 = t::hash3(gx, 92, gz, t::SEED ^ 0x7EF ^ layer.salt);
                 let (x, z) = (gx * g + (h % (g as u32 * 3 / 4)) as i32, gz * g + ((h >> 10) % (g as u32 * 3 / 4)) as i32);
                 let roll = (h2 & 1023) as f32 / 1023.0;
-                let chance = (layer.chance)(t::forest(x, z));
+                // A birch grove is all birch (with bushes): the other trees keep out.
+                let grove = if li == 3 { 0.0 } else { birch_grove(x, z) };
+                let chance = if li == 4 { (layer.chance)(0.0) * grove } else { (layer.chance)(t::forest(x, z)) * (1.0 - grove) };
                 if roll >= chance {
                     continue;
                 }
@@ -572,6 +896,7 @@ pub fn place(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<P
                     0 => (if ground > 10500.0 { Species::Fir } else { Species::Camphor }, 0.85 + size * 0.15),
                     1 => (species_at(x, z, ground, h2), 0.62 + size * 0.38),
                     2 => (species_at(x, z, ground, h2), 0.22 + size * 0.26),
+                    4 => (Species::Birch, 0.6 + size * 0.4),
                     _ => (Species::Bush, 0.6 + size * 0.4),
                 };
                 let age = age * (1.0 - 0.45 * t::smoothstep(line - 3500.0, line, ground));
@@ -631,7 +956,7 @@ mod tests {
         }
         // A big tree still has foliage at every level; a bush is gone far away.
         for s in [4, 16, 64, 256] {
-            assert!(shapes(Species::Oak, s).iter().any(|p| p.mat == t::LEAVES), "oak has no crown at {s} cm");
+            assert!(shapes(Species::Oak, s).iter().any(|p| p.mat == t::LEAVES || p.mat == t::SHADE), "oak has no crown at {s} cm");
         }
         assert!(shapes(Species::Bush, 256).is_empty());
     }
