@@ -1,5 +1,10 @@
 // ---------------------------------------------------- pass 3: composite ---
 
+const TAA_NEW: f32 = 0.1;    // how much the new frame counts in the anti-aliased picture
+const TAA_NEW_WATER: f32 = 0.2;
+const DETAIL_RELIEF: f32 = 2.2; // how strongly the fine detail texture tilts the surface normal
+const TAA_RANGE: f32 = 1.25; // history is kept within this many standard deviations of the pixel's surroundings
+
 // How rough each material is: 1 = chalky, 0 = mirror.
 fn roughness(m: u32) -> f32 {
     switch m {
@@ -131,8 +136,15 @@ fn contact_ao(px: vec2<u32>, p: vec3<f32>, n: vec3<f32>, dist: f32) -> f32 {
     let focal = f32(params.height) / (2.0 * params.cam_fwd.w);
     let rad = clamp(16.0 / dist * focal, 1.5, 22.0);
     var occ = 0.0;
+    // The eight directions are turned by a different amount for every pixel
+    // and every frame, and the anti-aliasing blend averages the result: the
+    // same eight everywhere showed as faint bands around contact lines.
+    var turn = 0.3;
+    if (feat(F_TAA)) {
+        turn = 0.7854 * fract(52.9829189 * fract(dot(vec2<f32>(px), vec2<f32>(0.06711056, 0.00583715))) + f32(params.frame & 63u) * 0.61803399);
+    }
     for (var k = 0; k < 8; k++) {
-        let a = f32(k) * 0.7854 + 0.3;
+        let a = f32(k) * 0.7854 + turn;
         let o = vec2<f32>(cos(a), sin(a)) * rad * select(1.0, 0.5, (k & 1) == 1);
         let q = vec2<i32>(px) + vec2<i32>(round(o));
         if (q.x < 0 || q.y < 0 || q.x >= i32(params.width) || q.y >= i32(params.height)) {
@@ -167,7 +179,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n_px = params.width * params.height;
     let i = gid.y * params.width + gid.x;
     // The surface at this pixel, at full resolution.
-    let g1 = geo_pos(gid.xy);
+    var g1 = geo_pos(gid.xy);
     var g2 = vec4<f32>(0.0);
     var gw = 0.0;
     if (params.mode == 1u) {
@@ -178,9 +190,27 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         g2 = vec4<f32>(gn.xyz, textureLoad(gpos, vec2<i32>(gid.xy), 0).w);
         gw = gn.w;
     }
+    if (g1.w > 0.0 && params.mode == 0u) {
+        // For anti-aliasing the mesh is drawn shifted by a fraction of a
+        // pixel, differently each frame. That is meant to vary which surface
+        // an edge pixel shows, not to slide the texture about inside a
+        // surface (fine texture would shimmer). So the surface is shaded
+        // where the ray through the pixel's centre meets its plane.
+        let centre = centre_dir(gid.xy);
+        let along = dot(g2.xyz, centre);
+        if (abs(along) > 0.05) {
+            let p = centre * (dot(g2.xyz, g1.xyz) / along);
+            let px_cm = g1.w * 2.0 * params.cam_fwd.w / f32(params.height);
+            // (not where the plane is seen so edge-on that the point lands far away)
+            if (distance(p, g1.xyz) < 2.0 * px_cm) {
+                g1 = vec4<f32>(p, length(p));
+            }
+        }
+    }
     let refl = mirror_for(gid.xy);
     let sun = params.sun_dir.xyz;
     let sun_c = sun_color();
+    let sky_up = sky(vec3<f32>(0.0, 1.0, 0.0), false);   // the sky straight overhead: used several times below
     var rd = pixel_dir(gid.xy, vec2<f32>(0.5));
     var c: vec3<f32>;
     if (g1.w <= 0.0) {
@@ -218,9 +248,13 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // per-vertex grass weight blends across triangles, and noise
                 // breaks up the edge.
                 let w = smoothstep(0.30, 0.70, min(gw, 1.0) + (vnoise(wbase, wlocal, 16) - 0.5) * 0.7);
+                // Away from a border the weight is exactly 0 or 1 and the other
+                // ground's colour would not show: it is only worked out on the border.
                 if (mat == 1u || mat == 19u) {
-                    alb = mix(mesh_albedo(2u, ring, sp, n, g1.w), alb, w);
-                } else {
+                    if (w < 1.0) {
+                        alb = mix(mesh_albedo(2u, ring, sp, n, g1.w), alb, w);
+                    }
+                } else if (w > 0.0) {
                     alb = mix(alb, mesh_albedo(1u, ring, sp, n, g1.w), w);
                 }
                 grassy = w;
@@ -250,6 +284,17 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let wxz = cam_xz() + g1.xz;                  // world position (cm)
         let above = g1.y - params.sun_dir.w;         // height above the water line (cm)
         var rough = roughness(mat);
+        if (feat(F_DETAIL) && (mat == 3u || mat == 4u || mat == 12u) && g1.w < 6000.0) {
+            // Rock, finer than the voxels: the pits are darker and duller, the
+            // high spots lighter and a little polished, and the slope of the
+            // detail tilts the normal so the sun picks out every grain.
+            let px_cm = g1.w * 2.0 * params.cam_fwd.w / f32(params.height);
+            let d = rock_detail(ring, pos, px_cm / sqrt(max(dot(n, v), 0.08)));
+            let tilt = d.xyz - n * dot(d.xyz, n);
+            ns = normalize(ns - tilt * DETAIL_RELIEF);
+            alb *= (0.62 + 0.76 * d.w) * mix(0.55, 1.0, smoothstep(0.12, 0.38, d.w));
+            rough = clamp(rough + (0.5 - d.w) * 0.5, 0.25, 0.95);
+        }
         var sun_gain = cloud_shadow(wxz);            // moving cloud shadows
         if (grassy > 0.5) {
             // Wind: gusts cross the grass as bands of lighter, shinier blades.
@@ -291,7 +336,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             ao = contact_ao(gid.xy, g1.xyz, n, g1.w);
         }
         // Sky sheen at grazing angles, dimmed where little bounce light arrives (crevices, interiors).
-        let open = clamp(lum(L.rgb) / (lum(sky(vec3<f32>(0.0, 1.0, 0.0), false)) + 1e-3), 0.0, 1.0);
+        let open = clamp(lum(L.rgb) / (lum(sky_up) + 1e-3), 0.0, 1.0);
         let fres = (0.04 + 0.96 * pow(1.0 - max(dot(ns, v), 0.0), 5.0)) * (1.0 - rough) * (1.0 - rough);
         var sheen = sky(reflect(rd, ns), false) * fres * open;
         if (feat(F_REFLECT) && is_glossy(mat, above)) {
@@ -300,7 +345,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             sheen = mix(sheen, refl * (0.05 + 0.95 * pow(1.0 - max(dot(ns, v), 0.0), 4.0)) * 0.9, gloss);
         }
         // Inside a crown the voxel rays see almost no light; real leaves pass some on.
-        let inner = select(vec3<f32>(0.0), alb * sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.16, foliage);
+        let inner = select(vec3<f32>(0.0), alb * sky_up * 0.16, foliage);
         c = direct * mix(1.0, ao, 0.5) + (alb * L.rgb + sheen) * ao + inner + emission(mat);
     }
 
@@ -310,7 +355,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (tw > 0.0) {
         let depth = select(g1.w - tw, 1.0e5, g1.w <= 0.0);
         let through = exp(-depth * vec3<f32>(0.0110, 0.0042, 0.0034));
-        let murk = vec3<f32>(0.015, 0.085, 0.10) * (sun_c * max(sun.y, 0.0) * 0.35 + sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.6);
+        let murk = vec3<f32>(0.015, 0.085, 0.10) * (sun_c * max(sun.y, 0.0) * 0.35 + sky_up * 0.6);
         let bed = select(c, vec3<f32>(0.0), g1.w <= 0.0);
         let under = bed * through + murk * (vec3<f32>(1.0) - through);
         let nw = water_normal(params.rings[0].cam + rd * (tw / params.rings[0].cell), tw);
@@ -362,11 +407,127 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             c = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), hist_cur[j + 4u].z < -0.5) * (0.3 + dot(c, vec3<f32>(0.3)));
         }
     }
-    // While nothing changes, frames are averaged for a clean, anti-aliased still.
-    let o = 2u * n_px + i;
-    if (params.samples == 0u) {
-        work[o] = vec4<f32>(c, 1.0);
-    } else {
-        work[o] = work[o] + vec4<f32>(c, 1.0);
+    // This frame's picture, before anti-aliasing: into the first scratch
+    // section, which the blur no longer needs.
+    work[i] = vec4<f32>(c, 1.0);
+}
+
+// ------------------------------------------- pass 4: anti-aliasing ---
+// Temporal anti-aliasing. Every frame the camera looks through a slightly
+// different point of each pixel (a sub-pixel shift set by main.rs), and each
+// pixel is blended with what the same spot of the world showed last frame.
+// Over a dozen frames an edge pixel settles on its true mix of foreground and
+// background, and a tree three pixels wide stops flickering as it crosses
+// pixel boundaries.
+
+// Bright light is squeezed before blending, so that one very bright sample
+// (the sun's glint) does not outweigh a dozen ordinary ones, and unsqueezed after.
+fn squeeze(c: vec3<f32>) -> vec3<f32> {
+    return c / (1.0 + lum(c));
+}
+fn unsqueeze(c: vec3<f32>) -> vec3<f32> {
+    return c / max(1.0 - lum(c), 1e-3);
+}
+
+fn frame_px(p: vec2<i32>) -> vec3<f32> {
+    let q = clamp(p, vec2<i32>(0), vec2<i32>(i32(params.width) - 1, i32(params.height) - 1));
+    return squeeze(work[u32(q.y) * params.width + u32(q.x)].rgb);
+}
+
+fn last_px(p: vec2<i32>) -> vec3<f32> {
+    let q = clamp(p, vec2<i32>(0), vec2<i32>(i32(params.width) - 1, i32(params.height) - 1));
+    return squeeze(work[image_base(1u) + u32(q.y) * params.width + u32(q.x)].rgb);
+}
+
+// Last frame's picture at a fractional pixel position, with a sharp
+// (Catmull-Rom) filter: plain bilinear blending, repeated every frame while
+// the camera moves, would blur the picture.
+fn last_at(fp: vec2<f32>) -> vec3<f32> {
+    let b = floor(fp);
+    let f = fp - b;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let wx = array<f32, 4>(w0.x, w1.x, w2.x, w3.x);
+    let wy = array<f32, 4>(w0.y, w1.y, w2.y, w3.y);
+    var sum = vec3<f32>(0.0);
+    for (var j = 0; j < 4; j++) {
+        for (var k = 0; k < 4; k++) {
+            sum += last_px(vec2<i32>(b) + vec2<i32>(k - 1, j - 1)) * wx[k] * wy[j];
+        }
     }
+    return max(sum, vec3<f32>(0.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    let i = gid.y * params.width + gid.x;
+    let o = image_base(0u) + i;
+    let now = work[i].rgb;
+    if (params.samples > 0u) {
+        // Time is paused and nothing moves: plain average of all frames so
+        // far, for a clean still.
+        let old = work[image_base(1u) + i].rgb;
+        work[o] = vec4<f32>(mix(old, now, 1.0 / f32(params.samples + 1u)), 1.0);
+        return;
+    }
+    if (!feat(F_TAA)) {
+        work[o] = vec4<f32>(now, 1.0);
+        return;
+    }
+    // Where was this spot of the world on screen last frame? Solid ground
+    // and the water surface by their position, the sky by its direction.
+    // Always measured from the centre of the pixel, not from the shifted
+    // point this frame happened to sample: with a still camera each pixel
+    // then blends with exactly itself.
+    let g1 = geo_pos(gid.xy);
+    let rd = centre_dir(gid.xy);
+    let tw = water_t(rd, g1.w);
+    var q = rd;
+    var w_min = 0.05;
+    if (tw > 0.0) {
+        q = rd * tw + params.cam_delta.xyz;
+        w_min = 1.0;
+    } else if (g1.w > 0.0) {
+        q = rd * g1.w + params.cam_delta.xyz;
+        w_min = 1.0;
+    }
+    let res = vec2<f32>(f32(params.width), f32(params.height));
+    let w = dot(params.prev_fwd.xyz, q);
+    let t = params.prev_fwd.w;
+    let ndc = vec2<f32>(dot(params.prev_right.xyz, q) / (res.x / res.y * t * w), dot(params.prev_up.xyz, q) / (t * w));
+    let fp = vec2<f32>((ndc.x * 0.5 + 0.5) * res.x, (0.5 - ndc.y * 0.5) * res.y) - 0.5;
+    if (w <= w_min || any(fp < vec2<f32>(-0.5)) || any(fp > res - 0.5)) {
+        work[o] = vec4<f32>(now, 1.0);   // it was off screen: nothing to blend with
+        return;
+    }
+    let nearest = vec2<u32>(clamp(fp + 0.5, vec2<f32>(0.0), res - 1.0));
+    if (work[image_base(1u) + nearest.y * params.width + nearest.x].w < 0.5) {
+        work[o] = vec4<f32>(now, 1.0);   // the very first frame: there is no last picture yet
+        return;
+    }
+    // What this pixel and its eight neighbours show now bounds what it can
+    // plausibly show: history outside that range belongs to something else
+    // (a tree that moved off this spot) and is pulled back in.
+    var mean = vec3<f32>(0.0);
+    var sq = vec3<f32>(0.0);
+    var lo = vec3<f32>(1e9);
+    var hi = vec3<f32>(-1e9);
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let v = frame_px(vec2<i32>(gid.xy) + vec2<i32>(dx, dy));
+            mean += v;
+            sq += v * v;
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+    }
+    mean /= 9.0;
+    let dev = sqrt(max(sq / 9.0 - mean * mean, vec3<f32>(0.0))) * TAA_RANGE;
+    let old = clamp(last_at(fp), max(lo, mean - dev), min(hi, mean + dev));
+    work[o] = vec4<f32>(unsqueeze(mix(old, squeeze(now), select(TAA_NEW, TAA_NEW_WATER, tw > 0.0))), 1.0);
 }

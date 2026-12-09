@@ -43,6 +43,23 @@ pub struct ChunkData {
     pub mats: Vec<u8>,
     pub verts: Vec<Vert>,
     pub idx: Vec<u16>,
+    /// How many of `idx` (from the start) belong to one-sided triangles; see `ChunkMesh`.
+    pub one_sided: u32,
+}
+
+/// A chunk's smooth mesh.
+#[derive(Default)]
+pub struct ChunkMesh {
+    pub verts: Vec<Vert>,
+    pub idx: Vec<u16>,
+    /// Number of vertices before skirts, blades and leaves (the tests use it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub n_base: usize,
+    /// The first `one_sided` indices are triangles of solid ground, rock and
+    /// walls. They face outward (counter-clockwise seen from outside), so the
+    /// GPU can drop the ones facing away from the camera. The rest (tree
+    /// crowns, which you see into; skirts; blades; leaves) show both sides.
+    pub one_sided: u32,
 }
 
 pub use crate::terrain::{BOX, SPHERE};
@@ -627,11 +644,23 @@ fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Cave
 }
 
 /// Step 2: a quad for each grid edge this chunk owns (those starting in its
-/// inner cells) that crosses the surface.
-fn net_quads(cols: &[u128], vid: &[u32]) -> Vec<[u32; 4]> {
+/// inner cells) that crosses the surface. With each quad comes whether it is
+/// `inside_out`: its corners run clockwise seen from the empty side of the
+/// surface, rather than counter-clockwise. The voxels on the two ends of the
+/// grid edge say which side is empty, so this is exact.
+fn net_quads(cols: &[u128], vid: &[u32]) -> (Vec<[u32; 4]>, Vec<bool>) {
     let mut quads: Vec<[u32; 4]> = Vec::new();
+    let mut inside_out: Vec<bool> = Vec::new();
     let inner = low_bits(CHUNK + 1) & !1;
     let cube = |x: usize, y: usize, z: usize| vid[x + C * (z + C * y)];
+    // `turns_toward_plus`: the corners, in the order given, run
+    // counter-clockwise seen from the far end of the grid edge.
+    let mut add = |q: [u32; 4], turns_toward_plus: bool, solid_first: bool| {
+        if q.iter().all(|&v| v != u32::MAX) {
+            quads.push(q);
+            inside_out.push(turns_toward_plus != solid_first);
+        }
+    };
     for z in 1..=CHUNK as usize {
         for x in 1..=CHUNK as usize {
             let a = cols[x + z * N];
@@ -639,24 +668,23 @@ fn net_quads(cols: &[u128], vid: &[u32]) -> Vec<[u32; 4]> {
             while dx != 0 {
                 let y = dx.trailing_zeros() as usize;
                 dx &= dx - 1;
-                quads.push([cube(x, y - 1, z - 1), cube(x, y, z - 1), cube(x, y, z), cube(x, y - 1, z)]);
+                add([cube(x, y - 1, z - 1), cube(x, y, z - 1), cube(x, y, z), cube(x, y - 1, z)], true, a >> y & 1 == 1);
             }
             let mut dz = (a ^ cols[x + (z + 1) * N]) & inner;
             while dz != 0 {
                 let y = dz.trailing_zeros() as usize;
                 dz &= dz - 1;
-                quads.push([cube(x - 1, y - 1, z), cube(x, y - 1, z), cube(x, y, z), cube(x - 1, y, z)]);
+                add([cube(x - 1, y - 1, z), cube(x, y - 1, z), cube(x, y, z), cube(x - 1, y, z)], true, a >> y & 1 == 1);
             }
             let mut dy = (a ^ (a >> 1)) & inner;
             while dy != 0 {
                 let y = dy.trailing_zeros() as usize;
                 dy &= dy - 1;
-                quads.push([cube(x - 1, y, z - 1), cube(x, y, z - 1), cube(x, y, z), cube(x - 1, y, z)]);
+                add([cube(x - 1, y, z - 1), cube(x, y, z - 1), cube(x, y, z), cube(x - 1, y, z)], false, a >> y & 1 == 1);
             }
         }
     }
-    quads.retain(|q| q.iter().all(|&v| v != u32::MAX));
-    quads
+    (quads, inside_out)
 }
 
 /// Step 3: simplify, and turn quads into triangles. Vertices in the same
@@ -665,7 +693,8 @@ fn net_quads(cols: &[u128], vid: &[u32]) -> Vec<[u32; 4]> {
 /// Flat and gently curved ground loses most of its triangles; edges, bumps
 /// and thin things keep theirs. Border vertices are never touched, so chunks
 /// still join exactly.
-fn simplify(net: &mut Net, quads: &[[u32; 4]]) -> Vec<[u32; 3]> {
+/// Returns the triangles, and for each whether it is inside out (see `net_quads`).
+fn simplify(net: &mut Net, quads: &[[u32; 4]], inside_out: &[bool]) -> (Vec<[u32; 3]>, Vec<bool>) {
     let Net { verts, positions, normals, outer, cubes, .. } = net;
     let nv = verts.len();
     let mut remap: Vec<u32> = (0..nv as u32).collect();
@@ -703,15 +732,17 @@ fn simplify(net: &mut Net, quads: &[[u32; 4]]) -> Vec<[u32; 3]> {
         }
     }
     let mut tris: Vec<[u32; 3]> = Vec::with_capacity(quads.len() * 2);
-    for q in quads {
+    let mut tri_inside_out: Vec<bool> = Vec::with_capacity(quads.len() * 2);
+    for (q, &f) in quads.iter().zip(inside_out) {
         let r = [remap[q[0] as usize], remap[q[1] as usize], remap[q[2] as usize], remap[q[3] as usize]];
         for t in [[r[0], r[1], r[2]], [r[0], r[2], r[3]]] {
             if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
                 tris.push(t);
+                tri_inside_out.push(f);
             }
         }
     }
-    tris
+    (tris, tri_inside_out)
 }
 
 /// Step 4: skirts. Along the mesh's open border, add a strip reaching into
@@ -832,13 +863,20 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
     }
 }
 
-/// Step 6: drop the vertices that merging left unused, and switch to 16-bit
-/// indices. `nv` is the number of vertices the net started with.
-fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], surface_tris: usize) -> (Vec<Vert>, Vec<u16>, usize) {
+/// Step 6: drop the vertices that merging left unused, switch to 16-bit
+/// indices, and put the one-sided triangles first. `nv` is the number of
+/// vertices the net started with.
+fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool]) -> ChunkMesh {
+    let surface_tris = inside_out.len(); // the triangles after these are skirts, blades and leaves
     let Net { verts, outer, .. } = net;
     let mut new_id = vec![u32::MAX; verts.len()];
     let mut out: Vec<Vert> = Vec::new();
     let mut idx: Vec<u16> = Vec::with_capacity(tris.len() * 3);
+    let mut both_sides: Vec<u16> = Vec::new();
+    let foliage = |v: u32| {
+        let m = verts[v as usize].mat as u8;
+        m == t::LEAVES || m == t::NEEDLES
+    };
     // Border vertices are always kept (neighbouring chunks rely on them matching).
     for v in 0..nv {
         if outer[v] {
@@ -854,18 +892,32 @@ fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], surface_tris: usize) -> (Vec
         if t.iter().any(|&v| new_id[v as usize] == u32::MAX) && out.len() + 3 > 65535 {
             continue;
         }
-        for &v in t {
+        let mut t = *t;
+        let list = if ti < surface_tris && !t.iter().any(|&v| foliage(v)) {
+            // Wind every one-sided triangle counter-clockwise seen from
+            // outside, so that the GPU can tell the far side of a hill from
+            // the near side.
+            if inside_out[ti] {
+                t.swap(1, 2);
+            }
+            &mut idx
+        } else {
+            &mut both_sides
+        };
+        for &v in &t {
             if new_id[v as usize] == u32::MAX {
                 new_id[v as usize] = out.len() as u32;
                 out.push(verts[v as usize]);
             }
-            idx.push(new_id[v as usize] as u16);
+            list.push(new_id[v as usize] as u16);
         }
     }
     if tris.len() == surface_tris {
         n_base = out.len();
     }
-    (out, idx, n_base)
+    let one_sided = idx.len() as u32;
+    idx.extend(both_sides);
+    ChunkMesh { verts: out, idx, n_base, one_sided }
 }
 
 /// Surface nets: one vertex per grid cube that the surface passes through,
@@ -879,23 +931,22 @@ fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], surface_tris: usize) -> (Vec
 ///   recomputes the shared border vertices identically, so neighbouring
 ///   chunks join without gaps.
 ///
-/// Returns (vertices, indices, number of vertices before skirts).
-pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, ops: &[Op], blades_wanted: bool) -> (Vec<Vert>, Vec<u16>, usize) {
+pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, ops: &[Op], blades_wanted: bool) -> ChunkMesh {
     let my_ops = local_prims(l, cc, tile, ops);
     let mut net = net_vertices(l, cc, tile, cols, lat, &my_ops);
     if net.verts.is_empty() {
-        return (Vec::new(), Vec::new(), 0);
+        return ChunkMesh::default();
     }
-    let quads = net_quads(cols, &net.vid);
+    let (quads, inside_out) = net_quads(cols, &net.vid);
     if quads.is_empty() {
-        return (Vec::new(), Vec::new(), 0);
+        return ChunkMesh::default();
     }
     let nv = net.verts.len();
-    let mut tris = simplify(&mut net, &quads);
+    let (mut tris, inside_out) = simplify(&mut net, &quads, &inside_out);
     let surface_tris = tris.len();
     add_skirts(&mut net, &quads, &mut tris);
     scatter(l, cc, &mut net, &mut tris, surface_tris, blades_wanted);
-    compact(&net, nv, &tris, surface_tris)
+    compact(&net, nv, &tris, &inside_out)
 }
 
 /// Generate one chunk. `mesh` = also build the smooth mesh.
@@ -903,8 +954,8 @@ pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Ca
 pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail: bool) -> Option<ChunkData> {
     let Mask::Mixed(cols, lat) = chunk_mask(l, cc, tile, ops) else { return None };
     let (nodes, mats) = tree_build(l, cc, tile, &cols, ops).unwrap_or_default();
-    let (verts, idx, _) = if mesh { mesh_chunk(l, cc, tile, &cols, lat.as_ref(), ops, detail) } else { Default::default() };
-    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx })
+    let ChunkMesh { verts, idx, one_sided, .. } = if mesh { mesh_chunk(l, cc, tile, &cols, lat.as_ref(), ops, detail) } else { Default::default() };
+    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided })
 }
 
 /// Find the first solid cell of level `l` along a ray, using exactly the
@@ -1094,7 +1145,7 @@ mod tests {
                 let border = |cc: IVec3, lo: f32, hi: f32, shift: f32| {
                     let tile = t::column_tile(l, cc.x, cc.z);
                     let Mask::Mixed(cols, lat) = chunk_mask(l, cc, &tile, &ops) else { return Vec::new() };
-                    let (verts, idx, n_base) = mesh_chunk(l, cc, &tile, &cols, lat.as_ref(), &ops, true);
+                    let ChunkMesh { verts, idx, n_base, .. } = mesh_chunk(l, cc, &tile, &cols, lat.as_ref(), &ops, true);
                     assert!(idx.iter().all(|&i| (i as usize) < verts.len()));
                     let mut v: Vec<[i32; 3]> = verts[..n_base]
                         .iter()

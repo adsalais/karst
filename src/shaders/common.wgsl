@@ -37,6 +37,34 @@ struct Params {
     rings: array<Ring, 8>,
 };
 
+// The finished picture is kept twice in the work buffer: this frame's, and
+// last frame's for the anti-aliasing pass to blend with. The two places swap
+// roles every frame. `which`: 0 = this frame's, 1 = last frame's.
+// Layout of the work buffer, in pixels (n = width * height): two sections of
+// filter scratch, picture A, the readout text (40), two quarter-resolution
+// bloom sections, picture B.
+fn image_base(which: u32) -> u32 {
+    let n = params.width * params.height;
+    let bloom_px = ((params.width + 3u) / 4u) * ((params.height + 3u) / 4u);
+    if (((params.frame + which) & 1u) == 0u) {
+        return 2u * n;
+    }
+    return 3u * n + 40u + 2u * bloom_px;
+}
+
+const F_TAA: u32 = 64u; // feature switch: temporal anti-aliasing
+const F_DETAIL: u32 = 256u; // feature switch: sub-voxel detail from a repeating 3D texture
+const F_SHARPEN: u32 = 512u; // feature switch: light sharpening of the anti-aliased picture
+const F_AUTO_EXPOSURE: u32 = 128u; // feature switch: exposure follows the brightness of the view
+
+// Where the work buffer keeps the automatic exposure (x = factor applied on
+// top of params.exposure, y = 1 once it has been set): just after picture B.
+fn exposure_cell() -> u32 {
+    let n = params.width * params.height;
+    let bloom_px = ((params.width + 3u) / 4u) * ((params.height + 3u) / 4u);
+    return 4u * n + 40u + 2u * bloom_px;
+}
+
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
     let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;

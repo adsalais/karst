@@ -201,6 +201,8 @@ struct Slot {
     verts: Option<(u32, u32)>,
     idx: Option<(u32, u32)>,
     idx_count: u32,
+    /// How many of those indices are one-sided triangles (they come first).
+    one_sided: u32,
     /// Drawn with a fade-out toward the camera, because the finer ring covers it there.
     fade: bool,
 }
@@ -218,6 +220,9 @@ pub struct Streamer {
     inited: bool,
     cam: DVec3,
     slots: Vec<Slot>,
+    /// One bit per slot: set while the slot holds a mesh. The draw list is
+    /// made every frame, and most slots are empty (air, or deep underground).
+    meshed: Vec<u64>,
     /// Per slot: pool pointer of the chunk's tree, or EMPTY / NOT_LOADED.
     /// Only ever changed through `set_grid`, which keeps the counters below right.
     grid: Vec<u32>,
@@ -289,7 +294,8 @@ impl Streamer {
             origins: vec![IVec3::ZERO; num_rings],
             inited: false,
             cam: DVec3::ZERO,
-            slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, fade: false }; n],
+            slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, fade: false }; n],
+            meshed: vec![0; n.div_ceil(64)],
             // Everything starts "not loaded".
             grid: vec![NOT_LOADED; n],
             supers: vec![!0; Self::supers_words(num_rings, r)],
@@ -398,6 +404,7 @@ impl Streamer {
         }
         if let Some(a) = self.slots[i].verts.take() {
             self.verts.release(a);
+            self.meshed[i / 64] &= !(1 << (i % 64));
         }
         if let Some(a) = self.slots[i].idx.take() {
             self.idx.release(a);
@@ -652,8 +659,10 @@ impl Streamer {
         }
         if let (Some(va), Some(ia)) = (got[2], got[3]) {
             self.slots[i].verts = Some(va);
+            self.meshed[i / 64] |= 1 << (i % 64);
             self.slots[i].idx = Some(ia);
             self.slots[i].idx_count = d.idx.len() as u32;
+            self.slots[i].one_sided = d.one_sided;
             gpu.write_verts(va.0, &d.verts);
             gpu.write_idx(ia.0, &d.idx);
             let fade = self.wants_fade(ring, c);
@@ -846,7 +855,20 @@ impl Streamer {
             let radius = (size * 0.9 + 4.0 * s) as f32;
             let outer = self.fade_radius(ring);
             let inner = if ring > 0 { self.fade_radius(ring - 1) * 0.8 } else { 0.0 };
-            for i in ring * per_ring..(ring + 1) * per_ring {
+            // Only the slots that hold a mesh, in slot order.
+            let (first, end) = (ring * per_ring, (ring + 1) * per_ring);
+            let words = first / 64..end.div_ceil(64);
+            let slots_with_mesh = words.flat_map(|w| {
+                let mut bits = self.meshed[w];
+                std::iter::from_fn(move || {
+                    (bits != 0).then(|| {
+                        let i = w * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        i
+                    })
+                })
+            });
+            for i in slots_with_mesh.filter(|i| (first..end).contains(i)) {
                 let slot = &self.slots[i];
                 let (Some(va), Some(ia)) = (slot.verts, slot.idx) else { continue };
                 let c = slot.coord;
@@ -866,7 +888,7 @@ impl Streamer {
                 if z < -radius || centre.dot(right).abs() - z * tan_x > radius * sec_x || centre.dot(up).abs() - z * tan_y > radius * sec_y {
                     continue;
                 }
-                found.push((z, Draw { first_index: ia.0, index_count: slot.idx_count, base_vertex: va.0 as i32, instance: i as u32 }));
+                found.push((z, Draw { first_index: ia.0, index_count: slot.idx_count, one_sided: slot.one_sided, base_vertex: va.0 as i32, instance: i as u32 }));
             }
         }
         // Nearest first: what is drawn later and lies behind is then rejected

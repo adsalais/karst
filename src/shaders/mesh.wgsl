@@ -100,14 +100,25 @@ fn fs(v: VOut) -> FOut {
     // reads that as one level dissolving into the next, instead of a pop.
     let ring = v.info >> 16u;
     let far = max(abs(v.rel.x), max(abs(v.rel.y), abs(v.rel.z)));
-    let pattern = fract(52.9829189 * fract(dot(v.clip.xy, vec2<f32>(0.06711056, 0.00583715))));
+    var pattern = fract(52.9829189 * fract(dot(v.clip.xy, vec2<f32>(0.06711056, 0.00583715))));
+    if ((u32(params.misc.x) & F_TAA) != 0u) {
+        // With temporal anti-aliasing the pattern changes every frame, and
+        // the blend of frames turns the speckle into a true cross-fade.
+        pattern = fract(pattern + f32(params.frame & 63u) * 0.61803399);
+    }
     let out_at = params.rings[ring].fade;
     if (out_at > 0.0 && pattern < smoothstep(out_at * 0.8, out_at, far)) {
         discard;   // this far out, the coarser ring takes over
     }
     if (((v.info >> 12u) & 1u) == 1u) {
         let in_at = params.rings[ring - 1u].fade;
-        if (pattern >= smoothstep(in_at * 0.8, in_at, far)) {
+        // The two levels' surfaces are not at exactly the same distance, so
+        // their two tests can disagree by a hair. The small margin makes both
+        // draw such a pixel (the nearer wins) rather than neither, which
+        // would leave a pinhole. (No margin nearer than the hand-over zone:
+        // there the finer level is on its own.)
+        let coarse_share = smoothstep(in_at * 0.8, in_at, far);
+        if (pattern >= coarse_share + select(0.0, 0.04, coarse_share > 0.0)) {
             discard;   // this close in, the finer ring is drawn instead
         }
     }

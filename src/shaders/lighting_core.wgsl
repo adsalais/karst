@@ -48,6 +48,9 @@ struct Node {
 //   (sun shaft amount, grass blend weight).
 @group(0) @binding(8) var<storage, read> hist_prev: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read_write> hist_cur: array<vec4<f32>>;
+// Fine surface detail (see detail.rs): rgb = slope, a = height, repeating.
+@group(0) @binding(10) var detail_tex: texture_3d<f32>;
+@group(0) @binding(11) var detail_samp: sampler;
 
 const LEAF: u32 = 256u;
 const EMPTY: u32 = 0xffffffffu;
@@ -119,6 +122,7 @@ fn feat(bit: u32) -> bool {
 
 struct Hit {
     hit: bool,
+    spent: bool,        // no hit, but only because the ray ran out of steps: what lies beyond is unknown
     dist: f32,          // cm from the ray origin
     mat: u32,
     normal: vec3<f32>,
@@ -152,6 +156,7 @@ fn mat_at(i: u32) -> u32 {
 fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u32, t_min: f32) -> Hit {
     var h: Hit;
     h.hit = false;
+    h.spent = false;
     h.dist = 1e30;
     h.mat = 0u;
     h.normal = vec3<f32>(0.0);
@@ -279,5 +284,6 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
         }
         pos = p;
     }
+    h.spent = true;
     return h;
 }

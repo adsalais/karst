@@ -15,14 +15,14 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
     let w = cell * i32(s);   // world position in cm
     var c = vec3<f32>(1.0, 0.0, 1.0);
     switch m {
-        case 1u: { c = vec3<f32>(0.15, 0.31, 0.06); }                                         // grass
+        case 1u: { c = vec3<f32>(0.095, 0.235, 0.05); }                                         // grass
         case 2u: { c = vec3<f32>(0.34, 0.23, 0.14); }                                         // dirt
         case 3u: {                                                                            // stone, with strata
             let band = pcg(bitcast<u32>((w.y + (w.x >> 3u) + (w.z >> 4u) + 1000000) / 14));
-            c = vec3<f32>(0.43, 0.42, 0.40) * (0.78 + 0.32 * f32(band & 255u) / 255.0);
+            c = vec3<f32>(0.42, 0.395, 0.35) * (0.78 + 0.32 * f32(band & 255u) / 255.0);
         }
         case 4u: { c = vec3<f32>(0.19, 0.19, 0.23); }                                         // deepslate
-        case 5u: { c = vec3<f32>(0.76, 0.69, 0.48); }                                         // sand
+        case 5u: { c = vec3<f32>(0.78, 0.68, 0.45); }                                         // sand
         case 6u: { c = vec3<f32>(0.90, 0.92, 0.95); }                                         // snow
         case 7u: { c = vec3<f32>(0.50, 0.90, 1.00); }                                         // crystal
         case 8u: { c = vec3<f32>(0.08, 0.08, 0.08); }                                         // bedrock
@@ -38,19 +38,19 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
                 }
             }
         }
-        case 10u: { c = mix(vec3<f32>(0.16, 0.36, 0.06), vec3<f32>(0.34, 0.46, 0.10), r2); }  // grass blade
+        case 10u: { c = mix(vec3<f32>(0.13, 0.32, 0.06), vec3<f32>(0.36, 0.44, 0.09), r2); }  // grass blade
         case 11u: {                                                                           // flower
             let k = hash_cell(vec3<i32>(cell.x, 0, cell.z)) % 3u;
             if (k == 0u) { c = vec3<f32>(0.95, 0.80, 0.15); } else if (k == 1u) { c = vec3<f32>(0.92, 0.92, 0.88); } else { c = vec3<f32>(0.80, 0.30, 0.55); }
         }
         case 12u: { c = vec3<f32>(0.50, 0.48, 0.45); }                                        // pebble
         case 13u: { c = vec3<f32>(0.24, 0.17, 0.11); }                                        // bark
-        case 14u: { c = mix(vec3<f32>(0.10, 0.27, 0.05), vec3<f32>(0.24, 0.36, 0.07), r2); }  // leaves
-        case 15u: { c = mix(vec3<f32>(0.05, 0.17, 0.07), vec3<f32>(0.09, 0.24, 0.09), r2); }  // needles
+        case 14u: { c = mix(vec3<f32>(0.035, 0.15, 0.065), vec3<f32>(0.10, 0.23, 0.055), r2); }  // leaves
+        case 15u: { c = mix(vec3<f32>(0.03, 0.12, 0.075), vec3<f32>(0.06, 0.17, 0.09), r2); }  // needles
         case 16u: { c = vec3<f32>(0.60, 0.56, 0.48); }                                        // stone wall
         case 17u: { c = vec3<f32>(0.44, 0.29, 0.15); }                                        // planks
         case 18u: { c = vec3<f32>(0.47, 0.17, 0.11); }                                        // roof tiles
-        case 19u: { c = vec3<f32>(0.08, 0.20, 0.06); }                                        // distant forest
+        case 19u: { c = vec3<f32>(0.045, 0.15, 0.075); }                                        // distant forest
         case 20u: { c = vec3<f32>(0.30, 0.20, 0.10); }                                        // leaf litter
         case 21u: { c = vec3<f32>(1.00, 0.80, 0.50); }                                        // lamp
         default: {}
@@ -75,7 +75,7 @@ fn sun_color() -> vec3<f32> {
     if (params.misc.y > 0.5) {
         return vec3<f32>(0.11, 0.15, 0.26) * 0.8 * smoothstep(-0.03, 0.15, s);
     }
-    let tint = mix(vec3<f32>(1.0, 0.45, 0.2), vec3<f32>(1.0, 0.93, 0.82), smoothstep(0.0, 0.45, s));
+    let tint = mix(vec3<f32>(1.0, 0.45, 0.2), vec3<f32>(1.0, 0.91, 0.74), smoothstep(0.0, 0.45, s));
     return tint * 3.2 * smoothstep(-0.03, 0.08, s);
 }
 
@@ -121,24 +121,28 @@ fn sky(d: vec3<f32>, detail: bool) -> vec3<f32> {
     let sun_c = sun_color();
     // Deep blue overhead, pale haze at the horizon, warm near a low sun.
     let up = max(d.y, 0.0);
-    let zenith = vec3<f32>(0.16, 0.36, 0.82);
-    let horizon = mix(vec3<f32>(0.95, 0.62, 0.38), vec3<f32>(0.72, 0.83, 0.98), smoothstep(0.0, 0.5, sun_h));
-    var c = mix(horizon, zenith, pow(up, 0.45));
+    // (Painted-background palette: a strong cobalt that pales to a light
+    // blue, not to white, so clouds and snow stand out against it.)
+    let zenith = vec3<f32>(0.035, 0.14, 0.58);
+    let horizon = mix(vec3<f32>(0.95, 0.62, 0.38), vec3<f32>(0.42, 0.64, 0.95), smoothstep(0.0, 0.5, sun_h));
+    var c = mix(horizon, zenith, pow(up, 0.42));
     if (d.y < 0.0) {
         c = mix(horizon, vec3<f32>(0.28, 0.27, 0.25), clamp(-d.y * 5.0, 0.0, 1.0));
     }
     c *= mix(0.012, 1.0, day);
     // Glow around the sun.
     let sd = max(dot(d, s), 0.0);
-    c += sun_c * (0.10 * pow(sd, 6.0) + 0.25 * pow(sd, 48.0)) * (1.0 - 0.7 * up);
+    c += sun_c * (0.045 * pow(sd, 8.0) + 0.22 * pow(sd, 64.0)) * (1.0 - 0.7 * up);
     if (detail) {
         if (d.y > 0.015) {
             // A flat cloud layer: wispy noise, thinning toward the horizon.
             let n = cloud_density(cam_xz() + d.xz / (d.y + 0.07) * CLOUD_H);
-            let cover = smoothstep(0.50, 0.78, n) * smoothstep(0.015, 0.16, d.y);
-            let lit = mix(vec3<f32>(0.62, 0.66, 0.74), vec3<f32>(1.0, 0.98, 0.95), smoothstep(0.55, 0.85, n)) * mix(0.05, 1.0, day)
+            // Heaped clouds with a clear outline: bright white where thick,
+            // blue-violet in their thin, shaded rims.
+            let cover = smoothstep(0.54, 0.64, n) * smoothstep(0.015, 0.12, d.y);
+            let lit = mix(vec3<f32>(0.60, 0.68, 0.90), vec3<f32>(1.12, 1.10, 1.06), smoothstep(0.56, 0.74, n)) * mix(0.05, 1.0, day)
                 + sun_c * 0.12 * pow(sd, 4.0);
-            c = mix(c, lit, cover * 0.85);
+            c = mix(c, lit, cover * 0.95);
         }
         if (day < 0.6 && d.y > 0.0) {
             // Stars: a few bright points on a fine grid of directions, hidden by cloud.
@@ -256,14 +260,14 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
     let big = vnoise(base, local, 512) - 0.5;
     if (m == 1u) {
         // Grass: drift between a lush and a dry green.
-        c = mix(c, vec3<f32>(0.30, 0.36, 0.08), clamp(0.35 + big * 1.6 + mid * 0.8, 0.0, 1.0) * 0.6);
+        c = mix(c, vec3<f32>(0.27, 0.32, 0.07), clamp(0.15 + big * 2.2 + mid * 0.8, 0.0, 1.0) * 0.55);
     } else if (m == 3u || m == 4u) {
         // Rock: smooth layered bands, dark cracks, lichen in broad patches.
         if (m == 3u) {
-            c = vec3<f32>(0.44, 0.43, 0.41) * (0.74 + 0.40 * vnoise(base, local * vec3<f32>(0.25, 3.0, 0.25), 32));
+            c = vec3<f32>(0.42, 0.395, 0.35) * (0.74 + 0.40 * vnoise(base, local * vec3<f32>(0.25, 3.0, 0.25), 32));
         }
         // A few thin cracks: where two noise fields cross their mid level together.
-        let crease = (1.0 - abs(vnoise(base, local, 64) * 2.0 - 1.0)) * smoothstep(0.45, 0.6, vnoise(base, local, 128));
+        let crease = (1.0 - abs(mid * 2.0)) * smoothstep(0.45, 0.6, vnoise(base, local, 128));
         c *= 1.0 - 0.45 * smoothstep(0.95, 0.995, crease) * clamp(1.5 - dist_cm / 4000.0, 0.0, 1.0);
         c = mix(c, c * vec3<f32>(0.78, 0.88, 0.62), smoothstep(0.1, 0.5, big * 2.0 + mid));
     } else if (m == 20u) {
@@ -326,6 +330,32 @@ fn bumped(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) -> vec3
     }
     // Only the part of the slope that lies in the surface tilts the normal.
     return normalize(n - (g - n * dot(g, n)));
+}
+
+// Detail finer than the voxels, for rock: grain, pits and hairline creases
+// read from a small 3D texture that repeats every DETAIL_TILE cm (a quarter
+// of a centimetre per texel). It is read twice, the second time seven times
+// larger, so the repetition does not show and middle-sized relief comes with
+// it. A surface far away reads a pre-blurred version, chosen from the size of
+// a pixel there (`px_cm`, stretched when the surface is seen at a slant), so
+// the detail melts away with distance instead of shimmering.
+// Returns the slope in xyz and the height (0..1, 0.5 on average) in w.
+const DETAIL_TILE: i32 = 32;
+const DETAIL_WIDE: i32 = 224;
+
+fn rock_detail(ring: u32, pos: vec3<f32>, px_cm: f32) -> vec4<f32> {
+    let r = params.rings[ring];
+    let base = r.origin * (64 * i32(r.cell));
+    let local = pos * r.cell;
+    // Whole tiles are dropped from the exact integer part, so the texture
+    // stays sharp however far the world position is from zero.
+    let fine_uv = (vec3<f32>(base % DETAIL_TILE) + local) / f32(DETAIL_TILE);
+    let wide_uv = (vec3<f32>(base % DETAIL_WIDE) + local) / f32(DETAIL_WIDE) + vec3<f32>(0.37, 0.11, 0.73);
+    let level = log2(max(px_cm * 128.0 / f32(DETAIL_TILE), 1e-3));
+    let fine = textureSampleLevel(detail_tex, detail_samp, fine_uv, max(level, 0.0));
+    let wide = textureSampleLevel(detail_tex, detail_samp, wide_uv.zxy, max(level - 2.807, 0.0));
+    let slope = (fine.rgb - 0.5) + (wide.rgb - 0.5).yzx * 0.8;
+    return vec4<f32>(slope, 0.5 + (fine.a - 0.47) * 0.6 + (wide.a - 0.47) * 0.6);
 }
 
 // Grass with depth: the mesh surface is treated as the top of a 7 cm layer of
