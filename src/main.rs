@@ -36,6 +36,7 @@ mod detail;
 mod edits;
 mod gpu;
 mod occlusion;
+mod shapes_gpu;
 mod stream;
 mod terrain;
 mod trees;
@@ -582,6 +583,7 @@ impl ApplicationHandler for App {
             Streamer::grid_words(n, r),
             Streamer::supers_words(n, r),
         ));
+        start_gpu_gen(&renderer);
         let streamer = Streamer::new(n, r, self.settings.base, self.settings.mesh, &renderer);
         self.walker.share_ops(streamer.ops.clone());
         self.streamer = Some(streamer);
@@ -656,6 +658,7 @@ impl ApplicationHandler for App {
                     self.load_peak = self.load_peak.max(st.outstanding);
                     if st.outstanding == 0 && self.frame > 2 {
                         self.loading = false;
+                        self.light_changed = true;
                     }
                 } else if self.entered {
                     self.load_veil = (self.load_veil - real_dt / 0.7).max(0.0);
@@ -667,8 +670,9 @@ impl ApplicationHandler for App {
                 } else {
                     0
                 };
-                // (While it shows, more of each frame goes to taking in chunks.)
-                if st.pump(r, Duration::from_millis(if self.loading { 14 } else { 4 })) {
+                // (While it loads, nearly all of each frame goes to taking in
+                // chunks: the world is not drawn until it is all there.)
+                if st.pump(r, Duration::from_millis(if self.loading { 40 } else { 4 })) {
                     self.samples = 0;
                     // Chunks arriving while you walk only refine what is
                     // already lit, so the lighting history is kept. (Dropping
@@ -693,7 +697,14 @@ impl ApplicationHandler for App {
                     self.motion = self.motion.wrapping_add(1);
                 }
                 let p = make_params(&self.cam, &self.prev_cam, history, self.time as f32, &self.settings, st, r.width, r.height, self.frame, self.motion, out_samples, r.gamma_correct() as u32 | load_flags);
-                self.hidden = visible(&self.cam, &self.settings, st, r, self.settings.occlusion, &mut self.draws);
+                if self.loading {
+                    // Only the sky, behind the loading screen: drawing and
+                    // lighting a half-built world took time from building it.
+                    self.draws.clear();
+                    self.hidden = 0;
+                } else {
+                    self.hidden = visible(&self.cam, &self.settings, st, r, self.settings.occlusion, &mut self.draws);
+                }
                 r.render(&p, &self.draws);
                 self.prev_cam = self.cam;
                 self.light_changed = false;
@@ -938,6 +949,17 @@ fn wait_loaded(st: &mut Streamer, r: &mut Renderer) {
     }
 }
 
+/// Chunk generation's shape tests go to the GPU (see `shapes_gpu`), unless
+/// `--cpu-gen` asks otherwise. `--check-gpu-gen` also does them on the CPU
+/// and reports how the two differ.
+fn start_gpu_gen(r: &Renderer) {
+    let has = |name: &str| std::env::args().any(|a| a == name);
+    if !has("--cpu-gen") {
+        shapes_gpu::start(&r.device, &r.queue);
+        chunk::CHECK_GPU.store(has("--check-gpu-gen"), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
     let w: u32 = arg(args, "--width").unwrap_or(1280);
     let h: u32 = arg(args, "--height").unwrap_or(720);
@@ -946,6 +968,7 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
 
     let instance = make_instance(wgpu::InstanceDescriptor::new_without_display_handle_from_env);
     let mut r = pollster::block_on(Renderer::new(instance, None, w, h, Streamer::grid_words(n, rc), Streamer::supers_words(n, rc)));
+    start_gpu_gen(&r);
     let mut st = Streamer::new(n, rc, settings.base, settings.mesh, &r);
 
     let t0 = Instant::now();
@@ -960,6 +983,15 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
         println!("load profile: {wall:.1} s of waiting, {total:.0} s of work on the generation threads");
         for (name, t) in chunk::STAGES.iter().zip(&ns) {
             println!("  {name:<26}{:5.1} %  {t:7.1} s", 100.0 * t / total);
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let (chunks, batches) = (shapes_gpu::CHUNKS.load(Relaxed), shapes_gpu::BATCHES.load(Relaxed));
+        if batches > 0 {
+            println!("  shapes on the GPU: {chunks} chunks in {batches} passes");
+        }
+        let c: Vec<u64> = chunk::GPU_CHECK.iter().map(|a| a.load(Relaxed)).collect();
+        if c[0] > 0 {
+            println!("  GPU against CPU: {} points, {} differ by over 1/100 cell (worst {:.3} cell), {} materials differ", c[0], c[1], c[3] as f64 / 1000.0, c[2]);
         }
     }
     println!(

@@ -616,6 +616,99 @@ struct Net {
     vid: Vec<u32>,
 }
 
+/// Set by `--check-gpu-gen`: every chunk the GPU answers is also worked out
+/// here, and the differences are counted (see `GPU_CHECK`).
+pub static CHECK_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Points compared; points whose value differs by more than a hundredth of a
+/// cell; points whose material differs; the largest difference, in 1/1000 cell.
+pub static GPU_CHECK: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The corners of every cube the surface passes through: the points whose
+/// value `net_vertices` needs. Each cube is given as (cx, cy, cz).
+fn surface_cubes(cols: &[u128], mut f: impl FnMut(usize, usize, usize)) {
+    let cube_bits = low_bits(C as i32);
+    for cz in 0..C {
+        for cx in 0..C {
+            let (a, b) = (cols[cx + cz * N], cols[cx + 1 + cz * N]);
+            let (c, d) = (cols[cx + (cz + 1) * N], cols[cx + 1 + (cz + 1) * N]);
+            let all = a & b & c & d;
+            let any = a | b | c | d;
+            // Cubes at height y use bits y and y+1 of the four columns.
+            let mut mixed = (any | (any >> 1)) & !(all & (all >> 1)) & cube_bits;
+            while mixed != 0 {
+                let cy = mixed.trailing_zeros() as usize;
+                mixed &= mixed - 1;
+                f(cx, cy, cz);
+            }
+        }
+    }
+}
+
+/// Fill `dens` (and `shape_mat`) for all the points `net_vertices` will ask
+/// for, on the GPU: what `density` and the shape half of `material` do, a
+/// hundred times faster. Leaves both untouched if the GPU does not answer.
+#[allow(clippy::too_many_arguments)]
+fn shapes_on_gpu(l: u32, o: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], bins: &Bins, dens: &mut [f32], shape_mat: &mut Vec<u8>) {
+    let sf = t::cell_size(l) as f32;
+    let mut asked = vec![false; N * N * N];
+    let mut points: Vec<[u32; 2]> = Vec::new();
+    surface_cubes(cols, |cx, cy, cz| {
+        for k in 0..8 {
+            let (x, y, z) = (cx + (k & 1), cy + ((k >> 1) & 1), cz + ((k >> 2) & 1));
+            let di = x + N * (z + N * y);
+            if !asked[di] {
+                asked[di] = true;
+                let cy_cm = ((o.y + y as i32) as f32 + 0.5) * sf;
+                points.push([(x | y << 7 | z << 14) as u32, (tile.h[x + z * N] - cy_cm).to_bits()]);
+            }
+        }
+    });
+    if points.is_empty() {
+        return;
+    }
+    let prims = my_ops
+        .iter()
+        .map(|p| [p.c.x.to_bits(), p.c.y.to_bits(), p.c.z.to_bits(), p.shape as u32 | (p.mat as u32) << 8, p.h.x.to_bits(), p.h.y.to_bits(), p.h.z.to_bits(), p.r.to_bits()])
+        .collect();
+    let mut flat = vec![0u32; bins.lists.len() * 2];
+    for (i, list) in bins.lists.iter().enumerate() {
+        flat[2 * i] = flat.len() as u32;
+        flat[2 * i + 1] = list.len() as u32;
+        flat.extend_from_slice(list);
+    }
+    let cells: Vec<u32> = points.iter().map(|p| p[0]).collect();
+    let Some(answer) = crate::shapes_gpu::eval(crate::shapes_gpu::Request { o, sf, prims, bins: flat, points }) else { return };
+    shape_mat.resize(N * N * N, 0);
+    let check = CHECK_GPU.load(std::sync::atomic::Ordering::Relaxed);
+    let (mut off, mut wrong_mat, mut worst) = (0u64, 0u64, 0f32);
+    for (key, a) in cells.iter().zip(&answer) {
+        let (x, y, z) = ((key & 127) as usize, (key >> 7 & 127) as usize, (key >> 14 & 127) as usize);
+        let p = o + IVec3::new(x as i32, y as i32, z as i32);
+        let mut d = f32::from_bits(a[0]);
+        if p.y <= 0 {
+            d = d.max(sf);
+        }
+        let di = x + N * (z + N * y);
+        dens[di] = d;
+        shape_mat[di] = a[1] as u8;
+        if check {
+            let near = bins.at(x, y, z);
+            let diff = (density(l, p, tile, x + z * N, None, my_ops, near) - d).abs() / sf;
+            off += (diff > 0.01) as u64;
+            worst = worst.max(diff);
+            let cpu_mat = near.iter().rev().map(|&i| &my_ops[i as usize]).find(|op| op.mat != t::AIR && op.dist((p.as_vec3() + 0.5) * sf) <= 0.0).map_or(0, |op| op.mat);
+            wrong_mat += (cpu_mat != a[1] as u8) as u64;
+        }
+    }
+    if check {
+        use std::sync::atomic::Ordering::Relaxed;
+        GPU_CHECK[0].fetch_add(cells.len() as u64, Relaxed);
+        GPU_CHECK[1].fetch_add(off, Relaxed);
+        GPU_CHECK[2].fetch_add(wrong_mat, Relaxed);
+        GPU_CHECK[3].fetch_max((worst * 1000.0) as u64, Relaxed);
+    }
+}
+
 /// Step 1: one vertex per grid cube the surface passes through.
 fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, my_ops: &[Prim]) -> Net {
     const EDGES: [(usize, usize); 12] =
@@ -624,6 +717,11 @@ fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Cave
     let has_builds = my_ops.iter().any(|op| op.mat != t::AIR);
     let bins = Bins::new(l, o, my_ops);
     let mut dens = vec![f32::NAN; N * N * N];
+    // Material of the solid shape covering each point (0: none), when the GPU worked them out.
+    let mut shape_mat: Vec<u8> = Vec::new();
+    if lat.is_none() && !my_ops.is_empty() && crate::shapes_gpu::running() {
+        shapes_on_gpu(l, o, tile, cols, my_ops, &bins, &mut dens, &mut shape_mat);
+    }
     let mut vid = vec![u32::MAX; C * C * C];
     let mut verts: Vec<Vert> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
@@ -661,7 +759,12 @@ fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Cave
                         continue;
                     }
                     let (x, y, z) = (cx + (k & 1), cy + ((k >> 1) & 1), cz + ((k >> 2) & 1));
-                    let m = material(l, o + IVec3::new(x as i32, y as i32, z as i32), tile, x + z * N, my_ops, bins.at(x, y, z));
+                    let pc = o + IVec3::new(x as i32, y as i32, z as i32);
+                    let m = match shape_mat.get(x + N * (z + N * y)) {
+                        Some(&m) if m != 0 => m,
+                        Some(_) => t::natural(l, pc.x, pc.y, pc.z, tile.h[x + z * N], tile.kind[x + z * N], tile.tuft[x + z * N]),
+                        None => material(l, pc, tile, x + z * N, my_ops, bins.at(x, y, z)),
+                    };
                     if mat == 0 {
                         mat = m;
                     }
