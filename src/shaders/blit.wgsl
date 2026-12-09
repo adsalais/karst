@@ -144,6 +144,20 @@ fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
             c = clamp(c + (c - (a + b + d + e) * 0.25) * SHARPEN, lo, hi);
         }
     }
+    // While the world loads (see `load_flags` in main.rs): the picture so
+    // far, blurred and dimmed, behind the project's name and a progress bar.
+    let loading = (params.gamma_correct & 4u) != 0u;
+    let veil = f32((params.gamma_correct >> 16u) & 255u) / 255.0;
+    if (loading) {
+        var sum = vec3<f32>(0.0);
+        let reach = 0.045 * f32(params.height) * veil;
+        for (var k = 0; k < 32; k++) {
+            let a = f32(k) * 2.399963;
+            let r = sqrt((f32(k) + 0.5) / 32.0) * reach;
+            sum += px(vec2<i32>(fc.xy + vec2<f32>(cos(a), sin(a)) * r));
+        }
+        c = mix(c, sum / 32.0 * 0.62 + vec3<f32>(0.015, 0.03, 0.045), veil);
+    }
     let glow = bloom(fc.xy);
     c = c + glow / (vec3<f32>(1.0) + glow) * 0.75 * (vec3<f32>(1.0) - c);
     // Colour grade: a little more saturation, as in a painted background.
@@ -162,12 +176,46 @@ fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let dx = abs(i32(x) - i32(params.width / 2u));
     let dy = abs(i32(y) - i32(params.height / 2u));
     // Crosshair (not in saved images).
-    if ((params.gamma_correct & 2u) == 0u && ((dx < 1 && dy > 2 && dy < 9) || (dy < 1 && dx > 2 && dx < 9))) {
+    if ((params.gamma_correct & 6u) == 0u && ((dx < 1 && dy > 2 && dy < 9) || (dy < 1 && dx > 2 && dx < 9))) {
         c = vec3<f32>(1.0) - c;
     }
     let ov = overlay(x, y);
     if (ov >= 0.0) {
         c = mix(c * 0.3, vec3<f32>(1.0, 0.95, 0.8), ov);
     }
+    if (loading) {
+        c = mix(c, vec3<f32>(1.0, 0.97, 0.88), title(i32(x), i32(y)) * veil);
+    }
     return vec4<f32>(c, 1.0);
+}
+
+// The loading screen's lettering: 1 on the project's name and on the
+// progress bar, less on the bar's empty part, 0 elsewhere.
+fn title(x: i32, y: i32) -> f32 {
+    // KARST, as glyphs of the 3x5 font (with a K that cannot be read as an H).
+    let name = array<u32, 5>(23861u, FONT[10], FONT[27], FONT[28], FONT[29]);
+    let w = i32(params.width);
+    let h = i32(params.height);
+    let sc = max(h / 60, 2);
+    let left = w / 2 - (19 * sc) / 2;
+    let top = (h * 2) / 5;
+    let gx = x - left;
+    let gy = y - top;
+    if (gx >= 0 && gx < 19 * sc && gy >= 0 && gy < 5 * sc) {
+        let col = gx / sc;
+        let row = gy / sc;
+        if (col % 4 < 3 && ((name[col / 4] >> u32(14 - (row * 3 + col % 4))) & 1u) == 1u) {
+            return 1.0;
+        }
+        return 0.0;
+    }
+    // The bar, under the name.
+    let half = (h * 3) / 10;
+    let by = top + 8 * sc;
+    let thick = max(sc / 3, 2);
+    if (y >= by && y < by + thick && abs(x - w / 2) <= half) {
+        let done = f32((params.gamma_correct >> 8u) & 255u) / 255.0;
+        return select(0.22, 1.0, f32(x - (w / 2 - half)) <= done * f32(2 * half));
+    }
+    return 0.0;
 }

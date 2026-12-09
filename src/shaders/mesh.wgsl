@@ -90,33 +90,77 @@ fn wnoise(p: vec3<f32>, mask: i32) -> f32 {
     return acc;
 }
 
-// Is this point of a leaf card part of the sprig drawn on it? A twig up the
-// middle with pointed leaves leaving it left and right and one at the tip,
-// or, for conifers, a spray of needles.
+// Is this point of a leaf card part of the sprig drawn on it? Broadleaves:
+// a short twig ending in a rosette of lobed leaves, as on an oak. Conifers:
+// a twig with a spray of needles.
 fn sprig(uv: vec2<f32>, needles: bool) -> bool {
     let p = vec2<f32>(uv.x - 0.5, uv.y);
-    if (abs(p.x) < 0.012 && p.y < 0.80) {
+    if (needles) {
+        if (abs(p.x) < 0.012 && p.y < 0.80) {
+            return true;
+        }
+        for (var k = 0; k < 13; k++) {
+            let t = (f32(k) + 0.5) / 13.0;
+            var dir = normalize(vec2<f32>(select(-0.85, 0.85, (k & 1) == 1), 0.55));
+            var foot = vec2<f32>(0.0, 0.05 + t * 0.72);
+            if (k == 12) {
+                dir = vec2<f32>(0.0, 1.0);
+                foot = vec2<f32>(0.0, 0.60);
+            }
+            let d = p - (foot + dir * 0.20);
+            let along = dot(d, dir) / 0.20;
+            let side = abs(d.x * dir.y - d.y * dir.x);
+            if (abs(along) < 1.0 && side < 0.013 * (1.0 - along * along)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (abs(p.x) < 0.012 && p.y < 0.42) {
         return true;
     }
-    let count = select(7, 13, needles);
-    let half_len = select(0.19, 0.20, needles);
-    let half_wid = select(0.068, 0.013, needles);
-    for (var k = 0; k < count; k++) {
-        let t = (f32(k) + 0.5) / f32(count);
-        var dir = normalize(vec2<f32>(select(-0.85, 0.85, (k & 1) == 1), 0.55));
-        var foot = vec2<f32>(0.0, 0.05 + t * 0.72);
-        if (k == count - 1) {
-            dir = vec2<f32>(0.0, 1.0);    // the leaf at the tip
-            foot = vec2<f32>(0.0, 0.60);
-        }
-        let d = p - (foot + dir * half_len);
-        let along = dot(d, dir) / half_len;
-        let side = abs(d.x * dir.y - d.y * dir.x);
-        if (abs(along) < 1.0 && side < half_wid * (1.0 - along * along)) {
+    // Six leaves fanning out from the twig's end.
+    let hub = vec2<f32>(0.0, 0.40);
+    for (var k = 0; k < 6; k++) {
+        let a = (f32(k) - 2.5) * 0.82 + 1.5708;
+        let len = select(0.46, 0.38, k == 0 || k == 5);   // the two that hang back are shorter
+        if (leaf(p - hub, vec2<f32>(cos(a), sin(a)), len)) {
             return true;
         }
     }
     return false;
+}
+
+// Is `d` (measured from a leaf's stalk) on a lobed leaf `len` long that
+// points along `dir`? Narrow at the stalk, widest past the middle.
+fn leaf(d: vec2<f32>, dir: vec2<f32>, len: f32) -> bool {
+    let along = dot(d, dir) / len;                    // 0 at the stalk, 1 at the tip
+    let side = abs(d.x * dir.y - d.y * dir.x);
+    if (along <= 0.04 || along >= 1.0) {
+        return false;
+    }
+    let body = pow(along, 0.7) * sqrt(1.0 - along);
+    let lobes = 0.78 + 0.22 * cos(along * 25.0);
+    return side < 0.40 * len * body * lobes;
+}
+
+// A card that lies along a real twig (the twig runs up its middle): leaves
+// leave the twig alternately left and right, angled toward its tip, and one
+// grows from the end. A thin line stands for the twig itself where the real
+// one is too fine to show.
+fn shoot(uv: vec2<f32>) -> bool {
+    let p = vec2<f32>(uv.x - 0.5, uv.y);
+    if (abs(p.x) < 0.010 && p.y < 0.66) {
+        return true;
+    }
+    for (var k = 0; k < 5; k++) {
+        let s = select(-1.0, 1.0, (k & 1) == 1);
+        let foot = vec2<f32>(0.0, 0.04 + f32(k) * 0.125);
+        if (leaf(p - foot, normalize(vec2<f32>(s * 0.80, 0.60)), 0.42)) {
+            return true;
+        }
+    }
+    return leaf(p - vec2<f32>(0.0, 0.62), vec2<f32>(0.0, 1.0), 0.38);
 }
 
 struct FOut {
@@ -162,14 +206,20 @@ fn fs(v: VOut) -> FOut {
     let px_cm = max(far, 1.0) * 2.0 * params.cam_fwd.w / f32(params.height);   // size of a pixel here, roughly
     if ((mat == 14u || mat == 15u) && card) {
         // Sprigs dissolve before their leaves are pixel-sized (they would sparkle).
-        if (pattern < smoothstep(1.8, 4.5, px_cm) || !sprig(v.uv, mat == 15u)) {
+        let on_twig = ((v.info >> 13u) & 1u) != 0u;
+        if (pattern < smoothstep(3.0, 7.0, px_cm) || (on_twig && !shoot(v.uv)) || (!on_twig && !sprig(v.uv, mat == 15u))) {
             discard;
         }
-        if (dot(n, v.rel) > 0.0) {
-            n = -n; // lit from either side
-        }
+        // (The normal is kept as it is, even seen from behind: a leaf is
+        // thin, and glows from below with the light that falls on it.)
     }
     if ((mat == 14u || mat == 15u) && !card) {
+        // The mass of leaves round a spray of twigs is not drawn up close,
+        // where its leaves are drawn instead; it fades in over the distance
+        // at which they fade out, and is solid from there on.
+        if (((v.info >> 13u) & 1u) != 0u && pattern >= smoothstep(2.5, 5.5, px_cm)) {
+            discard;
+        }
         // Foliage: cut gaps out of the solid crown so it reads as leaves, not
         // a balloon. More gaps toward the outline, where a real crown thins out.
         // Through a gap you see the inside of the far side of the crown.

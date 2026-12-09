@@ -35,6 +35,13 @@ pub const ROOF: u8 = 18;
 pub const FOREST: u8 = 19;
 pub const LITTER: u8 = 20;
 pub const LAMP: u8 = 21;
+/// A twig that carries leaves: bark, from which the mesher grows leaf sprigs.
+pub const TWIG: u8 = 22;
+/// The mass of leaves round a spray of twigs. Solid to traced light (it
+/// casts the tree's shade and shows in reflections). Drawn as a veil: not at
+/// all up close, where the leaves themselves are drawn in and around it, and
+/// half see-through from further off, so the twigs inside still show.
+pub const SHADE: u8 = 23;
 
 /// Materials that keep flat faces and sharp edges when meshed.
 pub fn is_hard(m: u8) -> bool {
@@ -566,12 +573,18 @@ impl Prim {
     /// (x, z). Foliage clumps use this so they are lumpy masses with tufts
     /// hanging underneath, not smooth eggs. `r` >= 2 adds leaf-sized detail.
     fn rough(&self, x: f32, z: f32) -> (f32, f32, f32) {
-        let lobe = ((self.h.x.min(self.h.z) * 0.8) as i32).max(8);
+        // (`r` = 3 is the body of a big crown: lumps the size of a bough's foliage.)
+        let lobe = if self.r == 4.0 { ((self.h.x.min(self.h.z) * 0.55) as i32).max(8) } else if self.r >= 3.0 { 150 } else { ((self.h.x.min(self.h.z) * 0.8) as i32).max(8) };
         // Each clump gets its own stretch of the noise.
         let (qx, qz) = ((x + self.c.y * 3.7) as i32, (z - self.c.y * 2.3) as i32);
         let n = noise3ch(qx, qz, lobe, SEED ^ 0x10B0);
+        if self.r == 4.0 {
+            // The mass of leaves round a spray of twigs: lumpy, domed on
+            // top, and cut short underneath.
+            return ((1.0 + 0.36 * n[0]).clamp(0.6, ROUGH_REACH), (1.0 + 0.40 * n[1]).clamp(0.5, ROUGH_REACH), (0.42 + 0.22 * n[2]).clamp(0.2, 1.0));
+        }
         let (mut wide, mut top, mut bottom) = (0.34 * n[0], 0.44 * n[1], 0.60 * n[2]);
-        if self.r >= 2.0 {
+        if self.r == 2.0 {
             let f = noise3ch(qx, qz, 13, SEED ^ 0x10B1);
             wide += 0.10 * f[0];
             top += 0.16 * f[1];
@@ -739,8 +752,11 @@ pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
     if s > 256 {
         return out;
     }
-    let (x0, z0) = ((cx * CHUNK - 1) * s, (cz * CHUNK - 1) * s);
-    let (x1, z1) = ((cx * CHUNK + CHUNK + 1) * s, (cz * CHUNK + CHUNK + 1) * s);
+    // Four cells to spare: a shape counts up to two cells outside its
+    // bounding box (see `density` in chunk.rs), and two neighbouring chunks
+    // must both know of it or their meshes do not join.
+    let (x0, z0) = ((cx * CHUNK - 4) * s, (cz * CHUNK - 4) * s);
+    let (x1, z1) = ((cx * CHUNK + CHUNK + 4) * s, (cz * CHUNK + CHUNK + 4) * s);
     let lo = Vec3::new(x0 as f32, -1e9, z0 as f32);
     let hi = Vec3::new(x1 as f32, 1e9, z1 as f32);
     let mut all = Vec::new();

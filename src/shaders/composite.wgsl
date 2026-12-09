@@ -242,7 +242,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (foliage) {
                 // Both fade where the sprigs dissolve with distance, so a far
                 // crown is one calm mass instead of bright specks on dark.
-                let near_leaf = 1.0 - smoothstep(1.2, 3.5, g1.w * 2.0 * params.cam_fwd.w / f32(params.height));
+                let near_leaf = 1.0 - smoothstep(3.0, 7.0, g1.w * 2.0 * params.cam_fwd.w / f32(params.height));
                 if (((info >> 9u) & 1u) == 0u) {
                     // The solid crown behind the sprigs: the dark, bluish
                     // inside of the tree that the leaves stand out against.
@@ -388,11 +388,17 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     var shaft = 0.0;
     let ld = light_dims();
     let lscale = i32(light_scale());
-    for (var k = 0; k < 9; k++) {
-        let q = clamp(vec2<i32>(gid.xy) / lscale + (vec2<i32>(k % 3, k / 3) - 1) * (2 / lscale), vec2<i32>(0), vec2<i32>(ld) - 1);
-        shaft += hist_cur[(u32(q.y) * ld.x + u32(q.x)) * HS + 4u].x;
+    // (5 x 5, weighted toward the middle: with fewer, the one ray per pixel
+    // showed as grain when looking toward the sun, where mist is brightest.)
+    var wsum = 0.0;
+    for (var k = 0; k < 25; k++) {
+        let o = vec2<i32>(k % 5, k / 5) - 2;
+        let q = clamp(vec2<i32>(gid.xy) / lscale + o * (2 / lscale), vec2<i32>(0), vec2<i32>(ld) - 1);
+        let w = (3.0 - f32(abs(o.x))) * (3.0 - f32(abs(o.y)));
+        shaft += w * hist_cur[(u32(q.y) * ld.x + u32(q.x)) * HS + 4u].x;
+        wsum += w;
     }
-    shaft /= 9.0;
+    shaft /= wsum;
     let seen = select(g1.w, tw, tw > 0.0);
     let seg = select(min(seen, SHAFT_RANGE), SHAFT_RANGE, seen <= 0.0);
     let tau = MIST * (0.25 + exp(-max(-params.sun_dir.w, 0.0) / 2500.0)) * seg;

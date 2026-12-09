@@ -637,9 +637,15 @@ like everything else, so they cast shadows and can be dug into.
   cuts into a twig with pointed leaves, or a spray of needles (`sprig` in
   `shaders/mesh.wgsl`). The solid crown behind them is shaded dark and
   bluish, the sprigs in three flat tones, as in a painted background.
-- **The oak has an open crown** (first species converted): boughs fork into
-  visible branches that carry small pads of leaves with sky between them.
-  Other species still use a few large clumps.
+- **The oak is grown after photographs of old field oaks** (`oak` in
+  `trees.rs`): a short thick trunk dividing low into a few limbs that fork
+  crookedly out to a dome wider than the tree is tall. The dome is chosen
+  first (points where foliage should be), then limbs divide until each
+  point has its twig. A lumpy body mass per limb fills the dome; leaf
+  masses at the twig ends stand out from it. In a wood the same oak is
+  drawn up: longer trunk, narrow crown. Other species still use a few
+  large clumps.
+- **Oak leaves** are rosettes of lobed leaves at the twig ends.
 - **Clumps are smooth for now.** A ragged version exists (`Prim::rough` in
   `terrain.rs`, switched off in `Sink::clump`): under their leaf cards the
   ragged clumps read as balls covered in polygons. To be revisited.

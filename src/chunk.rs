@@ -91,7 +91,8 @@ impl Op {
 fn local_prims(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Vec<Prim> {
     let s = t::cell_size(l);
     let o = cc * CHUNK - IVec3::ONE;
-    let (lo, hi) = ((o * s).as_vec3(), ((o + IVec3::splat(PAD as i32)) * s).as_vec3());
+    // Two cells to spare: that is how far outside its box a shape counts (see `density`).
+    let (lo, hi) = (((o - 2) * s).as_vec3(), ((o + IVec3::splat(PAD as i32 + 2)) * s).as_vec3());
     tile.feats.iter().copied().chain(ops.iter().map(Op::prim)).filter(|p| p.overlaps(lo, hi)).collect()
 }
 
@@ -507,6 +508,15 @@ fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, lat: Option<&CaveLattice>, 
             d = d.min(tv * TUNNEL_CM).min((-cv * CAVERN_CM).max(1400.0 - depth));
         }
     for op in ops {
+        // A shape only counts within two cells of its bounding box. Without
+        // a limit, a shape a chunk never hears of (it lies outside the
+        // chunk's margin, see `terrain::features`) could still be the
+        // nearest thing to a point in the air, and the chunk and its
+        // neighbour would place the surface there differently.
+        let (bc, bh) = op.bounds();
+        if ((c - bc).abs() - bh).max_element() > 2.0 * sf {
+            continue;
+        }
         let od = op.dist(c);
         d = if op.mat == t::AIR { d.min(od) } else { d.max(-od) };
     }
@@ -805,7 +815,7 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
         // Further off (level 1) a third as many blades, each wider.
         let thin = if blades_wanted == 1 { 3.2 } else { 1.0 };
         let per_blade = (grass_cm2 / 11500.0).max(4.6) * thin;
-        let per_leaf = (leaf_cm2 / 4200.0).max(75.0);
+        let per_leaf = (leaf_cm2 / 4200.0).max(120.0);
         for ti in 0..surface_tris {
             let t = tris[ti];
             let m = verts[t[0] as usize].mat;
@@ -859,12 +869,14 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
                     // and keeps the crown's own normal, so a whole clump of
                     // sprigs is shaded as one soft mass.
                     let size = if m == t::NEEDLES as u16 { 15.0 } else { 22.0 } * (0.8 + 0.4 * rf(12)) / sf;
-                    let twig = (n * 0.55 + side * 0.75 - Vec3::Y * 0.30).normalize_or(side);
-                    let across = twig.cross(n + fwd * (rf(4) - 0.5) * 1.4).normalize_or(fwd);
-                    let root = p - n * (2.0 / sf) - twig * size * 0.15;
+                    // It lies along the surface, lifting a little, so its
+                    // leaves face outward like the leaves of a real spray.
+                    let stem = (n * (rf(20) * 0.9 - 0.2) + side * 0.90 - Vec3::Y * 0.12).normalize_or(side);
+                    let across = stem.cross(n + fwd * (rf(4) - 0.5) * 1.4).normalize_or(fwd);
+                    let root = p - n * (2.0 / sf) - stem * size * 0.15;
                     for corner in 0..4u16 {
                         let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
-                        verts.push(pack_x(root + across * (u - 0.5) * size + twig * v * size, n, m as u8, 1 << 9 | corner << 10, 0.0));
+                        verts.push(pack_x(root + across * (u - 0.5) * size + stem * v * size, n, m as u8, 1 << 9 | corner << 10, 0.0));
                     }
                     tris.push([base, base + 1, base + 2]);
                     tris.push([base + 2, base + 1, base + 3]);
@@ -872,6 +884,153 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
                     continue;
                 }
                 tris.push([base, base + 1, base + 2]);
+            }
+        }
+    }
+}
+
+/// Leaves on the leafy twigs (`terrain::TWIG`) that run through this chunk.
+/// Each twig carries a row of cards along its length. A card lies along the
+/// twig, with the twig up its middle, and the shader draws leaves leaving
+/// the twig on either side, angled toward its tip (see `shoot` in
+/// mesh.wgsl): the leaves are attached where real ones are.
+fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec<[u32; 3]>) {
+    let s = t::cell_size(l);
+    if s > 4 {
+        return;
+    }
+    const CARD: f32 = 46.0; // cm, along and across the twig
+    const STEP: f32 = 15.0; // cm between cards
+    let sf = s as f32;
+    let origin = (cc * CHUNK * s).as_vec3();
+    let size = (CHUNK * s) as f32;
+    let verts = &mut net.verts;
+    for (ti, twig) in my_ops.iter().enumerate().filter(|(_, p)| p.mat == t::TWIG) {
+        let len = twig.h.length();
+        let axis = twig.h / len.max(1.0);
+        let level = axis.cross(Vec3::Y).normalize_or(Vec3::X);
+        let n = ((len - CARD * 0.35) / STEP).ceil().max(1.0) as u32;
+        for k in 0..n {
+            // The last card overhangs the tip, for the leaves at the end.
+            let foot = twig.c + axis * (len - CARD * 0.65) * (k as f32 + 0.5) / n as f32;
+            let local = foot - origin;
+            // Each card belongs to the chunk its foot is in.
+            if local.min_element() < 0.0 || local.max_element() >= size || verts.len() > 64500 {
+                continue;
+            }
+            // Not where the twig was cut away.
+            if my_ops[ti + 1..].iter().any(|o| o.mat == t::AIR && o.dist(foot) < 0.0) {
+                continue;
+            }
+            let h = t::hash3(foot.x as i32, foot.y as i32, foot.z as i32, 0x7A16);
+            let rf = |sh: u32| ((h >> sh) & 255) as f32 / 255.0;
+            // Rolled about the twig, alternately one way and the other, so
+            // the leaves do not all lie in one plane.
+            let roll = (rf(0) - 0.5) * t::TURN * 0.5 + if k % 2 == 0 { 0.8 } else { -0.8 };
+            let across = (level * roll.cos() + axis.cross(level) * roll.sin()).normalize_or(level);
+            let mut up = across.cross(axis);
+            if up.y < 0.0 {
+                up = -up;
+            }
+            let normal = (up + Vec3::Y * 0.6).normalize_or(Vec3::Y);
+            let scale = 0.8 + 0.4 * rf(8);
+            let mut card = |axis: Vec3, across: Vec3, len: f32| {
+                let base = verts.len() as u32;
+                for corner in 0..4u16 {
+                    let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
+                    let p = foot + across * (u - 0.5) * len + axis * v * len;
+                    verts.push(pack_x((p - origin) / sf, normal, t::LEAVES, 1 << 9 | corner << 10 | 1 << 13, 0.0));
+                }
+                tris.push([base, base + 1, base + 2]);
+                tris.push([base + 2, base + 1, base + 3]);
+            };
+            card(axis, across, CARD * scale);
+            // A side shoot too fine to be a voxel twig: it leaves the twig
+            // here, to one side and then the other, forward and a little up
+            // or down, and is drawn on its card with its own leaves.
+            let to_side = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let shoot = (axis * 0.55 + level * to_side * (0.7 + 0.3 * rf(16)) + Vec3::Y * (rf(24) * 0.7 - 0.25)).normalize_or(axis);
+            let flat = shoot.cross(Vec3::Y + axis * (rf(4) - 0.5) * 0.8).normalize_or(axis);
+            card(shoot, flat, CARD * 1.25 * scale);
+        }
+    }
+    // The leaves of each mass of foliage. Virtual twigs (too fine for
+    // voxels) fan out from its foot through the whole mass, in tiers, and
+    // each carries leaf cards along its length with a side shoot at every
+    // step: layers of leaves that follow twigs. The mass lets sunlight
+    // through (see the shadow ray in light_pass.wgsl), so they are lit.
+    for (bi, blob) in my_ops.iter().enumerate().filter(|(_, p)| p.mat == t::SHADE) {
+        let seed = t::hash3(blob.c.x as i32, blob.c.y as i32, blob.c.z as i32, 0xB10B);
+        let hub = blob.c - Vec3::Y * blob.h.y * 0.35;
+        let twigs = ((blob.h.x + blob.h.z) / 13.0) as u32; // about 23 for a mass 3 m across
+        for ti in 0..twigs {
+            let h = t::hash3(seed as i32, ti as i32, 3, 0xB10C);
+            let rf = |sh: u32| ((h >> sh) & 255) as f32 / 255.0;
+            // Evenly round the hub, in three tiers: nearly level, rising, steep.
+            let az = (ti as f32 + rf(0)) * 2.399_963;
+            let el = [0.05, 0.45, 0.95][(ti % 3) as usize] + (rf(8) - 0.5) * 0.3;
+            let dir = Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos());
+            let level = dir.cross(Vec3::Y).normalize_or(Vec3::X);
+            for k in 0..18u32 {
+                let foot = hub + dir * (10.0 + k as f32 * STEP * 1.25);
+                // The twig ends a little outside the mass.
+                if blob.dist(foot) > 22.0 || verts.len() > 64500 {
+                    break;
+                }
+                let local = foot - origin;
+                if local.min_element() < 0.0 || local.max_element() >= size {
+                    continue;
+                }
+                if my_ops[bi + 1..].iter().any(|o| o.mat == t::AIR && o.dist(foot) < 0.0) {
+                    continue;
+                }
+                let hk = t::hash3(h as i32, k as i32, 5, 0xB10D);
+                let rk = |sh: u32| ((hk >> sh) & 255) as f32 / 255.0;
+                let out = (foot - blob.c).normalize_or(Vec3::Y);
+                let normal = (out + Vec3::Y * 0.6).normalize_or(Vec3::Y);
+                let mut card = |axis: Vec3, across: Vec3, len: f32| {
+                    let base = verts.len() as u32;
+                    for corner in 0..4u16 {
+                        let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
+                        let p = foot + across * (u - 0.5) * len + axis * v * len;
+                        verts.push(pack_x((p - origin) / sf, normal, t::LEAVES, 1 << 9 | corner << 10 | 1 << 13, 0.0));
+                    }
+                    tris.push([base, base + 1, base + 2]);
+                    tris.push([base + 2, base + 1, base + 3]);
+                };
+                // Along the twig, rolled a little one way or the other.
+                let roll = (rk(0) - 0.5) * 1.8;
+                let across = (level * roll.cos() + dir.cross(level) * roll.sin()).normalize_or(level);
+                let scale = 0.8 + 0.4 * rk(8);
+                card(dir, across, CARD * scale);
+                // And a side shoot, left then right, tilted up or down.
+                let to_side = if k % 2 == 0 { 1.0 } else { -1.0 };
+                let shoot = (dir * 0.5 + level * to_side * (0.6 + 0.4 * rk(16)) + Vec3::Y * (rk(24) * 1.1 - 0.4)).normalize_or(dir);
+                let flat = shoot.cross(Vec3::Y + dir * (rk(4) - 0.5) + level * (rk(12) - 0.5) * 1.4).normalize_or(dir);
+                card(shoot, flat, CARD * 1.15 * scale);
+                // Every third step the side shoot is a longer twig of its
+                // own, with two more sets of leaves further along it: in a
+                // big mass the foliage branches, it does not just radiate.
+                if k % 3 == 1 {
+                    let _ = &mut card;
+                    for step in 1..3u32 {
+                        let at = foot + shoot * (CARD * 0.75 * step as f32);
+                        if blob.dist(at) > 22.0 {
+                            break;
+                        }
+                        let turn = (rk(20) - 0.5) * 1.6 + step as f32;
+                        let across2 = (flat * turn.cos() + shoot.cross(flat) * turn.sin()).normalize_or(flat);
+                        let base = verts.len() as u32;
+                        let len = CARD * scale;
+                        for corner in 0..4u16 {
+                            let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
+                            let p = at + across2 * (u - 0.5) * len + shoot * v * len;
+                            verts.push(pack_x((p - origin) / sf, normal, t::LEAVES, 1 << 9 | corner << 10 | 1 << 13, 0.0));
+                        }
+                        tris.push([base, base + 1, base + 2]);
+                        tris.push([base + 2, base + 1, base + 3]);
+                    }
+                }
             }
         }
     }
@@ -957,9 +1116,15 @@ pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Ca
     }
     let nv = net.verts.len();
     let (mut tris, inside_out) = simplify(&mut net, &quads, &inside_out);
+    // The masses of leaves round twig sprays are drawn as a veil (see
+    // `terrain::SHADE`): as foliage, marked.
+    for v in net.verts.iter_mut().filter(|v| v.mat as u8 == t::SHADE) {
+        v.mat = t::LEAVES as u16 | (v.mat & 0xff00) | 1 << 13;
+    }
     let surface_tris = tris.len();
     add_skirts(&mut net, &quads, &mut tris);
     scatter(l, cc, &mut net, &mut tris, surface_tris, blades_wanted);
+    twig_leaves(l, cc, &my_ops, &mut net, &mut tris);
     compact(&net, nv, &tris, &inside_out)
 }
 
@@ -1176,12 +1341,7 @@ mod tests {
                 // a's last cube layer (x in 63.5..64.5) is b's first (x in -0.5..0.5).
                 let va = border(a, 63.5, 64.5, -64.0);
                 let vb = border(a + IVec3::X, -0.5, 0.5, 0.0);
-                // Equal to within one step (1/256 of a cell): the two chunks
-                // round the same point from different local coordinates.
-                assert_eq!(va.len(), vb.len(), "level {l} chunk {a:?}");
-                for p in &va {
-                    assert!(vb.iter().any(|q| (0..3).all(|k| (p[k] - q[k]).abs() <= 1)), "level {l} chunk {a:?}: {p:?} has no partner");
-                }
+                assert_eq!(va, vb, "level {l} chunk {a:?}");
                 shared += va.len();
             }
         }
