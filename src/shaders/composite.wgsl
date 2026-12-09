@@ -1,0 +1,372 @@
+// ---------------------------------------------------- pass 3: composite ---
+
+// How rough each material is: 1 = chalky, 0 = mirror.
+fn roughness(m: u32) -> f32 {
+    switch m {
+        case 3u: { return 0.62; }            // stone
+        case 4u: { return 0.50; }            // deepslate
+        case 6u: { return 0.45; }            // snow
+        case 7u: { return 0.15; }            // crystal
+        case 12u: { return 0.55; }           // pebble
+        case 14u, 10u: { return 0.62; }      // leaves: slightly waxy
+        case 15u: { return 0.66; }           // needles
+        case 16u, 9u: { return 0.70; }       // masonry
+        case 17u: { return 0.38; }           // planks: worn smooth
+        case 21u: { return 0.30; }           // lamp glass
+        case 18u: { return 0.70; }           // roof tiles
+        default: { return 0.85; }            // grass, dirt, sand, bark
+    }
+}
+
+// Sun highlight (GGX microfacet model, non-metal). Includes the n.l factor.
+fn sun_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
+    let ndl = dot(n, l);
+    let ndv = max(dot(n, v), 1e-3);
+    if (ndl <= 0.0) {
+        return 0.0;
+    }
+    let h = normalize(v + l);
+    let ndh = max(dot(n, h), 0.0);
+    let a = rough * rough;
+    let a2 = a * a;
+    let d = ndh * ndh * (a2 - 1.0) + 1.0;
+    let D = a2 / (PI * d * d);
+    let V = 0.5 / (ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2));
+    let F = 0.04 + 0.96 * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+    return D * V * F * ndl * PI;
+}
+
+// Camera-relative position (xyz) and distance (w, or -1 for sky) at a screen pixel.
+fn geo_pos(px: vec2<u32>) -> vec4<f32> {
+    if (params.mode == 1u) {
+        return hist_cur[(px.y * params.width + px.x) * HS + 1u];
+    }
+    let g = textureLoad(gpos, vec2<i32>(px), 0);
+    if (g.w < 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+    }
+    return vec4<f32>(g.xyz, max(length(g.xyz), 0.001));
+}
+
+// The denoised light (bounce rgb, sun visibility) for a screen pixel. At half
+// resolution it is blended from the four nearest lighting pixels, counting
+// only those on the same surface, so light doesn't leak across edges.
+// Also leaves the lamp's visibility there in `lamp_seen`.
+var<private> lamp_seen: f32;
+
+fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32) -> vec4<f32> {
+    let n_px = params.width * params.height;
+    let s = light_scale();
+    lamp_seen = 0.0;
+    if (s == 1u) {
+        lamp_seen = hist_cur[(px.y * params.width + px.x) * HS + 4u].w;
+        return work[n_px + px.y * params.width + px.x];
+    }
+    let ld = light_dims();
+    // Each lighting pixel's value belongs to the exact screen pixel it sampled this frame.
+    let lp = (vec2<f32>(px) - vec2<f32>(sample_off())) / f32(s);
+    let b = floor(lp);
+    let f = lp - b;
+    var sum = vec4<f32>(0.0);
+    var ws = 0.0;
+    var any = vec4<f32>(0.0);
+    var wa = 0.0;
+    var lamp_sum = 0.0;
+    var lamp_any = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        let o = vec2<u32>(k & 1u, k >> 1u);
+        let q = vec2<u32>(clamp(vec2<i32>(b) + vec2<i32>(o), vec2<i32>(0), vec2<i32>(ld) - 1));
+        let j = q.y * ld.x + q.x;
+        let t1 = hist_cur[j * HS + 1u];
+        if (t1.w <= 0.0) {
+            continue;
+        }
+        let bw = select(1.0 - f.x, f.x, o.x == 1u) * select(1.0 - f.y, f.y, o.y == 1u) + 0.01;
+        let v = work[n_px + j];
+        let lv = hist_cur[j * HS + 4u].w;
+        any += v * bw;
+        lamp_any += lv * bw;
+        wa += bw;
+        let w = bw * pow(max(dot(n, hist_cur[j * HS + 2u].xyz), 0.0), 8.0) * exp(-abs(dot(n, t1.xyz - pos)) / (0.01 * dist + 2.0 + slack));
+        sum += v * w;
+        lamp_sum += lv * w;
+        ws += w;
+    }
+    if (ws > 1e-4) {
+        lamp_seen = lamp_sum / ws;
+        return sum / ws;
+    }
+    if (wa > 0.0) {
+        lamp_seen = lamp_any / wa;
+        return any / wa;
+    }
+    return vec4<f32>(0.0);
+}
+
+// The traced mirror image (water, glossy surfaces) for a screen pixel.
+fn mirror_for(px: vec2<u32>) -> vec3<f32> {
+    let s = light_scale();
+    if (s == 1u) {
+        return hist_cur[(px.y * params.width + px.x) * HS + 3u].yzw;
+    }
+    let ld = light_dims();
+    // Each lighting pixel's value belongs to the exact screen pixel it sampled this frame.
+    let lp = (vec2<f32>(px) - vec2<f32>(sample_off())) / f32(s);
+    let b = floor(lp);
+    let f = lp - b;
+    var sum = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let o = vec2<u32>(k & 1u, k >> 1u);
+        let q = vec2<u32>(clamp(vec2<i32>(b) + vec2<i32>(o), vec2<i32>(0), vec2<i32>(ld) - 1));
+        sum += hist_cur[(q.y * ld.x + q.x) * HS + 3u].yzw * select(1.0 - f.x, f.x, o.x == 1u) * select(1.0 - f.y, f.y, o.y == 1u);
+    }
+    return sum;
+}
+
+// Fine contact shadow from the picture itself: looks at the nearest few
+// centimetres of neighbouring pixels for geometry rising above this point.
+// It restores the small-scale shading (where a wall meets the ground, under a
+// stone) that the voxel rays are too coarse to see.
+fn contact_ao(px: vec2<u32>, p: vec3<f32>, n: vec3<f32>, dist: f32) -> f32 {
+    let focal = f32(params.height) / (2.0 * params.cam_fwd.w);
+    let rad = clamp(16.0 / dist * focal, 1.5, 22.0);
+    var occ = 0.0;
+    for (var k = 0; k < 8; k++) {
+        let a = f32(k) * 0.7854 + 0.3;
+        let o = vec2<f32>(cos(a), sin(a)) * rad * select(1.0, 0.5, (k & 1) == 1);
+        let q = vec2<i32>(px) + vec2<i32>(round(o));
+        if (q.x < 0 || q.y < 0 || q.x >= i32(params.width) || q.y >= i32(params.height)) {
+            continue;
+        }
+        let t1 = geo_pos(vec2<u32>(q));
+        if (t1.w <= 0.0) {
+            continue;
+        }
+        let d = t1.xyz - p;
+        let len = length(d);
+        if (len > 0.01 && len < 28.0) {
+            occ += max(dot(n, d / len) - 0.2, 0.0) * (1.0 - len / 28.0);
+        }
+    }
+    return clamp(1.0 - occ * 0.38, 0.3, 1.0);
+}
+
+// Light focused by ripples onto the lake bed: thin bright moving lines.
+fn caustics(p: vec2<f32>) -> f32 {
+    let t = params.prev_right.w * 0.35;
+    let a = vnoise2(p / 34.0 + vec2<f32>(t, t * 0.6));
+    let b = vnoise2(p / 27.0 - vec2<f32>(t * 0.8, t) + vec2<f32>(5.2, 1.3));
+    return pow(1.0 - min(abs(a - b) * 3.2, 1.0), 5.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    let n_px = params.width * params.height;
+    let i = gid.y * params.width + gid.x;
+    // The surface at this pixel, at full resolution.
+    let g1 = geo_pos(gid.xy);
+    var g2 = vec4<f32>(0.0);
+    var gw = 0.0;
+    if (params.mode == 1u) {
+        g2 = hist_cur[i * HS + 2u];
+        gw = hist_cur[i * HS + 4u].y;
+    } else if (g1.w > 0.0) {
+        let gn = textureLoad(gnrm, vec2<i32>(gid.xy), 0);
+        g2 = vec4<f32>(gn.xyz, textureLoad(gpos, vec2<i32>(gid.xy), 0).w);
+        gw = gn.w;
+    }
+    let refl = mirror_for(gid.xy);
+    let sun = params.sun_dir.xyz;
+    let sun_c = sun_color();
+    var rd = pixel_dir(gid.xy, vec2<f32>(0.5));
+    var c: vec3<f32>;
+    if (g1.w <= 0.0) {
+        c = sky(rd, true);
+    } else {
+        rd = g1.xyz / g1.w;
+        let n = g2.xyz;
+        let info = u32(g2.w);
+        let mat = info & 0xffu;
+        let ring = info >> 16u;
+        let r = params.rings[ring];
+        let pos = r.cam + g1.xyz / r.cell;
+        var alb: vec3<f32>;
+        var ns = n;
+        var grassy = select(0.0, 1.0, mat == 1u);
+        let foliage = mat == 14u || mat == 15u;
+        if (params.mode == 1u) {
+            alb = albedo(mat, r.origin * 64 + vec3<i32>(floor(pos - n * 0.5)), r.cell);
+        } else {
+            let sp = pos - n * 0.4;
+            if (mat == 10u) {
+                // A real blade: the meadow's colour here, dark at the root, light at the tip.
+                let up = clamp(gw - 2.0, 0.0, 1.0);
+                alb = mesh_albedo(1u, ring, sp, n, g1.w) * mix(vec3<f32>(0.40, 0.56, 0.30), vec3<f32>(1.30, 1.24, 0.85), up * up);
+            } else {
+                alb = mesh_albedo(mat, ring, sp, n, g1.w);
+            }
+            ns = bumped(mat, ring, pos, n, g1.w);
+            let cell_cm = i32(r.cell);
+            let wbase = r.origin * (64 * cell_cm);
+            let wlocal = pos * r.cell;
+            let px_cm = g1.w * 2.0 * params.cam_fwd.w / f32(params.height);   // size of a pixel at this distance
+            if (mat <= 5u || mat == 12u || mat == 19u || mat == 20u) {
+                // Soft, ragged borders between grass and other ground: the
+                // per-vertex grass weight blends across triangles, and noise
+                // breaks up the edge.
+                let w = smoothstep(0.30, 0.70, min(gw, 1.0) + (vnoise(wbase, wlocal, 16) - 0.5) * 0.7);
+                if (mat == 1u || mat == 19u) {
+                    alb = mix(mesh_albedo(2u, ring, sp, n, g1.w), alb, w);
+                } else {
+                    alb = mix(alb, mesh_albedo(1u, ring, sp, n, g1.w), w);
+                }
+                grassy = w;
+            }
+            if (feat(F_PARALLAX_GRASS) && grassy > 0.5 && mat != 19u && px_cm < 1.3) {
+                // Blades, fading out before they get smaller than a pixel.
+                let blades = grass_blades(wbase, wlocal, n, rd);
+                alb *= mix(vec3<f32>(1.0), blades / 0.82, (1.0 - smoothstep(0.65, 1.3, px_cm)) * smoothstep(0.5, 0.8, grassy));
+            }
+            if (foliage) {
+                // Each 8 cm patch is a leaf cluster with its own tilt and shade,
+                // so a crown glitters with many small facets.
+                // Take the crown's sway back out, so a cluster keeps its look as it moves.
+                let still = wlocal - crown_sway(pos * r.cell, params.prev_right.w);
+                let h = hash_cell((wbase + vec3<i32>(floor(still))) / select(8, 4, mat == 15u));
+                let tilt = vec3<f32>(f32(h & 255u), f32((h >> 8u) & 255u), f32((h >> 16u) & 255u)) / 127.5 - 1.0;
+                let near = 1.0 - smoothstep(1.2, 3.0, px_cm);   // clusters fade out before they are pixel-sized
+                ns = normalize(ns + tilt * 0.55 * near);
+                alb *= 1.0 + (f32((h >> 4u) & 255u) / 255.0 - 0.5) * 0.7 * near;
+                if (((h >> 24u) & 7u) == 0u) {
+                    alb = mix(alb, vec3<f32>(0.34, 0.33, 0.06), 0.55 * near);   // a yellowing cluster
+                }
+            }
+        }
+        let L = light_for(gid.xy, g1.xyz, n, g1.w, select(0.0, 12.0, mat == 10u || mat == 1u));
+        let v = -rd;
+        let wxz = cam_xz() + g1.xz;                  // world position (cm)
+        let above = g1.y - params.sun_dir.w;         // height above the water line (cm)
+        var rough = roughness(mat);
+        var sun_gain = cloud_shadow(wxz);            // moving cloud shadows
+        if (grassy > 0.5) {
+            // Wind: gusts cross the grass as bands of lighter, shinier blades.
+            let gust = vnoise2(wxz / 900.0 + vec2<f32>(0.45, 0.18) * params.prev_right.w);
+            alb *= 0.92 + 0.18 * gust;
+            rough = mix(rough, 0.55, gust * gust);
+        }
+        // Wet band along the shore: darker and glossy.
+        let wet = (1.0 - smoothstep(3.0, 28.0, above)) * step(-1.0, above);
+        alb *= 1.0 - 0.45 * wet;
+        rough = mix(rough, 0.22, wet);
+        if (above < 0.0) {
+            sun_gain *= 0.55 + 1.9 * caustics(wxz) * exp(above / 160.0);
+        }
+        // Sun: diffuse + highlight, both using the detailed normal.
+        let lit = max(L.w, 0.0);
+        var direct = (alb * max(dot(ns, sun), 0.0) + vec3<f32>(sun_specular(ns, v, sun, rough))) * sun_c * lit * sun_gain;
+        if (foliage) {
+            // Sunlight coming through the leaves on the shaded side: a warm
+            // yellow-green glow, strongest when you look toward the sun.
+            let toward = max(dot(rd, sun), 0.0);
+            direct += alb * vec3<f32>(1.35, 1.30, 0.45) * sun_c * max(-L.w, 0.0) * sun_gain * 0.30 * (0.4 + 0.6 * toward * toward);
+        }
+        if (mat == 5u || mat == 6u) {
+            // Sand and snow: single grains flash when they line up with the sun.
+            let grain = hash_cell(vec3<i32>(floor(pos * r.cell * 0.7)));
+            if ((grain & 255u) > 251u) {
+                direct += sun_c * lit * sun_gain * 2.5 * pow(max(dot(reflect(rd, ns), sun), 0.0), 24.0);
+            }
+        }
+        // Lamp: like the sun, shaded here with the detailed normal.
+        if (lamp_seen > 0.0) {
+            // The lamp hangs on a wall and rakes across it; at that angle the
+            // full relief turns into harsh speckle, so it is taken at half strength.
+            direct += alb * lamp_radiance(params.lamp.xyz - g1.xyz, normalize(mix(n, ns, 0.5))) * lamp_seen;
+        }
+        var ao = 1.0;
+        if (feat(F_CONTACT)) {
+            ao = contact_ao(gid.xy, g1.xyz, n, g1.w);
+        }
+        // Sky sheen at grazing angles, dimmed where little bounce light arrives (crevices, interiors).
+        let open = clamp(lum(L.rgb) / (lum(sky(vec3<f32>(0.0, 1.0, 0.0), false)) + 1e-3), 0.0, 1.0);
+        let fres = (0.04 + 0.96 * pow(1.0 - max(dot(ns, v), 0.0), 5.0)) * (1.0 - rough) * (1.0 - rough);
+        var sheen = sky(reflect(rd, ns), false) * fres * open;
+        if (feat(F_REFLECT) && is_glossy(mat, above)) {
+            // Glossy: the traced mirror image replaces the plain sky sheen.
+            let gloss = select(wet, 1.0, mat == 17u || mat == 7u);
+            sheen = mix(sheen, refl * (0.05 + 0.95 * pow(1.0 - max(dot(ns, v), 0.0), 4.0)) * 0.9, gloss);
+        }
+        // Inside a crown the voxel rays see almost no light; real leaves pass some on.
+        let inner = select(vec3<f32>(0.0), alb * sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.16, foliage);
+        c = direct * mix(1.0, ao, 0.5) + (alb * L.rgb + sheen) * ao + inner + emission(mat);
+    }
+
+    // Water: see through it to the bed (tinted with depth), mirror on top,
+    // more mirror-like at grazing angles (Fresnel).
+    let tw = water_t(rd, g1.w);
+    if (tw > 0.0) {
+        let depth = select(g1.w - tw, 1.0e5, g1.w <= 0.0);
+        let through = exp(-depth * vec3<f32>(0.0110, 0.0042, 0.0034));
+        let murk = vec3<f32>(0.015, 0.085, 0.10) * (sun_c * max(sun.y, 0.0) * 0.35 + sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.6);
+        let bed = select(c, vec3<f32>(0.0), g1.w <= 0.0);
+        let under = bed * through + murk * (vec3<f32>(1.0) - through);
+        let nw = water_normal(params.rings[0].cam + rd * (tw / params.rings[0].cell), tw);
+        let fres = 0.02 + 0.98 * pow(1.0 - max(dot(-rd, nw), 0.0), 5.0);
+        // Ripples bend the mirror image. A wavelet tilted toward you shows
+        // what a flat mirror shows further down the screen, one tilted
+        // sideways what it shows to that side: so the flat image is looked
+        // up a little off this pixel, by an amount set by the tilt.
+        let focal = f32(params.height) / (2.0 * params.cam_fwd.w);
+        let ahead = normalize(vec3<f32>(params.cam_fwd.x, 0.0, params.cam_fwd.z) + vec3<f32>(1e-5, 0.0, 0.0));
+        let reach = 0.05 * f32(params.height);
+        let shift = clamp(vec2<f32>(dot(nw, params.cam_right.xyz), -dot(nw, ahead)) * focal * 0.9, vec2<f32>(-reach), vec2<f32>(reach));
+        let at = clamp(vec2<i32>(round(vec2<f32>(gid.xy) + shift)), vec2<i32>(0), vec2<i32>(i32(params.width) - 1, i32(params.height) - 1));
+        var image = mirror_for(vec2<u32>(at));
+        if (dot(image, vec3<f32>(1.0)) <= 0.0) {
+            image = refl; // looked past the water's edge
+        }
+        // A thin bright line where water meets land.
+        let edge = (1.0 - smoothstep(0.0, 6.0, depth)) * 0.25;
+        c = fogged(mix(under, image, fres) + vec3<f32>(edge) * sun_c * 0.3, rd, tw);
+    } else if (g1.w > 0.0) {
+        c = fogged(c, rd, g1.w);
+    }
+
+    // Ground mist lit by the sun, with shafts where the light gets through.
+    // The shaft amount is smoothed over neighbouring pixels (mist has no edges).
+    var shaft = 0.0;
+    let ld = light_dims();
+    let lscale = i32(light_scale());
+    for (var k = 0; k < 9; k++) {
+        let q = clamp(vec2<i32>(gid.xy) / lscale + (vec2<i32>(k % 3, k / 3) - 1) * (2 / lscale), vec2<i32>(0), vec2<i32>(ld) - 1);
+        shaft += hist_cur[(u32(q.y) * ld.x + u32(q.x)) * HS + 4u].x;
+    }
+    shaft /= 9.0;
+    let seen = select(g1.w, tw, tw > 0.0);
+    let seg = select(min(seen, SHAFT_RANGE), SHAFT_RANGE, seen <= 0.0);
+    let tau = MIST * (0.25 + exp(-max(-params.sun_dir.w, 0.0) / 2500.0)) * seg;
+    let toward = max(dot(rd, sun), 0.0);
+    let phase = 0.07 + 0.40 * pow(toward, 3.0) + 2.4 * pow(toward, 24.0);   // mist glows most when looking toward the sun
+    c = c * exp(-tau * 0.6) + sun_c * phase * (1.0 - exp(-tau)) * shaft * cloud_shadow(cam_xz());
+
+    if (any(c != c)) {
+        c = vec3<f32>(0.0);
+    }
+    if (feat(F_SHOW_SKIP)) {
+        let q = min(gid.xy / light_scale(), ld - vec2<u32>(1u));
+        let j = (q.y * ld.x + q.x) * HS;
+        if (hist_cur[j + 1u].w > 0.0) {
+            c = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), hist_cur[j + 4u].z < -0.5) * (0.3 + dot(c, vec3<f32>(0.3)));
+        }
+    }
+    // While nothing changes, frames are averaged for a clean, anti-aliased still.
+    let o = 2u * n_px + i;
+    if (params.samples == 0u) {
+        work[o] = vec4<f32>(c, 1.0);
+    } else {
+        work[o] = work[o] + vec4<f32>(c, 1.0);
+    }
+}

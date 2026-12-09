@@ -1,0 +1,245 @@
+//! Walking: gravity and collision against the same voxels the renderer shows.
+//!
+//! The player is a 1.75 m tall, 36 cm wide column of sample points. Occupancy
+//! comes from `chunk_mask` at the finest level, cached per chunk, so walls,
+//! trees, dug holes and built blocks all block or carry the player exactly as
+//! they appear.
+
+use crate::chunk::{chunk_mask, Mask};
+use crate::edits::OpLog;
+use crate::terrain::{self as t, Tile, CHUNK, PAD};
+use glam::{DVec3, IVec3};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+pub const EYE: f64 = 165.0;
+const RADIUS: f64 = 18.0;
+const STEP_UP: f64 = 44.0;
+/// The longest move made in one go, cm. Faster movement is split into
+/// several such moves, so nothing thinner than the body can be skipped over
+/// when falling fast or when a frame takes long.
+const MAX_MOVE: f64 = 8.0;
+
+pub struct Walker {
+    level: u32,
+    tiles: HashMap<(i32, i32), Tile>,
+    masks: HashMap<IVec3, Mask>,
+    ops: Arc<RwLock<OpLog>>,
+    /// Vertical speed, cm/s.
+    pub vy: f64,
+    pub on_ground: bool,
+    /// True height of the feet. The view follows it smoothly, so 4 cm steps in
+    /// the voxels don't shake the camera.
+    feet_y: Option<f64>,
+}
+
+impl Walker {
+    /// `ops` is the edit log shared with the streamer.
+    pub fn new(level: u32, ops: Arc<RwLock<OpLog>>) -> Self {
+        Walker { level, tiles: HashMap::new(), masks: HashMap::new(), ops, vy: 0.0, on_ground: false, feet_y: None }
+    }
+
+    /// Follow another edit log (the streamer's, once it exists).
+    pub fn share_ops(&mut self, ops: Arc<RwLock<OpLog>>) {
+        self.ops = ops;
+        self.masks.clear();
+    }
+
+    /// Call when the world was edited: cached occupancy is thrown away.
+    pub fn world_changed(&mut self) {
+        self.masks.clear();
+    }
+
+    pub fn solid(&mut self, p: DVec3) -> bool {
+        let s = t::cell_size(self.level) as f64;
+        let v = (p / s).floor().as_ivec3();
+        let cc = v.div_euclid(IVec3::splat(CHUNK));
+        if self.masks.len() > 600 {
+            self.masks.clear();
+            self.tiles.clear();
+        }
+        let (level, ops) = (self.level, &self.ops);
+        let tiles = &mut self.tiles;
+        let mask = self.masks.entry(cc).or_insert_with(|| {
+            let tile = tiles.entry((cc.x, cc.z)).or_insert_with(|| t::column_tile(level, cc.x, cc.z));
+            let size = CHUNK * t::cell_size(level);
+            let near = ops.read().unwrap().query(cc * size - IVec3::splat(size), (cc + IVec3::ONE) * size + IVec3::splat(size));
+            chunk_mask(level, cc, tile, &near)
+        });
+        match mask {
+            Mask::Air => false,
+            Mask::Solid => true,
+            Mask::Mixed(cols, _) => {
+                let q = v - cc * CHUNK + IVec3::ONE;
+                (cols[q.x as usize + q.z as usize * PAD] >> q.y) & 1 == 1
+            }
+        }
+    }
+
+    /// Is there room for the body with its feet at `feet`? Checked from knee
+    /// height up, so low bumps don't block (they are stepped onto instead).
+    fn fits(&mut self, feet: DVec3) -> bool {
+        for h in [STEP_UP + 4.0, 80.0, 120.0, 160.0, 174.0] {
+            for (ox, oz) in [(0.0, 0.0), (RADIUS, 0.0), (-RADIUS, 0.0), (0.0, RADIUS), (0.0, -RADIUS)] {
+                if self.solid(feet + DVec3::new(ox, h, oz)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Height of the ground under the feet: the top of the highest solid cell
+    /// between knee height and a little below the feet.
+    fn ground(&mut self, feet: DVec3) -> Option<f64> {
+        let s = t::cell_size(self.level) as f64;
+        let mut best: Option<f64> = None;
+        for (ox, oz) in [(0.0, 0.0), (RADIUS * 0.6, 0.0), (-RADIUS * 0.6, 0.0), (0.0, RADIUS * 0.6), (0.0, -RADIUS * 0.6)] {
+            let mut y = feet.y + STEP_UP;
+            while y > feet.y - 6.0 {
+                if self.solid(DVec3::new(feet.x + ox, y, feet.z + oz)) {
+                    let top = ((y / s).floor() + 1.0) * s;
+                    best = Some(best.map_or(top, |b: f64| b.max(top)));
+                    break;
+                }
+                y -= s;
+            }
+        }
+        best
+    }
+
+    /// Advance one frame. `eye` is the camera position, `wish` the desired
+    /// horizontal velocity (cm/s). Returns the new camera position.
+    pub fn step(&mut self, eye: DVec3, wish: DVec3, jump: bool, dt: f64) -> DVec3 {
+        let mut feet = DVec3::new(eye.x, self.feet_y.unwrap_or(eye.y - EYE), eye.z);
+        let fastest = wish.length().max(self.vy.abs() + 1500.0 * dt);
+        let n = ((fastest * dt / MAX_MOVE).ceil() as usize).clamp(1, 64);
+        for _ in 0..n {
+            feet = self.substep(feet, wish, jump, dt / n as f64);
+        }
+
+        // The view follows the feet smoothly.
+        let first = self.feet_y.is_none();
+        self.feet_y = Some(feet.y);
+        let target = feet.y + EYE;
+        let view = if first { target } else { eye.y + (target - eye.y) * (dt * 14.0).min(1.0) };
+        DVec3::new(feet.x, view, feet.z)
+    }
+
+    fn substep(&mut self, mut feet: DVec3, wish: DVec3, jump: bool, dt: f64) -> DVec3 {
+        // Swimming: float with the head above water instead of falling.
+        let swimming = feet.y + 125.0 < t::WATER as f64;
+        let speed_scale = if swimming { 0.55 } else { 1.0 };
+
+        // Horizontal: each axis on its own, so you slide along walls.
+        for axis in 0..2 {
+            let mut d = DVec3::ZERO;
+            if axis == 0 { d.x = wish.x * dt * speed_scale } else { d.z = wish.z * dt * speed_scale }
+            if d != DVec3::ZERO && self.fits(feet + d) {
+                feet += d;
+            }
+        }
+
+        // Vertical.
+        if swimming {
+            self.vy = ((t::WATER as f64 - 128.0) - feet.y) * 3.0;
+            if jump {
+                self.vy += 60.0;
+            }
+        } else {
+            self.vy -= 1500.0 * dt;
+            if jump && self.on_ground {
+                self.vy = 430.0;
+            }
+        }
+        self.vy = self.vy.max(-3000.0);
+        if self.vy > 0.0 && self.solid(feet + DVec3::Y * (178.0 + self.vy * dt)) {
+            self.vy = 0.0; // bumped the head
+        }
+        feet.y += self.vy * dt;
+        self.on_ground = false;
+        if (self.vy <= 0.0 || swimming)
+            && let Some(g) = self.ground(feet)
+            && g >= feet.y - 0.5
+        {
+            feet.y = g;
+            if self.vy < 0.0 {
+                self.vy = 0.0;
+            }
+            self.on_ground = true;
+        }
+        feet.y = feet.y.max(4.0);
+        feet
+    }
+
+    /// Forget the current height (after teleporting or switching modes).
+    pub fn reset(&mut self) {
+        self.feet_y = None;
+        self.vy = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn walk(w: &mut Walker, mut eye: DVec3, wish: DVec3, seconds: f64) -> DVec3 {
+        for _ in 0..(seconds * 60.0) as usize {
+            eye = w.step(eye, wish, false, 1.0 / 60.0);
+        }
+        eye
+    }
+
+    #[test]
+    fn falls_to_the_ground_and_stands() {
+        let (x, z) = (t::HOUSE_X as f64 - 1500.0, t::HOUSE_Z as f64 - 1500.0);
+        let ground = t::surface_height(x as i32, z as i32) as f64;
+        let mut w = Walker::new(1, Default::default());
+        let eye = walk(&mut w, DVec3::new(x, ground + 600.0, z), DVec3::ZERO, 3.0);
+        assert!(w.on_ground);
+        // Standing on the ground, or on a boulder or root that happens to be there.
+        assert!((eye.y - EYE - ground) > -12.0 && (eye.y - EYE - ground) < 200.0, "feet {} vs ground {}", eye.y - EYE, ground);
+    }
+
+    #[test]
+    fn walls_block_and_the_door_lets_you_in() {
+        let floor = t::house_floor() as f64;
+        let south = t::HOUSE_Z as f64 - 520.0;
+        // Straight at the front wall, beside the door: stopped outside.
+        let mut w = Walker::new(1, Default::default());
+        let eye = walk(&mut w, DVec3::new(t::HOUSE_X as f64 + 120.0, floor + 300.0, south), DVec3::new(0.0, 0.0, 250.0), 4.0);
+        assert!(eye.z < t::HOUSE_Z as f64 - 280.0, "walked through the wall: z = {}", eye.z - t::HOUSE_Z as f64);
+        // Straight at the door: up the step and inside, standing on the floor.
+        let mut w = Walker::new(1, Default::default());
+        let eye = walk(&mut w, DVec3::new(t::HOUSE_X as f64, floor + 300.0, south), DVec3::new(0.0, 0.0, 250.0), 4.0);
+        assert!(eye.z > t::HOUSE_Z as f64 - 200.0, "did not get through the door: z = {}", eye.z - t::HOUSE_Z as f64);
+        assert!((eye.y - EYE - (floor + 8.0)).abs() < 6.0, "not on the floor: {}", eye.y - EYE - floor);
+    }
+
+    /// A thin built slab must stop a fall at any speed and any frame length.
+    #[test]
+    fn a_thin_floor_stops_a_fast_fall_even_at_low_frame_rates() {
+        use crate::chunk::Op;
+        let (x, z) = (t::HOUSE_X + 3000, t::HOUSE_Z + 3000);
+        let ground = t::surface_height(x, z) as i32;
+        // An 8 cm thick slab, 20 m up in the air.
+        let top = (ground + 2000) / 4 * 4;
+        let mut log = OpLog::default();
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                log.push(Op { c: IVec3::new(x + dx * 8, top - 4, z + dz * 8), r: 4.0, mat: t::BRICK, shape: t::BOX });
+            }
+        }
+        for dt in [1.0 / 60.0, 1.0 / 10.0] {
+            let mut w = Walker::new(1, Arc::new(RwLock::new(OpLog::from_ops(log.all().to_vec()))));
+            let mut eye = DVec3::new(x as f64, top as f64 + 6000.0 + EYE, z as f64);
+            let mut fastest: f64 = 0.0;
+            for _ in 0..(8.0 / dt) as usize {
+                eye = w.step(eye, DVec3::ZERO, false, dt);
+                fastest = fastest.min(w.vy);
+            }
+            assert!(fastest < -2500.0, "the fall was not fast enough to test anything: {fastest}");
+            assert!(w.on_ground && (eye.y - EYE - top as f64).abs() < 6.0, "dt {dt}: ended {} cm from the slab top", eye.y - EYE - top as f64);
+        }
+    }
+}

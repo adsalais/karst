@@ -1,0 +1,444 @@
+# Destructible voxel terrain: smooth mesh, voxel-traced lighting
+
+Rust + wgpu (Vulkan / Metal / DX12). Infinite procedural terrain with caves,
+forests, boulders and a stone house, all fully destructible and buildable.
+
+You start on a slope above a lake, facing the house. Walk in through the
+door: the room is lit only by sunlight through the windows. Walk down to the
+shore to see the water. Everything, including the walls and the trees, can
+be dug away.
+
+- **Geometry:** the voxels (4 cm cells near the camera) are turned into a
+  smooth triangle mesh and rasterized. Built brick blocks keep flat faces and
+  sharp edges.
+- **Lighting:** every pixel is lit by rays traced through the voxel trees:
+  sun shadows, bounce light, sky light, glowing crystals.
+- **Saves:** only player edits (18 bytes each).
+
+## Run
+
+```
+cargo run --release                 # hybrid: smooth mesh + voxel lighting
+cargo run --release -- --voxels     # the earlier demo: 1 cm voxels, ray traced only
+cargo test --release
+```
+
+| Input | Action |
+|---|---|
+| Click in the window, or Tab | turn mouse look on (the first click does not edit) |
+| Esc, or Tab again | release the mouse |
+| WASD | walk. Space jumps, Shift runs. You are blocked by walls and trees and can swim |
+| F | switch between walking and flying (flying: Space / C up / down, Shift 10x, Ctrl 100x) |
+| Left click | dig a smooth sphere |
+| Right click | build a brick block (sharp edges) on the surface |
+| Mouse wheel | brush size (3 cm – 4 m) |
+| K | run the day and night cycle (a day takes 8 minutes) |
+| H / J | one hour forward / back |
+| Arrow keys | place the sun by hand |
+| T | pause time (water, clouds, wind). Paused and standing still, the image refines into a clean still |
+| F1 | readout: frame time, GPU time per pass, triangles drawn, GPU memory |
+| F2 / F3 / F4 / F6 | switch sun shafts / parallax grass / contact shadows / glossy reflections, to see their cost |
+| F7 | lighting at half resolution (default) or full |
+| V | switch between the smooth view and the pure voxel view of the same world |
+| N | denoiser on / off |
+| B | bounces 0–3 (0 = direct light only) |
+| F5 / F9 | save / load edits (`edits.bin`) |
+
+| Option | Meaning |
+|---|---|
+| `--base 0\|1\|2` | finest cell: 1, 4 or 16 cm. Default 1 (4 cm) |
+| `--ring 16\|32\|64` | ring width in chunks. Default 32: 4 cm detail to 33 m. 16 is lighter (detail to 12 m, a quarter of the memory and load time) |
+| `--rings N` | number of rings, each 4x coarser. Default 5 (about 10 km view) |
+| `--cam x,y,z,yaw,pitch` | start position in metres; `y` is height above the ground there |
+| `--sun azimuth,elevation` | radians |
+| `--tod H` | time of day in hours (22 = night) |
+| `--fly-mode` | start flying instead of walking |
+
+Headless render:
+
+```
+cargo run --release -- --screenshot out.png --width 1280 --height 720 --spp 24 \
+    --cam " -65,1.0,-300,0.785,-0.95" --dig 2 --radius 40 --build
+```
+
+## What the generator places
+
+All of it is made of the same voxels as the ground, from pure functions of
+position, so every chunk and every detail level agrees and nothing is stored.
+
+- **Rough terrain:** hills, ridged mountains, rocky outcrops a few metres
+  high, bumps down to 24 cm. Steep ground turns to bare rock.
+- **Boulders:** half-buried lumpy stones from 15 cm to 1.6 m, denser on rocky ground,
+  and pebbles along the shore.
+- **Lakes:** valleys below the water line fill with water, with sandy shores.
+- **Trees:** broadleaf (trunk + lumpy crowns of nine blobs) and conifers (trunk + five
+  tiers, more of them higher up), following a forest-density map. Beyond
+  about 330 m individual trees are replaced by a darker forest floor.
+- **The house:** on ground levelled for it;  plinth, plank floor, stone walls with a door and five
+  windows, gables, a hollow pitched roof, and a chimney. Walls and floor use
+  the sharp-edge mesher; the roof slope is smooth.
+
+Trees, boulders and the house are lists of simple shapes (ellipsoid, box,
+cylinder, cone, roof prism) applied before player edits, with the same code
+path as digging and building.
+
+## New in this version
+
+- **Detail levels hand over farther away, and fade.** Rings are 32 chunks wide by
+  default (was 16), so 4 cm detail is guaranteed to 33 m (was about 10 m), 16 cm to
+  133 m, 64 cm to 530 m. Each ring now hands over to the next at a fixed distance
+  from the camera instead of at the edge of its loaded window, which moved in 10 m
+  jumps. Over the last fifth of that distance both levels are drawn and each pixel
+  picks one by a fine fixed pattern whose mix shifts with distance, so one level
+  dissolves into the next.
+- **Grass blades only near the camera.** Only the columns within about 10 m carry
+  real blades (they have zero height beyond that anyway), which is what makes the
+  wider rings affordable.
+
+- **Half-resolution lighting (default).** Rays are traced for one in four
+  pixels; each lighting pixel samples a different one of its four screen
+  pixels every frame, and the result is blended back per screen pixel using
+  only lighting pixels on the same surface. Sun shading, highlights and
+  textures are still computed at full resolution. Measured here: the
+  lighting pass went from 6.1 s to 1.6 s per 1280x720 frame (software).
+  F7 switches back to full resolution.
+- **Smooth glow.** The glow around bright light is now a proper blur
+  (quarter resolution, bell-shaped kernel, two passes) instead of a few
+  visible copies of the light.
+- **Steady water reflections.** The mirror image is reused across frames (like the rest
+  of the lighting) and traced against finer geometry, so it no longer flickers or looks blocky.
+- **Calmer grass.** Blades lean together in one slow wave instead of each moving on its own,
+  disappear before they get thinner than a pixel, and share lighting with the ground under them.
+- **Even grass.** A chunk with more grass than its blade budget now gets
+  evenly thinner cover; before, it ran out part-way and left bare strips.
+
+- **Mesh simplification.** Vertices in the same 2x2x2 or 4x4x4 block are merged
+  when they share a material and lie on one plane to within 0.3 of a cell.
+  Chunk borders are left alone, so chunks still join exactly. Resident
+  triangles fell from 34 M to 14 M even after adding the grass below.
+- **Real grass and leaves near the camera.** In the finest ring, thin
+  triangles are scattered over grass and crown surfaces (about one blade per
+  4.6 cm2). They are part of the chunk mesh, so digging removes them. Blades
+  shrink into the ground with distance, where the parallax grass takes over.
+- **Trees with structure.** A two-part trunk with a slight lean and four
+  boughs forking outward, with a leaf cluster at each tip.
+- **Walking.** Gravity, collision, stepping up to 44 cm, jumping and swimming,
+  tested against the same voxels that are drawn (`src/walk.rs`).
+- **Day and night.** The moon takes over when the sun sets, with stars. A lamp
+  in the house is a real light: every lit point traces a shadow ray to it, so
+  the room glows at night and light spills out through the door and windows.
+- **Glossy reflections.** Wet ground by the water, the plank floor and
+  crystals mirror their surroundings with one traced ray.
+- **Readout (F1)** with GPU time per pass, and switches for the costly features.
+
+## Rendering techniques
+
+**Ground cover**
+- *Grass with depth.* Near the camera, the grass surface is treated as the
+  top of a 7 cm layer of procedural blades. Each pixel's view ray is marched
+  down through that layer until it meets a blade or the soil, so blades
+  overlap, have dark gaps and bright tips, and shift correctly as you move
+  (a 3D form of parallax mapping). It costs no geometry. The wind bends the
+  tips, and gusts cross the meadow as lighter bands.
+- *Soft material borders.* Grass blends into soil, sand and rock across
+  triangles with a noisy edge instead of following the mesh.
+- *Forest floor.* Fallen leaves and bare soil under the trees.
+
+**Foliage**
+- *Cut-out crowns.* Gaps are cut out of the solid crown per pixel, more
+  toward its outline, so it reads as leaves and you see through to the inside.
+- *Leaf clusters.* Each 8 cm patch has its own tilt and shade, so a crown is
+  made of many small facets.
+- *Light through leaves.* On a crown's shaded side, a ray checks whether the
+  crown itself is in the sun; if so the leaves glow yellow-green from behind.
+- Crowns sway in the wind.
+
+**Rock**
+- Creased relief (sharp ridges), layered colour bands, a few thin cracks,
+  lichen patches. Outcrops are stepped into ledges; boulders are lumpy.
+
+**Materials (physically based)**
+- *Normal mapping:* the surface normal is tilted by the slope of a two-scale
+  noise field, different for each material.
+- *Specular highlights:* a GGX microfacet highlight from the sun, with a
+  roughness per material. Sand and snow grains sparkle.
+- *Fresnel sky sheen* at grazing angles.
+- *Wet shoreline:* ground just above the water is darker and glossy.
+- Masonry, plank and roof-tile patterns drawn from the exact world position.
+
+**Light**
+- *Sun and bounce light are kept apart.* The denoiser cleans "is the sun
+  visible" and "how much bounce light arrives"; the sun's effect is then
+  computed per pixel with the detailed normal, so relief and shadow edges stay crisp.
+- *Sun shafts.* Five shadow rays along each camera ray find which parts of
+  the mist are sunlit; gaps between trees and window openings show as shafts
+  of light. Reused across frames like the rest of the lighting.
+- *Cloud shadows.* The cloud layer is one function of world position: the sky
+  shows it from below and the ground receives its shadow, so they match and
+  drift together.
+- *Contact shadows.* A screen-space pass darkens the last few centimetres
+  where surfaces meet, which the voxel rays are too coarse to resolve.
+- Soft sun shadows, multi-bounce light and glowing crystals from the voxel trees.
+
+**Water**
+- See-through with depth tint, a mirror ray traced through the voxels,
+  Fresnel, moving ripples, and light patterns (caustics) playing on the lake bed.
+
+**Atmosphere and display**
+- Sky with horizon haze, sun glow and drifting clouds; ground mist and
+  height fog.
+- Bloom (glow around very bright light), filmic tonemap, FXAA, vignette, dithering.
+
+## The hybrid renderer
+
+Each frame:
+
+1. **G-buffer** (`shaders/mesh.wgsl`): the visible chunk meshes are rasterized into
+   position, normal and material textures. Reversed infinite depth keeps
+   precision from 5 cm to the horizon.
+2. **Lighting** (`shaders/light_pass.wgsl`, entry `main`): one sample per pixel of sun
+   visibility and bounce light, traced through the voxel rings; plus one
+   mirror ray for water pixels.
+3. **Denoising** (`shaders/denoise.wgsl`): see below.
+4. **Composite** (`shaders/composite.wgsl`): full-resolution shading, water, fog.
+5. **Display** (`shaders/blit.wgsl`): tonemap, FXAA.
+
+**Denoiser.** One sample per pixel is very grainy, so the lighting is cleaned
+up in three steps:
+- *Light without colour.* Rays compute the light arriving at a surface, not
+  its final colour. Light varies smoothly, so it can be blurred and reused
+  without smearing the surface texture, which is applied at the end.
+- *Reuse across frames.* For each pixel, the shader works out where that
+  surface point was on screen in the previous frame and blends with the light
+  stored there, if it really is the same surface (same plane, same facing).
+  History is capped at about 32 frames while moving, cut to 6 right after the
+  sun or the scene changes, and unlimited when everything is still.
+- *Edge-aware blur* (4 passes, taps 1, 2, 4, 8 pixels apart). It never crosses
+  to a different surface, and its strength falls as a pixel gains history, so
+  newly revealed areas are smoothed while settled areas stay sharp.
+When nothing moves, finished frames are also averaged for a clean still.
+
+**Meshing** (`chunk.rs`, surface nets):
+- Each cell has a "how solid" value from the generator (height, cave fields) and
+  the edits. One vertex is placed per grid cube the surface passes through, at
+  the average of the surface crossings, so the mesh is smooth, not stepped.
+- Vertices touching a built brick cell stay on the grid instead, so blocks are
+  exactly flat with sharp edges. Their normals are per face.
+- Neighbouring chunks compute identical border vertices, so they join without gaps.
+- Where a fine ring meets a coarser one, short strips reaching into the ground
+  ("skirts") cover the small mismatch.
+
+**Which mesh is drawn where:** a coarse chunk is replaced by its 64 finer
+chunks only once all of them have loaded, so loading never shows a hole.
+Chunks outside the view are skipped.
+
+**Voxel lighting under a smooth surface:** the voxel version of a slope is a
+staircase. Lighting rays start slightly above the mesh and ignore voxels
+until they are about 1.6 cells above the surface plane, so the staircase does
+not shadow the smooth surface it belongs to.
+
+## World structure
+
+```
+                 ring 0: 4 cm cells, 41 m wide      ┐ each ring: 16^3 chunk slots (toroidal)
+                 ring 1: 16 cm,      164 m          │ each chunk: 64^3 cells, stored as
+camera  ───►     ring 2: 64 cm,      655 m          │   - a sparse 64-tree (lighting rays)
+                 ring 3: 2.6 m,      2.6 km         │   - a smooth mesh (drawing)
+                 ring 4: 10 m,       10 km          ┘ in GPU pools, patched per chunk
+```
+
+| File | What it does |
+|---|---|
+| `src/terrain.rs` | Generator in integer centimetres: height (hills, ridged mountains, bumps, cm-scale relief), surface kinds (grass, bare dirt, sand, snow, rock on steep slopes), grass tufts and flowers, cave fields, materials |
+| `src/chunk.rs` | One chunk: occupancy bit-columns → caves → edits → 64-tree and smooth mesh. Also picking |
+| `src/edits.rs` | The player's edits: ordered log with a spatial index; swallowed edits are dropped |
+| `src/stream.rs` | Rings, worker threads, priorities, GPU pool allocators, per-frame draw list |
+| `src/walk.rs` | Walking: gravity and collision against the voxels |
+| `src/shaders/common.wgsl` | Put in front of every shader: frame parameters, and the wind formulas the mesh and lighting shaders must agree on |
+| `src/shaders/mesh.wgsl` | Mesh → G-buffer |
+| `src/shaders/lighting_core.wgsl` | Ring / chunk-grid / 64-tree traversal |
+| `src/shaders/materials.wgsl` | Colours, sky and clouds, surface detail |
+| `src/shaders/light_pass.wgsl`, `denoise.wgsl`, `composite.wgsl`, `bloom.wgsl` | The lighting passes, in the order they run |
+| `src/gpu.rs`, `src/shaders/blit.wgsl`, `src/main.rs` | wgpu plumbing, display, window and input |
+| `tests/render.rs`, `tests/ref/` | Picture tests and their stored pictures |
+
+### Optimisations carried over from the voxel version
+
+**Precision and memory**
+- Camera-centred rings: the shader only sees coordinates in 0..2048 per ring, so
+  1 cm is exact anywhere in the world. Memory depends on view distance only.
+- Noise is evaluated on integer lattices from integer cm coordinates: no drift far from the origin.
+- Only voxels with an air neighbour are stored; hidden ones are regenerated when exposed.
+
+**Tracing**
+- Three levels of empty-space skipping: a bit per 4x4x4 chunks (256 cells), the chunk grid (64), then the tree (16 / 4 / 1).
+- Bounce and shadow rays stop at coarse tree nodes with distance, and continue into coarser rings.
+- While a chunk is still loading, rays use the next coarser ring there instead of showing a hole.
+
+**Generation** (CPU worker threads, nearest and coarsest first)
+- Occupancy is one `u128` per column: filling, carving, edits and the hidden-voxel test are bit operations.
+- One height tile per chunk column, shared by the whole vertical stack; chunks fully above or below the surface cost nothing.
+- Large-scale height is evaluated on a 16 cm lattice and interpolated; only cm-scale relief is per voxel.
+- Caves: a proven bound on the noise gradient rejects most underground chunks with one sample;
+  the rest evaluate the field on an 8–16 cm lattice and skip lattice cells that are all rock.
+- Rings beyond ~160 m only carve caves near the surface (entrances).
+- Materials are computed only for stored (visible) voxels.
+
+**Editing and upload**
+- Edits are an operation log applied as vertical spans per column, at every LOD, so craters show from far away.
+- A finished chunk is written into a free range of the GPU pools (a few KB); nothing else is re-uploaded.
+- Pools grow on demand up to the GPU's buffer limit.
+
+## Measured (2-core cloud VM, CPU-only software Vulkan)
+
+Hybrid defaults (5 rings of 16^3 chunks, 4 cm cells):
+
+- Default (`--ring 32`): load about 79 s on 2 cores, 12,500 chunks, 48 M triangles resident,
+  790 MB on the GPU; the start view draws about 2,300 chunk meshes, 9.7 M triangles.
+- `--ring 16`: load about 19 s, 2,900 chunks, 12.5 M triangles, 220 MB; draws about 400 chunk
+  meshes, 2.3 M triangles.
+- Per frame at 1280x720 on this CPU-only machine: mesh pass 0.2 s, lighting 1.6 s (6.1 s at
+  full resolution), display 0.03 s. On a real GPU the first report was 32-39 ms of lighting
+  at full resolution.
+- Dig or build: all rings rebuilt (trees and meshes) in 24–31 ms; picking 4–9 ms.
+- Flying 100 m: 4 s of generation, memory stays flat.
+- Frame rate was not measurable here (no GPU).
+
+The `--voxels` mode measures as before: 132 MB and about 30 s to load at `--ring 32`.
+
+## Known limits / next steps
+
+1. **The lighting pass is still the largest cost.** Use F1 and the feature switches to see
+   what your GPU can afford. With half-resolution lighting, thin things (grass blades, leaf
+   edges) take a few frames to settle after fast motion.
+2. **Denoiser trade-offs**: lighting lags a few frames behind fast changes (moving sun, new holes),
+   and areas that have just come into view are soft for a moment. The pure voxel view keeps some
+   speckle on rough rock, because each tiny voxel face is treated as its own surface.
+3. **Shadow detail is one voxel** (4 cm near the camera): shadow edges of
+   blocks look slightly stepped, and contact shadows thinner than about 6 cm are lost.
+4. **Skirts** can poke out as small shards at very sharp lips (cave mouths).
+   Proper ring stitching (Transvoxel) is the real fix.
+5. **Sharp edges only for built blocks**, aligned to the grid. Arbitrary sharp
+   shapes need dual contouring with stored surface normals.
+6. **Generation and meshing are on the CPU.**
+7. **Far caves**: beyond the first rings only cave mouths exist.
+8. **Trees are simple shapes** (rounded crowns, cones), and they vanish beyond about 330 m.
+9. **Grass blades and leaf detail are shading, not geometry**: blades only appear within a few
+   metres and never stick up past the ground's outline.
+10. **Water is a flat level, not simulated**: it doesn't flow into holes you dig, has no waves
+   or caustics, and its reflections are lit simply. Under the water line the camera sees no water.
+11. Not run here: real mouse and keyboard input, `--ring 32` and `--ring 64` in hybrid mode.
+
+## Steady shadows and calm tree crowns
+
+- Lighting rays always start in the finest voxels loaded at the lit point, whichever
+  detail level the mesh pixel came from. Where two levels cross-fade, neighbouring pixels
+  used to be shadowed by two different versions of the same tree.
+- Half-resolution lighting is reprojected and upsampled at the exact pixel each sample was
+  taken at, so shadow edges no longer shift by a pixel from frame to frame.
+- Tree crowns sway by 1 cm, slowly. Leaf detail is computed from the un-swayed position,
+  and fine gaps, leaf clusters and loose leaves fade out before they become pixel-sized.
+
+## Code review fixes
+
+**Bugs**
+- A full GPU pool no longer leaks the half of a chunk that did fit.
+- Save files are checked on load (radius, material, shape); a damaged file is
+  refused instead of freezing the program. Saves are written beside the old
+  file and swapped in, so a crash mid-save cannot destroy it.
+- Walking moves at most 8 cm at a time, however fast you fall or however long
+  a frame takes, so thin floors and walls can no longer be skipped through.
+- A crash while generating a chunk no longer stalls loading: that chunk stays
+  at coarser detail and a message is printed.
+
+**Speed**
+- Queued chunks nobody is waiting for any more are dropped, and the rest are
+  re-sorted around the camera whenever the rings move. Flying 700 m in the
+  test went from 121 s to 23 s of loading.
+- Loading a save regenerates each touched chunk once, not once per edit.
+- Edits are indexed by 20 m columns, and an edit swallowed whole by a later
+  one of the same kind is dropped. Each click no longer copies the edit list.
+- Only the grid words that changed are sent to the GPU, and the per-group
+  "loaded" and "occupied" facts are kept as counters instead of rescanning
+  each ring.
+- All visible chunks are drawn with one batched call where the GPU allows it
+  (printed at start-up). Set `VOXEL_NO_BATCH=1` to go back to one call per
+  chunk if a driver misbehaves.
+- The pool allocator finds the best-fitting hole through an index instead of
+  scanning.
+
+**Housekeeping**
+- `cargo clippy` is clean.
+- The mesher is six named steps instead of one 340-line function; its output
+  is bit-for-bit what it was.
+- The shaders are split into files with one shared header (see the table
+  above); the rendered pictures are bit-for-bit what they were.
+- The animation clock wraps every 6 hours instead of every hour. Worker
+  threads stop cleanly on exit.
+
+**Tests**
+
+    cargo test --release                  # 15 quick tests, no GPU needed
+    cargo test --release -- --ignored     # 2 picture tests (GPU, about a minute)
+
+The picture tests render two fixed views and compare them with
+`tests/ref/*.png`. After a change that is meant to alter the picture, run them
+with `UPDATE_REF=1` to store the new pictures.
+
+## Shadows that stay sharp when you stop
+
+Half-resolution lighting looks at a different one of its 2x2 screen pixels
+each frame. Its history was shifted half a pixel to match, every frame, and
+each shift blurred it a little. With the long history kept while standing
+still, shadows washed out within seconds. Now the pattern only advances while
+the camera moves, and while it is still each pixel reuses its own history
+untouched. `--moving N --hold` reproduces the standing-still case.
+
+## Shadows that stay dark while you move
+
+Two things made shadows blur and go pale whenever the camera moved:
+
+- Every chunk that streamed in cut the lighting history of the whole screen
+  to 6 frames. Walking streams chunks almost constantly. Now only the
+  player's own edits do that, for under a second.
+- With little history, the denoiser blurred sun shadow across shadow edges,
+  up to about 20 pixels. It now refuses taps on the other side of an edge
+  (`sigma_v` in `shaders/denoise.wgsl`).
+
+`--moving N --settle M` renders N frames of which the last M stand still, to
+compare "still moving" with "stopped" at the same camera position.
+
+## Lighting cost: timing, draw order, and settled pixels
+
+- **Readout (F1).** The lighting time is split into `TRACE` (rays and
+  history), `BLUR` (denoiser), `SHADE` (final shading) and `BLOOM`.
+- **Draw order.** Visible chunks are drawn nearest first, so hidden pixels
+  are rejected by the depth test before they cost anything. The picture is
+  unchanged.
+- **Settled pixels take turns (F8, on by default).** Where the light has been
+  steady (at least 6 samples, clearly lit or clearly shadowed, no recent
+  change within two pixels), only one pixel of every 2x2 block is traced each
+  frame and the others carry their light over. Soft shadow edges, dappled
+  light, water and glossy surfaces are always traced. A sample that
+  contradicts a pixel's history gets it retraced next frame; a second
+  contradiction marks a real change, and that pixel and its neighbours go back
+  to every-frame tracing for 12 frames. For under a second after an edit
+  nothing is skipped.
+- **F10** paints skipped pixels blue and traced ones red. In the test views
+  52 % (walking) to 71 % of surface pixels were skipped per frame; the picture
+  differed from skipping-off by 0.3 to 0.4 levels out of 255 on average.
+  `--features 15` turns skipping off, `--features 63` adds the F10 view.
+
+## Lamp light and water that look the same moving or still
+
+- **Lamp.** The lamp's light used to be part of the blurred half-resolution
+  bounce light, so the relief of a lamp-lit wall was smoothed away while
+  walking and came back blocky when standing. Now only the lamp's
+  *visibility* is traced there; its light is computed in the shading pass at
+  full resolution with the detailed normal, exactly like the sun's.
+- **Water.** The traced mirror image is now that of a flat mirror, which is
+  smooth and can be reused across frames without smearing (history is looked
+  up where the mirrored thing was on screen, not where the water surface
+  was). The ripples are added in the shading pass at full resolution by
+  looking the image up a little to the side, by an amount set by the tilt of
+  the ripple.

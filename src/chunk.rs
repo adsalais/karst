@@ -1,0 +1,1121 @@
+//! Chunk generation: generator + edits -> occupancy bit columns -> exposed
+//! voxels -> sparse 64-tree (for lighting rays) and smooth mesh (for drawing).
+//!
+//! A chunk is 64^3 cells at some LOD level. Occupancy is held as one `u128`
+//! per (x, z) column (bit = y), padded by one cell on every side, so filling,
+//! carving, edits and the hidden-voxel test are all a few bit operations per
+//! column instead of per-voxel work.
+
+use crate::terrain::{self as t, Prim, Tile, CHUNK, PAD};
+use bytemuck::{Pod, Zeroable};
+use glam::{DVec3, IVec3, Vec3};
+use std::collections::HashMap;
+
+/// Node flag: children are voxels (index into the material byte array).
+pub const LEAF_FLAG: u32 = 1 << 8;
+
+/// 64-tree node, 16 bytes. Child `i` is at `child + popcount(mask & ((1 << i) - 1))`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct Node {
+    pub mask_lo: u32,
+    pub mask_hi: u32,
+    /// First child node index, or byte offset of the first voxel material if LEAF_FLAG.
+    pub child: u32,
+    /// bits 0..8: representative material (LOD), bit 8: LEAF_FLAG.
+    pub info: u32,
+}
+
+impl Node {
+    fn new(mask: u64, child: u32, info: u32) -> Self {
+        Node { mask_lo: mask as u32, mask_hi: (mask >> 32) as u32, child, info }
+    }
+    #[allow(dead_code)]
+    pub fn mask(&self) -> u64 {
+        self.mask_lo as u64 | ((self.mask_hi as u64) << 32)
+    }
+}
+
+/// One chunk: its voxel subtree (chunk-local pointers, `nodes[0]` is the root)
+/// for lighting rays, and its smooth mesh for rasterizing. Either may be empty.
+pub struct ChunkData {
+    pub nodes: Vec<Node>,
+    pub mats: Vec<u8>,
+    pub verts: Vec<Vert>,
+    pub idx: Vec<u16>,
+}
+
+pub use crate::terrain::{BOX, SPHERE};
+
+/// A player edit: every cell whose centre is inside the shape (sphere of
+/// radius `r` cm, or cube of half-size `r` cm, around `c`) becomes `mat`
+/// (0 = dug out). Edits are stored as this operation log, 18 bytes each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Op {
+    pub c: IVec3,
+    pub r: f32,
+    pub mat: u8,
+    pub shape: u8,
+}
+
+impl Op {
+    /// Does the shape's bounding box touch the box [lo, hi) (cm)?
+    pub fn overlaps(&self, lo: IVec3, hi: IVec3) -> bool {
+        let r = IVec3::splat(self.r.ceil() as i32 + 1);
+        (self.c + r).cmpge(lo).all() && (self.c - r).cmplt(hi).all()
+    }
+    fn prim(&self) -> Prim {
+        Prim { c: self.c.as_vec3(), h: Vec3::splat(self.r), mat: self.mat, shape: self.shape, r: 0.0 }
+    }
+}
+
+/// The shapes that touch a padded chunk, in the order they apply: generated
+/// features (trees, boulders, buildings) first, then player edits.
+fn local_prims(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Vec<Prim> {
+    let s = t::cell_size(l);
+    let o = cc * CHUNK - IVec3::ONE;
+    let (lo, hi) = ((o * s).as_vec3(), ((o + IVec3::splat(PAD as i32)) * s).as_vec3());
+    tile.feats.iter().copied().chain(ops.iter().map(Op::prim)).filter(|p| p.overlaps(lo, hi)).collect()
+}
+
+/// 12-byte mesh vertex: position in 1/256 cell fixed point (offset by 4 cells),
+/// material + "hard edge" flag, signed-byte normal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct Vert {
+    pub pos: [u16; 3],
+    pub mat: u16,
+    pub n: [i8; 4],
+}
+
+pub enum Mask {
+    /// Nothing solid in the padded chunk.
+    Air,
+    /// Entirely solid and hidden (underground, no cave).
+    Solid,
+    /// Padded occupancy columns (index x + z * 66, bit y), plus the cave field if one was evaluated.
+    Mixed(Vec<u128>, Option<CaveLattice>),
+}
+
+#[inline]
+fn low_bits(n: i32) -> u128 {
+    if n <= 0 {
+        0
+    } else if n >= 128 {
+        !0
+    } else {
+        (1u128 << n) - 1
+    }
+}
+
+/// Spacing (in cells) of the lattice the cave field is evaluated on.
+fn cave_lattice(l: u32) -> i32 {
+    if l == 0 { 8 } else { 4 }
+}
+
+/// Rings 3+ (beyond ~160 m) only carve caves this close (cm) to the surface.
+const FAR_CAVE_DEPTH: f32 = 2500.0;
+
+/// Should this chunk evaluate caves at all?
+fn wants_caves(l: u32, cc: IVec3, tile: &Tile) -> bool {
+    let s = t::cell_size(l);
+    let top_cm = ((cc.y * CHUNK + CHUNK + 1) * s) as f32;
+    let bot_cm = ((cc.y * CHUNK - 1) * s) as f32;
+    if l >= 5 || top_cm < 300.0 || bot_cm >= tile.hmax {
+        return false;
+    }
+    if l >= 3 {
+        // Far rings: only caves near the surface (entrances) can be seen.
+        return top_cm >= tile.hmin - FAR_CAVE_DEPTH;
+    }
+    // Near rings: bound the cave noise over sub-boxes; most rock has no cave.
+    let n = [1, 2, 8][l as usize];
+    let sub = CHUNK / n;
+    let r = (sub / 2 + 4 + cave_lattice(l)) as f32 * s as f32 * 1.7321;
+    for j in 0..n {
+        for k in 0..n {
+            for i in 0..n {
+                let c = (cc * CHUNK + IVec3::new(i, j, k) * sub + IVec3::splat(sub / 2)) * s;
+                if t::cave_possible(c.x, c.y, c.z, r) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Padded occupancy of a chunk: terrain, minus caves, with edits applied.
+pub fn chunk_mask(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Mask {
+    if cc.y < 0 {
+        return Mask::Solid;
+    }
+    let s = t::cell_size(l);
+    let sf = s as f32;
+    let o = cc * CHUNK - IVec3::ONE;
+    let my_ops = local_prims(l, cc, tile, ops);
+    let tuft_max = if l == 0 { 3 } else { 0 };
+    let top_of = |h: f32| (h / sf - 0.5).ceil() as i32; // first cell above the terrain
+
+    if my_ops.is_empty()
+        && o.y >= top_of(tile.hmax) + tuft_max {
+            return Mask::Air;
+        }
+    let caves = wants_caves(l, cc, tile);
+    if my_ops.is_empty() && !caves && o.y + (PAD as i32) <= top_of(tile.hmin) {
+        return Mask::Solid;
+    }
+
+    // Level 0 works on a few extra rows below the chunk, so that a grass tuft
+    // whose ground is in the chunk below still knows whether that ground exists.
+    let ext = tuft_max;
+    let o = o - IVec3::new(0, ext, 0);
+    let rows = PAD as i32 + ext;
+
+    // 1. Terrain columns.
+    let mut cols = vec![0u128; PAD * PAD];
+    for (i, c) in cols.iter_mut().enumerate() {
+        *c = low_bits(top_of(tile.h[i]) - o.y) & low_bits(rows);
+    }
+
+    // 2. Caves.
+    let lattice = caves.then(|| CaveLattice::new(l, o, IVec3::new(PAD as i32, rows, PAD as i32)));
+    if let Some(lat) = &lattice {
+        carve(l, o, rows, lat, tile, &mut cols);
+    }
+
+    // 3. Features and edits, in order, as vertical spans per column.
+    for op in &my_ops {
+        let c = op.c;
+        let (bc, bh) = op.bounds();
+        let x0 = (((bc.x - bh.x) / sf - 0.5).ceil() as i32).max(o.x);
+        let x1 = (((bc.x + bh.x) / sf - 0.5).floor() as i32).min(o.x + PAD as i32 - 1);
+        let z0 = (((bc.z - bh.z) / sf - 0.5).ceil() as i32).max(o.z);
+        let z1 = (((bc.z + bh.z) / sf - 0.5).floor() as i32).min(o.z + PAD as i32 - 1);
+        for z in z0..=z1 {
+            let dz = (z as f32 + 0.5) * sf - c.z;
+            for x in x0..=x1 {
+                let dx = (x as f32 + 0.5) * sf - c.x;
+                let Some((lo, hi)) = op.span(dx, dz) else { continue };
+                let y0 = (lo / sf - 0.5).ceil() as i32 - o.y;
+                let y1 = (hi / sf - 0.5).floor() as i32 - o.y;
+                if y1 < 0 || y0 >= rows || y0 > y1 {
+                    continue;
+                }
+                let m = low_bits(y1 + 1) & !low_bits(y0) & low_bits(rows);
+                let col = &mut cols[(x - o.x) as usize + (z - o.z) as usize * PAD];
+                if op.mat == t::AIR {
+                    *col &= !m;
+                } else {
+                    *col |= m;
+                }
+            }
+        }
+    }
+
+    // 4. The world floor (y <= 0) can't be removed.
+    let floor = low_bits(1 - o.y);
+    // 5. Grass tufts stand on terrain that is still there.
+    let mut any = false;
+    for (i, c) in cols.iter_mut().enumerate() {
+        *c |= floor;
+        if tile.tuft[i] > 0 {
+            let top = top_of(tile.h[i]) - o.y;
+            if top >= 1 && top < rows && (*c >> (top - 1)) & 1 == 1 {
+                *c |= low_bits(top + tile.tuft[i] as i32) & !low_bits(top);
+            }
+        }
+        *c = (*c >> ext) & low_bits(PAD as i32);
+        any |= *c != 0;
+    }
+    if any { Mask::Mixed(cols, lattice) } else { Mask::Air }
+}
+
+/// The cave field sampled on a coarse lattice covering a padded chunk.
+pub struct CaveLattice {
+    l0: IVec3,
+    n: IVec3,
+    g: i32,
+    tun: Vec<f32>,
+    cav: Vec<f32>,
+}
+
+impl CaveLattice {
+    fn new(l: u32, o: IVec3, ext: IVec3) -> Self {
+        let s = t::cell_size(l);
+        let g = cave_lattice(l);
+        let l0 = o.div_euclid(IVec3::splat(g));
+        let l1 = (o + ext - IVec3::ONE).div_euclid(IVec3::splat(g)) + IVec3::ONE;
+        let n = l1 - l0 + IVec3::ONE;
+        let mut tun = vec![0f32; (n.x * n.y * n.z) as usize];
+        let mut cav = vec![0f32; (n.x * n.y * n.z) as usize];
+        for j in 0..n.y {
+            for k in 0..n.z {
+                for i in 0..n.x {
+                    let q = (l0 + IVec3::new(i, j, k)) * g * s;
+                    let (a, b) = t::cave_field(q.x, q.y, q.z, l <= 1);
+                    let idx = (i + n.x * (k + n.z * j)) as usize;
+                    tun[idx] = a;
+                    cav[idx] = b;
+                }
+            }
+        }
+        CaveLattice { l0, n, g, tun, cav }
+    }
+
+    #[inline]
+    fn at(&self, i: i32, j: i32, k: i32) -> usize {
+        (i + self.n.x * (k + self.n.z * j)) as usize
+    }
+
+    /// Interpolated (tunnel, cavern) at the centre of cell `p`.
+    fn sample(&self, p: IVec3) -> (f32, f32) {
+        let b = p.div_euclid(IVec3::splat(self.g));
+        let f = ((p - b * self.g).as_vec3() + 0.5) / self.g as f32;
+        let b = (b - self.l0).clamp(IVec3::ZERO, self.n - IVec3::splat(2));
+        let tri = |v: &[f32]| {
+            let c = |dx: i32, dy: i32, dz: i32| v[self.at(b.x + dx, b.y + dy, b.z + dz)];
+            let y0 = t::lerp(t::lerp(c(0, 0, 0), c(1, 0, 0), f.x), t::lerp(c(0, 0, 1), c(1, 0, 1), f.x), f.z);
+            let y1 = t::lerp(t::lerp(c(0, 1, 0), c(1, 1, 0), f.x), t::lerp(c(0, 1, 1), c(1, 1, 1), f.x), f.z);
+            t::lerp(y0, y1, f.y)
+        };
+        (tri(&self.tun), tri(&self.cav))
+    }
+}
+
+/// Remove cave cells. Lattice cells that are entirely rock are skipped outright
+/// (interpolated values stay within the corner values).
+fn carve(l: u32, o: IVec3, rows: i32, lat: &CaveLattice, tile: &Tile, cols: &mut [u128]) {
+    let sf = t::cell_size(l) as f32;
+    let (g, l0, n) = (lat.g, lat.l0, lat.n);
+    let (tun, cav) = (&lat.tun, &lat.cav);
+    let at = |i: i32, j: i32, k: i32| lat.at(i, j, k);
+    let ext = IVec3::new(PAD as i32, rows, PAD as i32);
+    let inv = 1.0 / g as f32;
+    for j in 0..n.y - 1 {
+        for k in 0..n.z - 1 {
+            for i in 0..n.x - 1 {
+                let mut tc = [0f32; 8];
+                let mut cc = [0f32; 8];
+                let (mut tmin, mut cmax) = (f32::MAX, f32::MIN);
+                for c in 0..8 {
+                    let idx = at(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1));
+                    tc[c as usize] = tun[idx];
+                    cc[c as usize] = cav[idx];
+                    tmin = tmin.min(tun[idx]);
+                    cmax = cmax.max(cav[idx]);
+                }
+                if tmin >= 0.0 && cmax <= 0.0 {
+                    continue; // interpolated values stay within the corner values: solid rock
+                }
+                let b0 = (l0 + IVec3::new(i, j, k)) * g;
+                let lo = b0.max(o);
+                let hi = (b0 + IVec3::splat(g)).min(o + ext);
+                if lo.cmpge(hi).any() {
+                    continue;
+                }
+                let range = low_bits(hi.y - o.y) & !low_bits(lo.y - o.y);
+                for z in lo.z..hi.z {
+                    let fz = (z - b0.z) as f32 * inv + 0.5 * inv;
+                    for x in lo.x..hi.x {
+                        let ci = (x - o.x) as usize + (z - o.z) as usize * PAD;
+                        if cols[ci] & range == 0 {
+                            continue;
+                        }
+                        let fx = (x - b0.x) as f32 * inv + 0.5 * inv;
+                        let bil = |v: &[f32; 8], top: usize| {
+                            t::lerp(t::lerp(v[top], v[top + 1], fx), t::lerp(v[top + 4], v[top + 5], fx), fz)
+                        };
+                        let (t0, t1, c0, c1) = (bil(&tc, 0), bil(&tc, 2), bil(&cc, 0), bil(&cc, 2));
+                        let h = tile.h[ci];
+                        let mut col = cols[ci];
+                        for y in lo.y..hi.y {
+                            let bit = 1u128 << (y - o.y);
+                            if col & bit == 0 {
+                                continue;
+                            }
+                            let yc = (y as f32 + 0.5) * sf;
+                            if yc < 300.0 || (l >= 3 && h - yc > FAR_CAVE_DEPTH) {
+                                continue;
+                            }
+                            let fy = (y - b0.y) as f32 * inv + 0.5 * inv;
+                            let tv = t::lerp(t0, t1, fy);
+                            let cv = t::lerp(c0, c1, fy);
+                            if tv < 0.0 || (cv > 0.0 && h - yc > 1400.0) {
+                                col &= !bit;
+                            }
+                        }
+                        cols[ci] = col;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Material of a solid cell: the last build edit covering it, else natural.
+fn material(l: u32, p: IVec3, tile: &Tile, ci: usize, ops: &[Prim]) -> u8 {
+    if !ops.is_empty() {
+        let sf = t::cell_size(l) as f32;
+        let centre = (p.as_vec3() + 0.5) * sf;
+        for op in ops.iter().rev() {
+            if op.mat != t::AIR && op.dist(centre) <= 0.0 {
+                return op.mat;
+            }
+        }
+    }
+    t::natural(l, p.x, p.y, p.z, tile.h[ci], tile.kind[ci], tile.tuft[ci])
+}
+
+/// Exposed cells per inner column: bit y (0..64) set if solid with an air neighbour.
+/// Hidden cells are never stored: rays can't reach them, and they come back
+/// from the generator when a dig exposes them.
+pub fn exposed_columns(cols: &[u128]) -> Option<Vec<u64>> {
+    let mut ex = vec![0u64; (CHUNK * CHUNK) as usize];
+    let mut any = false;
+    for z in 1..=CHUNK as usize {
+        for x in 1..=CHUNK as usize {
+            let i = x + z * PAD;
+            let c = cols[i];
+            if c == 0 {
+                continue;
+            }
+            let hidden = (c >> 1) & (c << 1) & cols[i - 1] & cols[i + 1] & cols[i - PAD] & cols[i + PAD];
+            let e = ((c & !hidden) >> 1) as u64;
+            ex[(x - 1) + (z - 1) * CHUNK as usize] = e;
+            any |= e != 0;
+        }
+    }
+    any.then_some(ex)
+}
+
+/// Build the chunk's 64-tree from its exposed cells.
+/// Layout: root, then the root's children (16-cell nodes), then leaf nodes
+/// (4-cell nodes pointing at voxel materials), each sibling group contiguous.
+pub fn tree_build(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> Option<(Vec<Node>, Vec<u8>)> {
+    let ex = exposed_columns(cols)?;
+    let my_ops = local_prims(l, cc, tile, ops);
+    let c = CHUNK as usize;
+    let mut mats: Vec<u8> = Vec::new();
+    let mut mids: Vec<Node> = Vec::new();
+    let mut leaves: Vec<Node> = Vec::new();
+    let mut root_mask = 0u64;
+    let mut root_rep = 0u32;
+    for my in 0..4usize {
+        for mz in 0..4usize {
+            for mx in 0..4usize {
+                let first_leaf = leaves.len();
+                let mut mid_mask = 0u64;
+                for ly in 0..4usize {
+                    for lz in 0..4usize {
+                        for lx in 0..4usize {
+                            let (bx, by, bz) = (mx * 16 + lx * 4, my * 16 + ly * 4, mz * 16 + lz * 4);
+                            let mut nib = [0u8; 16];
+                            let mut any = 0u8;
+                            for vz in 0..4 {
+                                for vx in 0..4 {
+                                    let n = ((ex[bx + vx + (bz + vz) * c] >> by) & 0xF) as u8;
+                                    nib[vx + vz * 4] = n;
+                                    any |= n;
+                                }
+                            }
+                            if any == 0 {
+                                continue;
+                            }
+                            let first = mats.len() as u32;
+                            let mut mask = 0u64;
+                            let mut rep = 0u8;
+                            for vy in 0..4 {
+                                for vz in 0..4 {
+                                    for vx in 0..4 {
+                                        if (nib[vx + vz * 4] >> vy) & 1 == 1 {
+                                            mask |= 1u64 << (vx + vz * 4 + vy * 16);
+                                            let p = cc * CHUNK + IVec3::new((bx + vx) as i32, (by + vy) as i32, (bz + vz) as i32);
+                                            let ci = (bx + vx + 1) + (bz + vz + 1) * PAD;
+                                            rep = material(l, p, tile, ci, &my_ops);
+                                            mats.push(rep);
+                                        }
+                                    }
+                                }
+                            }
+                            mid_mask |= 1u64 << (lx + lz * 4 + ly * 16);
+                            leaves.push(Node::new(mask, first, rep as u32 | LEAF_FLAG));
+                        }
+                    }
+                }
+                if mid_mask != 0 {
+                    root_mask |= 1u64 << (mx + mz * 4 + my * 16);
+                    root_rep = leaves.last().unwrap().info & 0xff;
+                    mids.push(Node::new(mid_mask, first_leaf as u32, root_rep));
+                }
+            }
+        }
+    }
+    let leaf_base = 1 + mids.len() as u32;
+    let mut nodes = Vec::with_capacity(1 + mids.len() + leaves.len());
+    nodes.push(Node::new(root_mask, 1, root_rep));
+    nodes.extend(mids.into_iter().map(|mut m| {
+        m.child += leaf_base;
+        m
+    }));
+    nodes.extend(leaves);
+    while !mats.len().is_multiple_of(4) {
+        mats.push(0);
+    }
+    Some((nodes, mats))
+}
+
+
+// ------------------------------------------------------------- smooth mesh ---
+
+/// Rough conversion of the cave fields to centimetres.
+const TUNNEL_CM: f32 = 18000.0;
+const CAVERN_CM: f32 = 8000.0;
+/// Vertices may move this far (in cells) off the true surface when merged.
+const SIMPLIFY_TOLERANCE: f32 = 0.3;
+/// How far (in cells) chunk-border skirts reach into the ground.
+const SKIRT: f32 = 1.5;
+
+/// Signed "how solid" value at the centre of cell `p`, in cm: positive inside
+/// the ground. Its zero crossing is the smooth surface; its sign matches the
+/// occupancy bits.
+fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, lat: Option<&CaveLattice>, ops: &[Prim]) -> f32 {
+    let sf = t::cell_size(l) as f32;
+    let c = (p.as_vec3() + 0.5) * sf;
+    let depth = tile.h[ci] - c.y;
+    let mut d = depth;
+    if let Some(lat) = lat
+        && c.y >= 300.0 && !(l >= 3 && depth > FAR_CAVE_DEPTH) {
+            let (tv, cv) = lat.sample(p);
+            d = d.min(tv * TUNNEL_CM).min((-cv * CAVERN_CM).max(1400.0 - depth));
+        }
+    for op in ops {
+        let od = op.dist(c);
+        d = if op.mat == t::AIR { d.min(od) } else { d.max(-od) };
+    }
+    if p.y <= 0 {
+        d = d.max(sf);
+    }
+    d
+}
+
+/// Pack a mesh vertex. `flags`: bit 8 = hard edge, bit 9 = blade tip / leaf
+/// card. `extra` rides in the normal's spare byte (blade height, in eighths
+/// of a cell).
+fn pack_x(p: Vec3, n: Vec3, mat: u8, flags: u16, extra: f32) -> Vert {
+    Vert {
+        pos: ((p + 4.0) * 256.0).round().clamp(Vec3::ZERO, Vec3::splat(65535.0)).as_u16vec3().to_array(),
+        mat: mat as u16 | flags,
+        n: [(n.x * 127.0).round() as i8, (n.y * 127.0).round() as i8, (n.z * 127.0).round() as i8, (extra * 127.0).round().clamp(0.0, 127.0) as i8],
+    }
+}
+
+fn pack(p: Vec3, n: Vec3, mat: u8, hard: bool) -> Vert {
+    pack_x(p, n, mat, (hard as u16) << 8, 0.0)
+}
+
+/// Cells and cubes per axis of a padded chunk.
+const N: usize = PAD;
+const C: usize = PAD - 1;
+
+/// The vertices of a chunk's surface net, with what later steps need to know
+/// about each. `outer` and `cubes` cover the net's own vertices only; merged
+/// vertices are appended to the other three lists.
+struct Net {
+    verts: Vec<Vert>,
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    /// On the chunk's border: never merged or dropped, so neighbours match.
+    outer: Vec<bool>,
+    /// The grid cube each vertex sits in.
+    cubes: Vec<[u8; 3]>,
+    /// Vertex of each grid cube (u32::MAX if the surface does not pass through it).
+    vid: Vec<u32>,
+}
+
+/// Step 1: one vertex per grid cube the surface passes through.
+fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, my_ops: &[Prim]) -> Net {
+    const EDGES: [(usize, usize); 12] =
+        [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
+    let o = cc * CHUNK - IVec3::ONE;
+    let has_builds = my_ops.iter().any(|op| op.mat != t::AIR);
+    let mut dens = vec![f32::NAN; N * N * N];
+    let mut vid = vec![u32::MAX; C * C * C];
+    let mut verts: Vec<Vert> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut outer: Vec<bool> = Vec::new();
+    let mut cubes: Vec<[u8; 3]> = Vec::new();
+    let cube_bits = low_bits(C as i32);
+    for cz in 0..C {
+        for cx in 0..C {
+            let (a, b) = (cols[cx + cz * N], cols[cx + 1 + cz * N]);
+            let (c, d) = (cols[cx + (cz + 1) * N], cols[cx + 1 + (cz + 1) * N]);
+            let all = a & b & c & d;
+            let any = a | b | c | d;
+            // Cubes at height y use bits y and y+1 of the four columns.
+            let mut mixed = (any | (any >> 1)) & !(all & (all >> 1)) & cube_bits;
+            while mixed != 0 {
+                let cy = mixed.trailing_zeros() as usize;
+                mixed &= mixed - 1;
+                let mut solid = [false; 8];
+                let mut dv = [0f32; 8];
+                for k in 0..8 {
+                    let (x, y, z) = (cx + (k & 1), cy + ((k >> 1) & 1), cz + ((k >> 2) & 1));
+                    solid[k] = (cols[x + z * N] >> y) & 1 == 1;
+                    let di = x + N * (z + N * y);
+                    if dens[di].is_nan() {
+                        dens[di] = density(l, o + IVec3::new(x as i32, y as i32, z as i32), tile, x + z * N, lat, my_ops);
+                    }
+                    dv[k] = dens[di];
+                }
+                // Material: the highest solid corner (what you see from above).
+                let mut mat = 0u8;
+                let mut hard = false;
+                for k in [2usize, 3, 6, 7, 0, 1, 4, 5] {
+                    if !solid[k] {
+                        continue;
+                    }
+                    let (x, y, z) = (cx + (k & 1), cy + ((k >> 1) & 1), cz + ((k >> 2) & 1));
+                    let m = material(l, o + IVec3::new(x as i32, y as i32, z as i32), tile, x + z * N, my_ops);
+                    if mat == 0 {
+                        mat = m;
+                    }
+                    if t::is_hard(m) {
+                        mat = m;
+                        hard = true;
+                    }
+                    if !has_builds {
+                        break;
+                    }
+                }
+                let base = Vec3::new(cx as f32, cy as f32, cz as f32);
+                let corner = |k: usize| Vec3::new((k & 1) as f32, ((k >> 1) & 1) as f32, ((k >> 2) & 1) as f32);
+                let p = if hard {
+                    base
+                } else {
+                    let mut sum = Vec3::ZERO;
+                    let mut count = 0.0;
+                    for (i, j) in EDGES {
+                        if solid[i] != solid[j] {
+                            let mut tt = dv[i] / (dv[i] - dv[j]);
+                            if !tt.is_finite() {
+                                tt = 0.5;
+                            }
+                            sum += corner(i).lerp(corner(j), tt.clamp(0.05, 0.95));
+                            count += 1.0;
+                        }
+                    }
+                    base + sum / count - 0.5
+                };
+                let g = Vec3::new(
+                    dv[1] + dv[3] + dv[5] + dv[7] - dv[0] - dv[2] - dv[4] - dv[6],
+                    dv[2] + dv[3] + dv[6] + dv[7] - dv[0] - dv[1] - dv[4] - dv[5],
+                    dv[4] + dv[5] + dv[6] + dv[7] - dv[0] - dv[1] - dv[2] - dv[3],
+                );
+                let n = (-g).try_normalize().unwrap_or(Vec3::Y);
+                vid[cx + C * (cz + C * cy)] = verts.len() as u32;
+                verts.push(pack(p, n, mat, hard));
+                positions.push(p);
+                normals.push(n);
+                outer.push(cx == 0 || cy == 0 || cz == 0 || cx == C - 1 || cy == C - 1 || cz == C - 1);
+                cubes.push([cx as u8, cy as u8, cz as u8]);
+            }
+        }
+    }
+    Net { verts, positions, normals, outer, cubes, vid }
+}
+
+/// Step 2: a quad for each grid edge this chunk owns (those starting in its
+/// inner cells) that crosses the surface.
+fn net_quads(cols: &[u128], vid: &[u32]) -> Vec<[u32; 4]> {
+    let mut quads: Vec<[u32; 4]> = Vec::new();
+    let inner = low_bits(CHUNK + 1) & !1;
+    let cube = |x: usize, y: usize, z: usize| vid[x + C * (z + C * y)];
+    for z in 1..=CHUNK as usize {
+        for x in 1..=CHUNK as usize {
+            let a = cols[x + z * N];
+            let mut dx = (a ^ cols[x + 1 + z * N]) & inner;
+            while dx != 0 {
+                let y = dx.trailing_zeros() as usize;
+                dx &= dx - 1;
+                quads.push([cube(x, y - 1, z - 1), cube(x, y, z - 1), cube(x, y, z), cube(x, y - 1, z)]);
+            }
+            let mut dz = (a ^ cols[x + (z + 1) * N]) & inner;
+            while dz != 0 {
+                let y = dz.trailing_zeros() as usize;
+                dz &= dz - 1;
+                quads.push([cube(x - 1, y - 1, z), cube(x, y - 1, z), cube(x, y, z), cube(x - 1, y, z)]);
+            }
+            let mut dy = (a ^ (a >> 1)) & inner;
+            while dy != 0 {
+                let y = dy.trailing_zeros() as usize;
+                dy &= dy - 1;
+                quads.push([cube(x - 1, y, z - 1), cube(x, y, z - 1), cube(x, y, z), cube(x - 1, y, z)]);
+            }
+        }
+    }
+    quads.retain(|q| q.iter().all(|&v| v != u32::MAX));
+    quads
+}
+
+/// Step 3: simplify, and turn quads into triangles. Vertices in the same
+/// 4x4x4 (then 2x2x2) block of cubes are merged into one when they are the
+/// same material and lie on a common plane to within a fraction of a cell.
+/// Flat and gently curved ground loses most of its triangles; edges, bumps
+/// and thin things keep theirs. Border vertices are never touched, so chunks
+/// still join exactly.
+fn simplify(net: &mut Net, quads: &[[u32; 4]]) -> Vec<[u32; 3]> {
+    let Net { verts, positions, normals, outer, cubes, .. } = net;
+    let nv = verts.len();
+    let mut remap: Vec<u32> = (0..nv as u32).collect();
+    let mut taken = vec![false; nv];
+    for shift in [2u32, 1] {
+        let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
+        for v in 0..nv {
+            if !outer[v] && !taken[v] {
+                let c = cubes[v];
+                let key = (c[0] as u32 >> shift) | (c[1] as u32 >> shift) << 8 | (c[2] as u32 >> shift) << 16;
+                groups.entry(key).or_default().push(v as u32);
+            }
+        }
+        let mut keys: Vec<u32> = groups.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let g = &groups[&key];
+            if g.len() < 2 || g.iter().any(|&v| verts[v as usize].mat != verts[g[0] as usize].mat) {
+                continue;
+            }
+            let Some(n) = g.iter().map(|&v| normals[v as usize]).sum::<Vec3>().try_normalize() else { continue };
+            let c = g.iter().map(|&v| positions[v as usize]).sum::<Vec3>() / g.len() as f32;
+            if g.iter().any(|&v| normals[v as usize].dot(n) < 0.80 || (positions[v as usize] - c).dot(n).abs() > SIMPLIFY_TOLERANCE) {
+                continue;
+            }
+            let src = verts[g[0] as usize];
+            let id = verts.len() as u32;
+            verts.push(pack(c, n, src.mat as u8, src.mat >> 8 & 1 != 0));
+            positions.push(c);
+            normals.push(n);
+            for &v in g {
+                remap[v as usize] = id;
+                taken[v as usize] = true;
+            }
+        }
+    }
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(quads.len() * 2);
+    for q in quads {
+        let r = [remap[q[0] as usize], remap[q[1] as usize], remap[q[2] as usize], remap[q[3] as usize]];
+        for t in [[r[0], r[1], r[2]], [r[0], r[2], r[3]]] {
+            if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+                tris.push(t);
+            }
+        }
+    }
+    tris
+}
+
+/// Step 4: skirts. Along the mesh's open border, add a strip reaching into
+/// the ground. It is hidden inside the terrain and covers the small gaps
+/// where a fine ring meets a coarser one.
+fn add_skirts(net: &mut Net, quads: &[[u32; 4]], tris: &mut Vec<[u32; 3]>) {
+    let Net { verts, positions, normals, outer, .. } = net;
+    let mut edge_use: HashMap<(u32, u32), u8> = HashMap::new();
+    for q in quads {
+        for e in 0..4 {
+            let (a, b) = (q[e], q[(e + 1) % 4]);
+            if outer[a as usize] && outer[b as usize] {
+                *edge_use.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut lowered: HashMap<u32, u32> = HashMap::new();
+    let mut border: Vec<(u32, u32)> = edge_use.into_iter().filter(|(_, n)| *n == 1).map(|(e, _)| e).collect();
+    border.sort_unstable();
+    for (a, b) in border {
+        let mut low = |v: u32, verts: &mut Vec<Vert>| {
+            *lowered.entry(v).or_insert_with(|| {
+                let src = verts[v as usize];
+                verts.push(pack(positions[v as usize] - normals[v as usize] * SKIRT, normals[v as usize], src.mat as u8, src.mat >> 8 & 1 != 0));
+                verts.len() as u32 - 1
+            })
+        };
+        let (la, lb) = (low(a, verts), low(b, verts));
+        tris.push([a, b, lb]);
+        tris.push([a, lb, la]);
+    }
+}
+
+/// Step 5: real grass blades and leaves, at the finest levels only: thin
+/// triangles scattered over grass and crown surfaces. Dig the ground away
+/// and its grass goes with it.
+fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_tris: usize, blades_wanted: bool) {
+    let Net { verts, positions, normals, .. } = net;
+    let s = t::cell_size(l);
+    if s <= 4 {
+        let sf = s as f32;
+        let (mut blades, mut leaves) = (0u32, 0u32);
+        let world = (cc * CHUNK).as_vec3();
+        // First measure how much grass and foliage there is, so a chunk with a
+        // lot of it gets evenly thinner cover instead of running out part-way
+        // (which showed as bare strips along chunk edges).
+        let (mut grass_cm2, mut leaf_cm2) = (0f32, 0f32);
+        for t in &tris[..surface_tris] {
+            let m = verts[t[0] as usize].mat;
+            if m == verts[t[1] as usize].mat && m == verts[t[2] as usize].mat {
+                let (pa, pb, pc) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
+                let area = (pb - pa).cross(pc - pa).length() * 0.5 * sf * sf;
+                if blades_wanted && m == t::GRASS as u16 {
+                    grass_cm2 += area;
+                } else if m == t::LEAVES as u16 || m == t::NEEDLES as u16 {
+                    leaf_cm2 += area;
+                }
+            }
+        }
+        let per_blade = (grass_cm2 / 11500.0).max(4.6);
+        let per_leaf = (leaf_cm2 / 5200.0).max(34.0);
+        for ti in 0..surface_tris {
+            let t = tris[ti];
+            let m = verts[t[0] as usize].mat;
+            if m != verts[t[1] as usize].mat || m != verts[t[2] as usize].mat {
+                continue;
+            }
+            let grass = blades_wanted && m == t::GRASS as u16;
+            let leafy = m == t::LEAVES as u16 || m == t::NEEDLES as u16;
+            if !grass && !leafy {
+                continue;
+            }
+            let (pa, pb, pc) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
+            let (na, nb, nc) = (normals[t[0] as usize], normals[t[1] as usize], normals[t[2] as usize]);
+            let area_cm2 = (pb - pa).cross(pc - pa).length() * 0.5 * sf * sf;
+            let mid = (pa + pb + pc) / 3.0 + world;
+            let seed = t::hash3((mid.x * 16.0) as i32, (mid.y * 16.0) as i32, (mid.z * 16.0) as i32, 0x6A55);
+            let want = area_cm2 / if grass { per_blade } else { per_leaf };
+            let count = want as u32 + ((seed & 1023) as f32 / 1023.0 < want.fract()) as u32;
+            for i in 0..count {
+                if verts.len() > 64500 || (grass && blades >= 13500) || (leafy && leaves >= 6500) {
+                    break;
+                }
+                let h = t::hash3(seed as i32, i as i32, 7, 0xB1ADE);
+                let rf = |sh: u32| ((h >> sh) & 255) as f32 / 255.0;
+                let (mut u, mut v) = (rf(0), rf(8));
+                if u + v > 1.0 {
+                    (u, v) = (1.0 - u, 1.0 - v);
+                }
+                let p = pa + (pb - pa) * u + (pc - pa) * v;
+                let n = (na + (nb - na) * u + (nc - na) * v).normalize_or(Vec3::Y);
+                let a = rf(16) * t::TURN;
+                let side = n.cross(Vec3::new(a.cos(), 0.3, a.sin())).normalize_or(Vec3::X);
+                let fwd = n.cross(side);
+                let base = verts.len() as u32;
+                if grass {
+                    // One thin triangle: two base corners, a leaning tip.
+                    let height = (6.0 + rf(24) * 7.0) / sf;
+                    let tip = p + n * height + (side * (rf(4) - 0.5) + fwd * (rf(12) - 0.5)) * height * 0.7;
+                    let w = 0.42 / sf;
+                    verts.push(pack_x(p - side * w, n, t::BLADE, 0, height / 8.0));
+                    verts.push(pack_x(p + side * w, n, t::BLADE, 0, height / 8.0));
+                    verts.push(pack_x(tip, n, t::BLADE, 1 << 9, height / 8.0));
+                    blades += 1;
+                } else {
+                    // A leaf: a small triangle at a random tilt, just off the crown surface.
+                    let size = if m == t::NEEDLES as u16 { 5.0 } else { 8.5 } / sf;
+                    let c = p + n * (rf(24) * 2.2 - 0.4);
+                    let tilt = (n * (rf(4) - 0.5) + fwd).normalize_or(fwd);
+                    verts.push(pack_x(c + side * size, n, m as u8, 1 << 9, 0.0));
+                    verts.push(pack_x(c - side * size * 0.5 + tilt * size * 0.9, n, m as u8, 1 << 9, 0.0));
+                    verts.push(pack_x(c - side * size * 0.5 - tilt * size * 0.9, n, m as u8, 1 << 9, 0.0));
+                    leaves += 1;
+                }
+                tris.push([base, base + 1, base + 2]);
+            }
+        }
+    }
+}
+
+/// Step 6: drop the vertices that merging left unused, and switch to 16-bit
+/// indices. `nv` is the number of vertices the net started with.
+fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], surface_tris: usize) -> (Vec<Vert>, Vec<u16>, usize) {
+    let Net { verts, outer, .. } = net;
+    let mut new_id = vec![u32::MAX; verts.len()];
+    let mut out: Vec<Vert> = Vec::new();
+    let mut idx: Vec<u16> = Vec::with_capacity(tris.len() * 3);
+    // Border vertices are always kept (neighbouring chunks rely on them matching).
+    for v in 0..nv {
+        if outer[v] {
+            new_id[v] = out.len() as u32;
+            out.push(verts[v]);
+        }
+    }
+    let mut n_base = 0;
+    for (ti, t) in tris.iter().enumerate() {
+        if ti == surface_tris {
+            n_base = out.len(); // everything after this is skirts, blades and leaves
+        }
+        if t.iter().any(|&v| new_id[v as usize] == u32::MAX) && out.len() + 3 > 65535 {
+            continue;
+        }
+        for &v in t {
+            if new_id[v as usize] == u32::MAX {
+                new_id[v as usize] = out.len() as u32;
+                out.push(verts[v as usize]);
+            }
+            idx.push(new_id[v as usize] as u16);
+        }
+    }
+    if tris.len() == surface_tris {
+        n_base = out.len();
+    }
+    (out, idx, n_base)
+}
+
+/// Surface nets: one vertex per grid cube that the surface passes through,
+/// placed at the average of the surface crossings on the cube's edges, and
+/// one quad per grid edge that crosses the surface.
+///
+/// * Terrain vertices slide to the true surface, so the result is smooth.
+/// * Vertices touching a built (brick) cell stay at the cube centre instead,
+///   so built blocks and walls keep flat faces and sharp edges.
+/// * Each chunk owns the grid edges that start in its own 64^3 cells and
+///   recomputes the shared border vertices identically, so neighbouring
+///   chunks join without gaps.
+///
+/// Returns (vertices, indices, number of vertices before skirts).
+pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, ops: &[Op], blades_wanted: bool) -> (Vec<Vert>, Vec<u16>, usize) {
+    let my_ops = local_prims(l, cc, tile, ops);
+    let mut net = net_vertices(l, cc, tile, cols, lat, &my_ops);
+    if net.verts.is_empty() {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let quads = net_quads(cols, &net.vid);
+    if quads.is_empty() {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let nv = net.verts.len();
+    let mut tris = simplify(&mut net, &quads);
+    let surface_tris = tris.len();
+    add_skirts(&mut net, &quads, &mut tris);
+    scatter(l, cc, &mut net, &mut tris, surface_tris, blades_wanted);
+    compact(&net, nv, &tris, surface_tris)
+}
+
+/// Generate one chunk. `mesh` = also build the smooth mesh.
+/// `detail` = also scatter real grass blades over it.
+pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail: bool) -> Option<ChunkData> {
+    let Mask::Mixed(cols, lat) = chunk_mask(l, cc, tile, ops) else { return None };
+    let (nodes, mats) = tree_build(l, cc, tile, &cols, ops).unwrap_or_default();
+    let (verts, idx, _) = if mesh { mesh_chunk(l, cc, tile, &cols, lat.as_ref(), ops, detail) } else { Default::default() };
+    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx })
+}
+
+/// Find the first solid cell of level `l` along a ray, using exactly the
+/// occupancy the renderer was given. Returns (hit cell, empty cell before it).
+pub fn pick(l: u32, ro_cm: DVec3, rd: Vec3, max_cm: f32, ops: &[Op]) -> Option<(IVec3, IVec3)> {
+    let s = t::cell_size(l) as f64;
+    let ro = ro_cm / s;
+    let max = max_cm / s as f32;
+    let mut tiles: HashMap<(i32, i32), Tile> = HashMap::new();
+    let mut masks: HashMap<IVec3, Mask> = HashMap::new();
+    let mut v = ro.floor().as_ivec3();
+    let step = IVec3::new(rd.x.signum() as i32, rd.y.signum() as i32, rd.z.signum() as i32);
+    let inv = Vec3::new(1.0 / rd.x.abs().max(1e-9), 1.0 / rd.y.abs().max(1e-9), 1.0 / rd.z.abs().max(1e-9));
+    let frac = (ro - ro.floor()).as_vec3();
+    let first = |f: f32, s: i32| if s > 0 { 1.0 - f } else { f };
+    let mut tmax = Vec3::new(first(frac.x, step.x), first(frac.y, step.y), first(frac.z, step.z)) * inv;
+    let mut prev = v;
+    loop {
+        let cc = v.div_euclid(IVec3::splat(CHUNK));
+        let mask = masks.entry(cc).or_insert_with(|| {
+            let tile = tiles.entry((cc.x, cc.z)).or_insert_with(|| t::column_tile(l, cc.x, cc.z));
+            chunk_mask(l, cc, tile, ops)
+        });
+        let solid = match mask {
+            Mask::Air => false,
+            Mask::Solid => true,
+            Mask::Mixed(cols, _) => {
+                let q = v - cc * CHUNK + IVec3::ONE;
+                (cols[q.x as usize + q.z as usize * PAD] >> q.y) & 1 == 1
+            }
+        };
+        if solid {
+            return Some((v, prev));
+        }
+        prev = v;
+        let tt;
+        if tmax.x < tmax.y && tmax.x < tmax.z {
+            v.x += step.x;
+            tt = tmax.x;
+            tmax.x += inv.x;
+        } else if tmax.y < tmax.z {
+            v.y += step.y;
+            tt = tmax.y;
+            tmax.y += inv.y;
+        } else {
+            v.z += step.z;
+            tt = tmax.z;
+            tmax.z += inv.z;
+        }
+        if tt > max {
+            return None;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cols_of(l: u32, cc: IVec3, ops: &[Op]) -> Vec<u128> {
+        let tile = t::column_tile(l, cc.x, cc.z);
+        match chunk_mask(l, cc, &tile, ops) {
+            Mask::Mixed(c, _) => c,
+            Mask::Air => vec![0; PAD * PAD],
+            Mask::Solid => vec![low_bits(PAD as i32); PAD * PAD],
+        }
+    }
+
+    fn surface_chunk(l: u32, x: i32, z: i32) -> IVec3 {
+        let s = t::cell_size(l);
+        let h = t::base_height(x, z);
+        IVec3::new(x.div_euclid(CHUNK * s), (h as i32).div_euclid(CHUNK * s), z.div_euclid(CHUNK * s))
+    }
+
+    fn test_ops() -> [Op; 2] {
+        [
+            Op { c: IVec3::new(40, t::base_height(40, 40) as i32, 40), r: 45.0, mat: t::AIR, shape: SPHERE },
+            Op { c: IVec3::new(256, t::base_height(256, 20) as i32 + 20, 20), r: 32.0, mat: t::BRICK, shape: BOX },
+        ]
+    }
+
+    /// Chunks are generated independently, so what a chunk believes about its
+    /// neighbour's border cells must equal what the neighbour generates.
+    #[test]
+    fn neighbours_agree() {
+        let ops = test_ops();
+        let mut compared = 0u64;
+        let mut differ = 0u64;
+        for l in 0..5u32 {
+            let base = surface_chunk(l, 0, 0);
+            for (dx, dy, dz) in [(0, 0, 0), (1, 0, 0), (0, -1, 0), (3, -2, 5), (-4, -6, 2), (7, -9, -3)] {
+                let a = base + IVec3::new(dx, dy, dz);
+                let ca = cols_of(l, a, &ops);
+                let cb = cols_of(l, a + IVec3::X, &ops);
+                let cu = cols_of(l, a + IVec3::Y, &ops);
+                let inner = low_bits(65) & !1;
+                for z in 1..=64usize {
+                    for (p, q) in [(ca[65 + z * PAD], cb[1 + z * PAD]), (ca[64 + z * PAD], cb[z * PAD])] {
+                        compared += 64;
+                        differ += ((p ^ q) & inner).count_ones() as u64;
+                    }
+                    for x in 1..=64usize {
+                        compared += 1;
+                        differ += (((ca[x + z * PAD] >> 65) ^ (cu[x + z * PAD] >> 1)) & 1) as u64;
+                    }
+                }
+            }
+        }
+        println!("compared {compared} border cells, {differ} differ");
+        assert_eq!(differ, 0);
+    }
+
+    /// Walk the built tree the way the shader does and compare with the mask.
+    #[test]
+    fn tree_matches_mask() {
+        let mut solid_seen = 0;
+        for l in 0..3u32 {
+            let base = surface_chunk(l, 5000, -3000);
+            for dy in [0, -1, -3] {
+                let cc = base + IVec3::new(0, dy, 0);
+                let tile = t::column_tile(l, cc.x, cc.z);
+                let Mask::Mixed(cols, _) = chunk_mask(l, cc, &tile, &[]) else { continue };
+                let ex = exposed_columns(&cols);
+                let tree = tree_build(l, cc, &tile, &cols, &[]);
+                assert_eq!(ex.is_some(), tree.is_some());
+                let (Some(ex), Some((nodes, mats))) = (ex, tree) else { continue };
+                for y in 0..64i32 {
+                    for z in 0..64i32 {
+                        for x in 0..64i32 {
+                            let want = (ex[(x + z * 64) as usize] >> y) & 1 == 1;
+                            let mut node = nodes[0];
+                            let mut size = 64;
+                            let mut org = IVec3::ZERO;
+                            let got = loop {
+                                let cs = size / 4;
+                                let c = (IVec3::new(x, y, z) - org) / cs;
+                                let b = (c.x + c.z * 4 + c.y * 16) as u32;
+                                if node.mask() & (1u64 << b) == 0 {
+                                    break false;
+                                }
+                                let rank = (node.mask() & ((1u64 << b) - 1)).count_ones();
+                                if node.info & LEAF_FLAG != 0 {
+                                    assert_ne!(mats[(node.child + rank) as usize], 0);
+                                    break true;
+                                }
+                                node = nodes[(node.child + rank) as usize];
+                                org += c * cs;
+                                size = cs;
+                            };
+                            assert_eq!(got, want, "level {l} chunk {cc:?} cell {x},{y},{z}");
+                            solid_seen += want as u32;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(solid_seen > 5000, "too few solid cells: {solid_seen}");
+    }
+
+    #[test]
+    fn pick_hits_ground_and_edits_remove_it() {
+        for l in 0..2u32 {
+            let s = t::cell_size(l);
+            let h = t::surface_height(1000, 1000) as f64;
+            let ro = DVec3::new(1000.5, h + 150.0, 1000.5);
+            let (hit, prev) = pick(l, ro, Vec3::NEG_Y, 1000.0, &[]).expect("ground below");
+            assert_eq!(prev.y, hit.y + 1);
+            // At the ground, or on top of a boulder or tree standing there.
+            assert!((hit.y * s) as f64 > h - 30.0 && ((hit.y * s) as f64) < h + 1500.0);
+            let ops = [Op { c: hit * s, r: 30.0, mat: t::AIR, shape: SPHERE }];
+            let (hit2, _) = pick(l, ro, Vec3::NEG_Y, 1000.0, &ops).expect("ground below crater");
+            assert!(hit2.y * s <= hit.y * s - 24, "dig should lower the ground: {} -> {}", hit.y, hit2.y);
+        }
+    }
+
+    /// Two neighbouring chunks must produce identical vertices along their
+    /// shared border, otherwise the mesh would have gaps.
+    #[test]
+    fn meshes_join_without_gaps() {
+        let ops = test_ops();
+        let mut shared = 0;
+        for l in 1..4u32 {
+            let base = surface_chunk(l, 0, 0);
+            for (dx, dy, dz) in [(0, 0, 0), (-1, 0, 0), (0, 0, 1), (3, -1, 5)] {
+                let border = |cc: IVec3, lo: f32, hi: f32, shift: f32| {
+                    let tile = t::column_tile(l, cc.x, cc.z);
+                    let Mask::Mixed(cols, lat) = chunk_mask(l, cc, &tile, &ops) else { return Vec::new() };
+                    let (verts, idx, n_base) = mesh_chunk(l, cc, &tile, &cols, lat.as_ref(), &ops, true);
+                    assert!(idx.iter().all(|&i| (i as usize) < verts.len()));
+                    let mut v: Vec<[i32; 3]> = verts[..n_base]
+                        .iter()
+                        .map(|v| [v.pos[0] as i32 - 1024, v.pos[1] as i32 - 1024, v.pos[2] as i32 - 1024])
+                        .filter(|p| p[0] as f32 >= lo * 256.0 && p[0] as f32 <= hi * 256.0)
+                        // only the cubes both chunks build: y and z within the shared face
+                        .filter(|p| p[1] >= -128 && p[1] <= 64 * 256 + 128 && p[2] >= -128 && p[2] <= 64 * 256 + 128)
+                        .map(|p| [p[0] + (shift * 256.0) as i32, p[1], p[2]])
+                        .collect();
+                    v.sort();
+                    v
+                };
+                let a = base + IVec3::new(dx, dy, dz);
+                // a's last cube layer (x in 63.5..64.5) is b's first (x in -0.5..0.5).
+                let va = border(a, 63.5, 64.5, -64.0);
+                let vb = border(a + IVec3::X, -0.5, 0.5, 0.0);
+                assert_eq!(va, vb, "level {l} chunk {a:?}");
+                shared += va.len();
+            }
+        }
+        println!("{shared} shared border vertices match");
+        assert!(shared > 200);
+    }
+}

@@ -1,0 +1,960 @@
+//! wgpu setup. Each frame:
+//!   1. rasterize the chunk meshes into a G-buffer (position, normal, material)
+//!   2. compute passes light every pixel by tracing rays through the voxel
+//!      trees (sun shadows, bounce light), reuse last frame's lighting for
+//!      the same surface points, and blur what is still noisy
+//!   3. a fullscreen pass tonemaps the result to the window
+//!
+//! Chunk data lives in growable pools that are patched in place.
+
+use crate::chunk::{Node, Vert};
+use crate::stream::MAX_RINGS;
+use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+pub struct RingU {
+    /// Camera position in this ring's cell coordinates (always 0..ring width).
+    pub cam: [f32; 3],
+    /// Cell size in cm.
+    pub cell: f32,
+    /// World chunk coordinate of the window's minimum corner.
+    pub origin: [i32; 3],
+    pub _pad0: u32,
+    /// Converts a position in this ring to the next coarser one: p / 4 + to_next.
+    pub to_next: [f32; 3],
+    /// Distance (cm) at which this ring hands over to the next coarser one; 0 = never.
+    pub fade: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+pub struct Params {
+    pub width: u32,
+    pub height: u32,
+    pub frame: u32,
+    pub samples: u32,
+    pub gamma_correct: u32,
+    pub exposure: f32,
+    pub num_rings: u32,
+    pub ring_chunks: u32,
+    pub lod_primary: f32,
+    pub lod_secondary: f32,
+    pub max_bounces: u32,
+    /// 0 = rasterized smooth mesh lit by voxel rays, 1 = pure voxel ray tracing.
+    pub mode: u32,
+    pub cam_right: [f32; 4],
+    pub cam_up: [f32; 4],
+    pub cam_fwd: [f32; 4],
+    pub sun_dir: [f32; 4],
+    /// Last frame's camera axes (w of fwd = tan(fov / 2)).
+    pub prev_right: [f32; 4],
+    pub prev_up: [f32; 4],
+    pub prev_fwd: [f32; 4],
+    /// Camera movement since last frame in cm; w = history length cap (0 = denoiser off).
+    pub cam_delta: [f32; 4],
+    /// x = feature switches (bit mask), y = 1 when the light is the moon, z = sine of the sun's height,
+    /// w = lighting scale (1 = full resolution, 2 = half).
+    pub misc: [f32; 4],
+    /// Lamp position relative to the camera (cm); w = brightness.
+    pub lamp: [f32; 4],
+    pub rings: [RingU; MAX_RINGS],
+}
+
+/// The lighting shader is long, so it lives in several files that are compiled
+/// as one (WGSL has no `include`, and does not mind the order of declarations).
+const LIGHTING_PARTS: &[&str] = &[
+    include_str!("shaders/lighting_core.wgsl"), // data, random numbers, the voxel ray tracer
+    include_str!("shaders/materials.wgsl"),     // colours, sky and clouds, surface detail
+    include_str!("shaders/light_pass.wgsl"),    // sun, lamp, bounce light, water mirror (entry point `main`)
+    include_str!("shaders/denoise.wgsl"),       // edge-aware blur (`atrous0..3`)
+    include_str!("shaders/composite.wgsl"),     // final shading at full resolution (`composite`)
+    include_str!("shaders/bloom.wgsl"),         // glow around bright things
+];
+
+/// A complete shader: the shared declarations followed by the given parts.
+fn shader(parts: &[&str]) -> String {
+    let mut src = String::from(include_str!("shaders/common.wgsl"));
+    for p in parts {
+        src.push('\n');
+        src.push_str(p);
+    }
+    src
+}
+
+/// One chunk mesh to draw.
+#[derive(Clone, Copy)]
+pub struct Draw {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub base_vertex: i32,
+    /// Slot index: selects the chunk's entry in the instance buffer.
+    pub instance: u32,
+}
+
+/// The on-screen readout: 8 lines of 20 characters, stored after the image.
+pub const OVERLAY_CHARS: usize = 160;
+
+const GPOS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+const GNRM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Measures how long the GPU spends in each pass (where the GPU supports it).
+struct GpuTimer {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    /// 0 = idle, 1 = waiting for the readback, 2 = readback ready
+    state: Arc<std::sync::atomic::AtomicU8>,
+    ns_per_tick: f32,
+    /// Milliseconds: mesh pass, then lighting split into trace / denoise /
+    /// shade / bloom, then the display pass.
+    ms: [f32; 6],
+}
+
+struct GBuffer {
+    pos: wgpu::TextureView,
+    nrm: wgpu::TextureView,
+    depth: wgpu::TextureView,
+}
+
+pub struct Renderer {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    /// main, atrous0..3 (lighting resolution), composite (full), bloom passes (quarter)
+    compute_pipelines: Vec<wgpu::ComputePipeline>,
+    compute_bgl: wgpu::BindGroupLayout,
+    /// Two bind groups: the history buffers swap roles every frame.
+    compute_bg: [wgpu::BindGroup; 2],
+    parity: std::cell::Cell<usize>,
+    hist: [wgpu::Buffer; 2],
+    params_buf: wgpu::Buffer,
+    nodes_buf: wgpu::Buffer,
+    mats_buf: wgpu::Buffer,
+    grid_buf: wgpu::Buffer,
+    supers_buf: wgpu::Buffer,
+    accum_buf: wgpu::Buffer,
+    verts_buf: wgpu::Buffer,
+    idx_buf: wgpu::Buffer,
+    inst_buf: wgpu::Buffer,
+    /// One draw record per visible chunk, so all chunks go to the GPU in one
+    /// call. None if the GPU cannot do that (or VOXEL_NO_BATCH is set): then
+    /// each chunk is its own draw call.
+    indirect_buf: Option<wgpu::Buffer>,
+    mesh_pipeline: wgpu::RenderPipeline,
+    mesh_bg: wgpu::BindGroup,
+    gbuffer: GBuffer,
+    max_pool_bytes: u64,
+    max_mesh_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    surface: Option<SurfaceState>,
+    offscreen: Option<Offscreen>,
+    timer: Option<GpuTimer>,
+}
+
+/// Headless stand-in for the window: the display pass renders into a texture.
+struct Offscreen {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    bg: wgpu::BindGroup,
+}
+
+struct SurfaceState {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    bg: wgpu::BindGroup,
+    gamma_correct: bool,
+}
+
+fn storage_entry(binding: u32, vis: wgpu::ShaderStages, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: vis,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn uniform_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: vis,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+const COPY: wgpu::BufferUsages = wgpu::BufferUsages::COPY_DST.union(wgpu::BufferUsages::COPY_SRC);
+const POOL_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE.union(COPY);
+const VERT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX.union(COPY);
+const IDX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDEX.union(COPY);
+
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+impl Renderer {
+    /// `window` = None for headless (screenshot) mode.
+    pub async fn new(
+        instance: wgpu::Instance,
+        window: Option<Arc<winit::window::Window>>,
+        width: u32,
+        height: u32,
+        grid_words: usize,
+        supers_words: usize,
+    ) -> Self {
+        let slots = grid_words;
+        let surface = window.map(|w| instance.create_surface(w).expect("create surface"));
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: surface.as_ref(),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .expect("no suitable GPU adapter");
+        let info = adapter.get_info();
+        let limits = adapter.limits();
+        let max_pool_bytes = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size).min(3 << 30) & !0xFFFF;
+        let max_mesh_bytes = limits.max_buffer_size.min(3 << 30) & !0xFFFF;
+        println!("GPU: {} ({:?}), up to {} MB per pool", info.name, info.backend, max_pool_bytes >> 20);
+
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("device"),
+                required_features: adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::INDIRECT_FIRST_INSTANCE),
+                required_limits: limits,
+                ..Default::default()
+            })
+            .await
+            .expect("request device");
+
+        let cs = wgpu::ShaderStages::COMPUTE;
+        let compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("trace bgl"),
+            entries: &[
+                uniform_entry(0, cs),
+                storage_entry(1, cs, true),
+                storage_entry(2, cs, true),
+                storage_entry(3, cs, true),
+                storage_entry(4, cs, true),
+                storage_entry(5, cs, false),
+                texture_entry(6),
+                texture_entry(7),
+                storage_entry(8, cs, true),
+                storage_entry(9, cs, false),
+            ],
+        });
+        let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lighting"),
+            source: wgpu::ShaderSource::Wgsl(shader(LIGHTING_PARTS).into()),
+        });
+        let compute_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("trace layout"),
+            bind_group_layouts: &[Some(&compute_bgl)],
+            immediate_size: 0,
+        });
+        let compute_pipelines = ["main", "atrous0", "atrous1", "atrous2", "atrous3", "composite", "bloom_down", "bloom_h", "bloom_v", "bloom_h", "bloom_v"]
+            .into_iter()
+            .map(|entry| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&compute_layout),
+                    module: &trace_module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .collect();
+
+        let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+        let dst = wgpu::BufferUsages::COPY_DST;
+        let params_buf = buffer("params", std::mem::size_of::<Params>() as u64, wgpu::BufferUsages::UNIFORM | dst);
+        let nodes_buf = buffer("nodes", (16u64 << 20).min(max_pool_bytes), POOL_USAGE);
+        let mats_buf = buffer("mats", (32u64 << 20).min(max_pool_bytes), POOL_USAGE);
+        let grid_buf = buffer("grid", grid_words as u64 * 4, wgpu::BufferUsages::STORAGE | dst);
+        let supers_buf = buffer("supers", supers_words as u64 * 4, wgpu::BufferUsages::STORAGE | dst);
+        let accum_buf = Self::make_accum(&device, width, height);
+        let verts_buf = buffer("mesh vertices", (32u64 << 20).min(max_mesh_bytes), VERT_USAGE);
+        let idx_buf = buffer("mesh indices", (16u64 << 20).min(max_mesh_bytes), IDX_USAGE);
+        let inst_buf = buffer("chunk instances", slots as u64 * 16, wgpu::BufferUsages::VERTEX | dst);
+        let batch = device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) && std::env::var_os("VOXEL_NO_BATCH").is_none();
+        println!("chunk draws: {}", if batch { "batched into one call" } else { "one call per chunk" });
+        let indirect_buf = batch.then(|| buffer("chunk draws", slots as u64 * 20, wgpu::BufferUsages::INDIRECT | dst));
+        let gbuffer = Self::make_gbuffer(&device, width, height);
+        let hist = [Self::make_hist(&device, width, height), Self::make_hist(&device, width, height)];
+        let compute_bg = Self::make_compute_bgs(
+            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &supers_buf, &accum_buf, &gbuffer, &hist,
+        );
+
+        // Mesh -> G-buffer pipeline.
+        let mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mesh bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT)],
+        });
+        let mesh_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mesh"),
+            source: wgpu::ShaderSource::Wgsl(shader(&[include_str!("shaders/mesh.wgsl")]).into()),
+        });
+        let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh layout"),
+            bind_group_layouts: &[Some(&mesh_bgl)],
+            immediate_size: 0,
+        });
+        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mesh"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &mesh_module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 12,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Uint16x4, 1 => Snorm8x4],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 16,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![2 => Sint32x4],
+                    }),
+                ],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(GPOS_FORMAT.into()), Some(GNRM_FORMAT.into())],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater), // reversed depth: precise from 5 cm to the horizon
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mesh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh bg"),
+            layout: &mesh_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() }],
+        });
+
+        let surface = surface.map(|surface| {
+            let caps = surface.get_capabilities(&adapter);
+            let format = caps.formats.iter().copied().find(|f| f.remove_srgb_suffix() != *f).unwrap_or(caps.formats[0]);
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width,
+                height,
+                present_mode: wgpu::PresentMode::AutoVsync,
+                alpha_mode: caps.alpha_modes[0],
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+            };
+            surface.configure(&device, &config);
+            let (pipeline, bgl) = Self::make_blit(&device, format);
+            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf);
+            SurfaceState { surface, config, pipeline, bgl, bg, gamma_correct: format.remove_srgb_suffix() == format }
+        });
+
+        let timer = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("pass timers"), ty: wgpu::QueryType::Timestamp, count: 12 }),
+            resolve: buffer("timer resolve", 96, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            read: buffer("timer read", 96, wgpu::BufferUsages::MAP_READ | dst),
+            state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            ns_per_tick: queue.get_timestamp_period(),
+            ms: [0.0; 6],
+        });
+
+        let offscreen = surface.is_none().then(|| {
+            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("offscreen"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            let (pipeline, bgl) = Self::make_blit(&device, format);
+            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf);
+            Offscreen { tex, view, pipeline, bgl, bg }
+        });
+
+        Renderer {
+            device,
+            queue,
+            compute_pipelines,
+            compute_bgl,
+            compute_bg,
+            parity: std::cell::Cell::new(0),
+            hist,
+            params_buf,
+            nodes_buf,
+            mats_buf,
+            grid_buf,
+            supers_buf,
+            accum_buf,
+            verts_buf,
+            idx_buf,
+            inst_buf,
+            indirect_buf,
+            mesh_pipeline,
+            mesh_bg,
+            gbuffer,
+            max_pool_bytes,
+            max_mesh_bytes,
+            width,
+            height,
+            surface,
+            offscreen,
+            timer,
+        }
+    }
+
+    /// Per-pixel history: 5 vec4 per pixel (light + shadow, position, normal + material,
+    /// count + reflection, sun shafts).
+    fn make_hist(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("history"),
+            size: (w as u64 * h as u64 * 80).max(80),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Filter scratch (2 sections) + final image (third section), one vec4 per pixel each.
+    fn make_accum(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("work"),
+            // image sections + readout text + two quarter-resolution bloom sections
+            size: (w as u64 * h as u64 * 48).max(48) + OVERLAY_CHARS as u64 * 4 + (w as u64).div_ceil(4) * (h as u64).div_ceil(4) * 32 + 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn make_gbuffer(device: &wgpu::Device, w: u32, h: u32) -> GBuffer {
+        let tex = |label: &str, format: wgpu::TextureFormat| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&Default::default())
+        };
+        GBuffer { pos: tex("g position", GPOS_FORMAT), nrm: tex("g normal", GNRM_FORMAT), depth: tex("depth", DEPTH_FORMAT) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_compute_bgs(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        params: &wgpu::Buffer,
+        nodes: &wgpu::Buffer,
+        mats: &wgpu::Buffer,
+        grid: &wgpu::Buffer,
+        supers: &wgpu::Buffer,
+        work: &wgpu::Buffer,
+        g: &GBuffer,
+        hist: &[wgpu::Buffer; 2],
+    ) -> [wgpu::BindGroup; 2] {
+        fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
+        }
+        let make = |prev: &wgpu::Buffer, cur: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("light bg"),
+                layout: bgl,
+                entries: &[
+                    e(0, params),
+                    e(1, nodes),
+                    e(2, mats),
+                    e(3, grid),
+                    e(4, supers),
+                    e(5, work),
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&g.pos) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&g.nrm) },
+                    e(8, prev),
+                    e(9, cur),
+                ],
+            })
+        };
+        [make(&hist[1], &hist[0]), make(&hist[0], &hist[1])]
+    }
+
+    /// The display pass (tonemap, FXAA, bloom) for a given target format.
+    fn make_blit(device: &wgpu::Device, format: wgpu::TextureFormat) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        let fs = wgpu::ShaderStages::FRAGMENT;
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit bgl"),
+            entries: &[uniform_entry(0, fs), storage_entry(1, fs, true)],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("display"),
+            source: wgpu::ShaderSource::Wgsl(shader(&[include_str!("shaders/blit.wgsl")]).into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        (pipeline, bgl)
+    }
+
+    fn make_blit_bg(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        params: &wgpu::Buffer,
+        accum: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: accum.as_entire_binding() },
+            ],
+        })
+    }
+
+    fn rebind(&mut self) {
+        self.compute_bg = Self::make_compute_bgs(
+            &self.device,
+            &self.compute_bgl,
+            &self.params_buf,
+            &self.nodes_buf,
+            &self.mats_buf,
+            &self.grid_buf,
+            &self.supers_buf,
+            &self.accum_buf,
+            &self.gbuffer,
+            &self.hist,
+        );
+        if let Some(s) = &mut self.surface {
+            s.bg = Self::make_blit_bg(&self.device, &s.bgl, &self.params_buf, &self.accum_buf);
+        }
+        if let Some(o) = &mut self.offscreen {
+            o.bg = Self::make_blit_bg(&self.device, &o.bgl, &self.params_buf, &self.accum_buf);
+        }
+    }
+
+    // ---------------------------------------------------------- pools ---
+
+    /// Pool capacities, in nodes and in 4-byte material words.
+    pub fn nodes_cap(&self) -> u32 {
+        (self.nodes_buf.size() / 16) as u32
+    }
+    pub fn mats_cap(&self) -> u32 {
+        (self.mats_buf.size() / 4) as u32
+    }
+
+    pub fn write_nodes(&self, first: u32, nodes: &[Node]) {
+        self.queue.write_buffer(&self.nodes_buf, first as u64 * 16, bytemuck::cast_slice(nodes));
+    }
+    pub fn write_mats(&self, first_word: u32, bytes: &[u8]) {
+        self.queue.write_buffer(&self.mats_buf, first_word as u64 * 4, bytes);
+    }
+    pub fn write_grid(&self, first_word: usize, words: &[u32]) {
+        self.queue.write_buffer(&self.grid_buf, first_word as u64 * 4, bytemuck::cast_slice(words));
+    }
+    /// Set the readout text (upper-case letters, digits, ". : / -"), one string
+    /// per line; `None` hides it.
+    pub fn write_overlay(&self, lines: Option<&[String]>) {
+        let mut codes = [38.0f32; OVERLAY_CHARS];
+        match lines {
+            None => codes[0] = -1.0,
+            Some(lines) => {
+                for (row, line) in lines.iter().take(8).enumerate() {
+                    for (col, ch) in line.chars().take(20).enumerate() {
+                        codes[row * 20 + col] = match ch {
+                            '0'..='9' => ch as u32 - '0' as u32,
+                            'A'..='Z' => ch as u32 - 'A' as u32 + 10,
+                            'a'..='z' => ch as u32 - 'a' as u32 + 10,
+                            '.' => 36,
+                            ':' => 37,
+                            '/' => 39,
+                            '-' => 40,
+                            _ => 38,
+                        } as f32;
+                    }
+                }
+            }
+        }
+        let offset = self.width as u64 * self.height as u64 * 48;
+        self.queue.write_buffer(&self.accum_buf, offset, bytemuck::cast_slice(&codes));
+    }
+
+    pub fn write_supers(&self, words: &[u32]) {
+        self.queue.write_buffer(&self.supers_buf, 0, bytemuck::cast_slice(words));
+    }
+
+    /// Mesh pool capacities, in vertices and in 16-bit indices.
+    pub fn verts_cap(&self) -> u32 {
+        (self.verts_buf.size() / 12) as u32
+    }
+    pub fn idx_cap(&self) -> u32 {
+        (self.idx_buf.size() / 2) as u32
+    }
+    pub fn write_verts(&self, first: u32, verts: &[Vert]) {
+        self.queue.write_buffer(&self.verts_buf, first as u64 * 12, bytemuck::cast_slice(verts));
+    }
+    pub fn write_idx(&self, first: u32, idx: &[u16]) {
+        // Buffer writes must be a multiple of 4 bytes.
+        if idx.len().is_multiple_of(2) {
+            self.queue.write_buffer(&self.idx_buf, first as u64 * 2, bytemuck::cast_slice(idx));
+        } else {
+            let mut v = idx.to_vec();
+            v.push(0);
+            self.queue.write_buffer(&self.idx_buf, first as u64 * 2, bytemuck::cast_slice(&v));
+        }
+    }
+    pub fn write_instance(&self, slot: usize, data: [i32; 4]) {
+        self.queue.write_buffer(&self.inst_buf, slot as u64 * 16, bytemuck::cast_slice(&data));
+    }
+    pub fn grow_verts(&mut self, min_verts: u64) -> Option<u32> {
+        self.verts_buf = self.grow(&self.verts_buf, "mesh vertices", min_verts * 12, VERT_USAGE, self.max_mesh_bytes)?;
+        Some(self.verts_cap())
+    }
+    pub fn grow_idx(&mut self, min_idx: u64) -> Option<u32> {
+        self.idx_buf = self.grow(&self.idx_buf, "mesh indices", min_idx * 2, IDX_USAGE, self.max_mesh_bytes)?;
+        Some(self.idx_cap())
+    }
+
+    /// Replace a pool with a larger one, keeping its contents. None if at the GPU's limit.
+    fn grow(&self, old: &wgpu::Buffer, label: &str, min_bytes: u64, usage: wgpu::BufferUsages, max: u64) -> Option<wgpu::Buffer> {
+        let size = ((old.size() * 2).max(min_bytes).min(max) + 3) & !3;
+        if size <= old.size() || size < min_bytes {
+            return None;
+        }
+        let new = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(old, 0, &new, 0, old.size());
+        self.queue.submit([enc.finish()]);
+        Some(new)
+    }
+
+    /// Returns the new capacity in nodes.
+    pub fn grow_nodes(&mut self, min_nodes: u64) -> Option<u32> {
+        self.nodes_buf = self.grow(&self.nodes_buf, "nodes", min_nodes * 16, POOL_USAGE, self.max_pool_bytes)?;
+        self.rebind();
+        Some(self.nodes_cap())
+    }
+
+    /// Returns the new capacity in words.
+    pub fn grow_mats(&mut self, min_words: u64) -> Option<u32> {
+        self.mats_buf = self.grow(&self.mats_buf, "mats", min_words * 4, POOL_USAGE, self.max_pool_bytes)?;
+        self.rebind();
+        Some(self.mats_cap())
+    }
+
+    pub fn pool_bytes(&self) -> u64 {
+        self.nodes_buf.size() + self.mats_buf.size() + self.verts_buf.size() + self.idx_buf.size()
+    }
+
+    // ------------------------------------------------------ rendering ---
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.width = w;
+        self.height = h;
+        self.accum_buf = Self::make_accum(&self.device, w, h);
+        self.gbuffer = Self::make_gbuffer(&self.device, w, h);
+        self.hist = [Self::make_hist(&self.device, w, h), Self::make_hist(&self.device, w, h)];
+        if let Some(s) = &mut self.surface {
+            s.config.width = w;
+            s.config.height = h;
+            s.surface.configure(&self.device, &s.config);
+        }
+        self.rebind();
+    }
+
+    pub fn gamma_correct(&self) -> bool {
+        self.surface.as_ref().is_some_and(|s| s.gamma_correct)
+    }
+
+    fn encode_frame(&self, enc: &mut wgpu::CommandEncoder, params: &Params, draws: &[Draw]) {
+        self.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
+        {
+            // 1. Chunk meshes -> G-buffer. Position alpha < 0 marks "no geometry" (sky).
+            let clear = |view| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: -1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            };
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("g-buffer"),
+                color_attachments: &[clear(&self.gbuffer.pos), clear(&self.gbuffer.nrm)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.gbuffer.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                }),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if !draws.is_empty() {
+                pass.set_pipeline(&self.mesh_pipeline);
+                pass.set_bind_group(0, &self.mesh_bg, &[]);
+                pass.set_vertex_buffer(0, self.verts_buf.slice(..));
+                pass.set_vertex_buffer(1, self.inst_buf.slice(..));
+                pass.set_index_buffer(self.idx_buf.slice(..), wgpu::IndexFormat::Uint16);
+                if let Some(buf) = &self.indirect_buf {
+                    let args: Vec<wgpu::util::DrawIndexedIndirectArgs> = draws
+                        .iter()
+                        .map(|d| wgpu::util::DrawIndexedIndirectArgs { index_count: d.index_count, instance_count: 1, first_index: d.first_index, base_vertex: d.base_vertex, first_instance: d.instance })
+                        .collect();
+                    let bytes: Vec<u8> = args.iter().flat_map(|a| a.as_bytes().iter().copied()).collect();
+                    self.queue.write_buffer(buf, 0, &bytes);
+                    pass.multi_draw_indexed_indirect(buf, 0, draws.len() as u32);
+                } else {
+                    for d in draws {
+                        pass.draw_indexed(d.first_index..d.first_index + d.index_count, d.base_vertex, d.instance..d.instance + 1);
+                    }
+                }
+            }
+        }
+        // 2. Lighting: trace + reuse history, blur (4 iterations), composite.
+        let parity = self.parity.get();
+        self.parity.set(1 - parity);
+        // One compute pass per stage, so each can be timed on its own.
+        let scale = (params.misc[3] as u32).max(1);
+        let stages: [(&str, std::ops::Range<usize>, u32); 4] = [
+            ("trace", 0..1, scale),   // rays + history, at lighting resolution
+            ("denoise", 1..5, scale), // four blur iterations
+            ("shade", 5..6, 1),       // final shading at full resolution
+            ("bloom", 6..self.compute_pipelines.len(), 4),
+        ];
+        for (k, (label, pipelines, div)) in stages.into_iter().enumerate() {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: Some(2 + 2 * k as u32),
+                    end_of_pass_write_index: Some(3 + 2 * k as u32),
+                }),
+            });
+            pass.set_bind_group(0, &self.compute_bg[parity], &[]);
+            for p in &self.compute_pipelines[pipelines] {
+                pass.set_pipeline(p);
+                pass.dispatch_workgroups(self.width.div_ceil(div).div_ceil(8), self.height.div_ceil(div).div_ceil(8), 1);
+            }
+        }
+    }
+
+    /// Trace one sample per pixel and present it.
+    pub fn render(&mut self, params: &Params, draws: &[Draw]) {
+        // Collect the previous frame's pass timings, if they have arrived.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        if let Some(t) = &mut self.timer
+            && t.state.load(std::sync::atomic::Ordering::Acquire) == 2 {
+                if let Ok(data) = t.read.slice(..).get_mapped_range() {
+                    let ticks: &[u64] = bytemuck::cast_slice(&data);
+                    for k in 0..6 {
+                        t.ms[k] = ticks[k * 2 + 1].saturating_sub(ticks[k * 2]) as f32 * t.ns_per_tick / 1e6;
+                    }
+                }
+                t.read.unmap();
+                t.state.store(0, std::sync::atomic::Ordering::Release);
+            }
+        let Some(s) = &self.surface else { return };
+        let frame = match s.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                s.surface.configure(&self.device, &s.config);
+                return;
+            }
+            _ => return,
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode_frame(&mut enc, params, draws);
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: Some(10),
+                    end_of_pass_write_index: Some(11),
+                }),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&s.pipeline);
+            pass.set_bind_group(0, &s.bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let measure = self.timer.as_ref().is_some_and(|t| t.state.load(std::sync::atomic::Ordering::Acquire) == 0);
+        if let (true, Some(t)) = (measure, &self.timer) {
+            enc.resolve_query_set(&t.set, 0..12, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 96);
+        }
+        self.queue.submit([enc.finish()]);
+        if let (true, Some(t)) = (measure, &self.timer) {
+            t.state.store(1, std::sync::atomic::Ordering::Release);
+            let state = t.state.clone();
+            t.read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                state.store(if r.is_ok() { 2 } else { 0 }, std::sync::atomic::Ordering::Release);
+            });
+        }
+        self.queue.present(frame);
+    }
+
+    /// GPU time of the last measured frame in ms (mesh, trace, denoise, shade,
+    /// bloom, display), if the GPU can time passes.
+    pub fn gpu_ms(&self) -> Option<[f32; 6]> {
+        self.timer.as_ref().map(|t| t.ms)
+    }
+
+    /// Headless: trace without presenting.
+    pub fn trace_only(&self, params: &Params, draws: &[Draw]) {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode_frame(&mut enc, params, draws);
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// Headless: run the display pass into a texture and read it back as sRGB8
+    /// pixels. This is exactly what the window would show.
+    pub fn read_image(&self) -> Vec<u8> {
+        let o = self.offscreen.as_ref().expect("read_image is for headless mode");
+        let (w, h) = (self.width, self.height);
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: row as u64 * h as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("display"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &o.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&o.pipeline);
+            pass.set_bind_group(0, &o.bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &o.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+        staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let data = staging.slice(..).get_mapped_range().expect("mapped range");
+        let mut out = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h as usize {
+            let line = &data[y * row as usize..y * row as usize + w as usize * 4];
+            for px in line.chunks_exact(4) {
+                out.extend_from_slice(&px[..3]);
+            }
+        }
+        out
+    }
+}
