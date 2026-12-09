@@ -1,6 +1,7 @@
 // ---------------------------------------------------- pass 3: composite ---
 
 const TAA_NEW: f32 = 0.1;    // how much the new frame counts in the anti-aliased picture
+const TAA_NEW_STILL: f32 = 0.025;  // the same for solid things once the camera stands still
 const TAA_NEW_WATER: f32 = 0.2;
 const DETAIL_RELIEF: f32 = 2.2; // how strongly the fine detail texture tilts the surface normal
 const TAA_RANGE: f32 = 1.25; // history is kept within this many standard deviations of the pixel's surroundings
@@ -528,6 +529,26 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     mean /= 9.0;
     let dev = sqrt(max(sq / 9.0 - mean * mean, vec3<f32>(0.0))) * TAA_RANGE;
-    let old = clamp(last_at(fp), max(lo, mean - dev), min(hi, mean + dev));
-    work[o] = vec4<f32>(unsqueeze(mix(old, squeeze(now), select(TAA_NEW, TAA_NEW_WATER, tw > 0.0))), 1.0);
+    // While the camera moves the range is tight (within TAA_RANGE standard
+    // deviations), which stops trails. Once it stands still nothing slides
+    // across the screen any more, and the tight range does harm instead: a
+    // far tree a pixel or two wide is caught differently by each frame's
+    // sub-pixel shift, the range jumps about with it, and the pixel flickers
+    // for ever. So standing still, anything between the darkest and the
+    // brightest neighbour is accepted and the blend can settle.
+    var low = lo;
+    var high = hi;
+    if (!camera_still()) {
+        low = max(lo, mean - dev);
+        high = min(hi, mean + dev);
+    }
+    let old = clamp(last_at(fp), low, high);
+    // Standing still, each new frame also counts for less: what differs
+    // from frame to frame is then mostly the sub-pixel shift itself, and the
+    // less of it gets through, the steadier fine detail is.
+    var share = select(TAA_NEW, TAA_NEW_WATER, tw > 0.0);
+    if (camera_still() && tw <= 0.0) {
+        share = TAA_NEW_STILL;
+    }
+    work[o] = vec4<f32>(unsqueeze(mix(old, squeeze(now), share)), 1.0);
 }

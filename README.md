@@ -513,6 +513,13 @@ it crosses a pixel boundary, and FXAA only smooths one frame at a time.
   jitter varies what an edge pixel shows without making fine texture shimmer.
 - **The detail-level cross-fade and loose leaves really fade now.** Their
   speckle pattern changes every frame and the blend averages it.
+- **Standing still, each new frame counts for less** (`TAA_NEW_STILL`, 2.5 %
+  instead of 10 %) and history only has to lie between the darkest and
+  brightest neighbour. A far tree a pixel or two wide is caught differently
+  by every sub-pixel shift, so whatever share of the new frame gets through
+  shows as flicker: two seconds after stopping, a distant forest flickered at
+  1.45 (0.38 with anti-aliasing off); now 0.60. `--freeze` stops the clock in
+  headless runs, which showed the wind was not the cause.
 - Water keeps a shorter memory (its ripples move), which also keeps the lake
   looking the same walking and standing.
 - F11, or `--features 927`, switches it off and FXAA back on. `--strafe CM`
