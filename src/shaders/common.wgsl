@@ -77,12 +77,20 @@ fn pcg(v: u32) -> u32 {
 // them here is what keeps the two in step.
 
 const CROWN_SWAY_CM: f32 = 1.0;     // how far a tree crown sways
-const CROWN_SWAY_SCALE: f32 = 0.011; // 1 / (size of the part of a crown that moves together, cm)
+const F_WIND: u32 = 1024u;          // feature switch (key G): things near you move in the wind
 
-// Offset (cm) of a crown point at world-ish position `p_cm` at time `t` (s).
+// How much the wind shows on something `dist` cm away: fully up close, not
+// at all past 25 m. Movement of things a few pixels across is seen as
+// flicker, not as wind, so only what is near moves.
+fn wind_near(dist: f32) -> f32 {
+    return select(0.0, 1.0 - smoothstep(1200.0, 2500.0, dist), (u32(params.misc.x) & F_WIND) != 0u);
+}
+
+// Offset (cm) of a crown point at world-ish position `p_cm` at time `t` (s):
+// the meadow's wave, so a whole bough leans with the wind and comes back
+// (it used to go round three ways at once, which read as jitter).
 fn crown_sway(p_cm: vec3<f32>, t: f32) -> vec3<f32> {
-    let w = p_cm * CROWN_SWAY_SCALE;
-    return vec3<f32>(sin(t * 0.8 + w.x + w.y), 0.35 * sin(t * 1.1 + w.z), cos(t * 0.7 + w.z + w.y)) * CROWN_SWAY_CM;
+    return vec3<f32>(GRASS_WIND_DIR.x, 0.0, GRASS_WIND_DIR.y) * grass_wave(p_cm.xz * 0.5, t) * CROWN_SWAY_CM;
 }
 
 // One slow wave rolling across the meadow (-1.4 .. 1.4): neighbouring blades

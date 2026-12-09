@@ -30,12 +30,12 @@ fn vs(v: VIn) -> VOut {
     // Position in the ring's own cell coordinates: small numbers, exact anywhere in the world.
     let p = vec3<f32>(v.inst.xyz - r.origin) * 64.0 + local;
     var rel = (p - r.cam) * r.cell;
-    // Wind: tree crowns sway a few centimetres. Neighbouring vertices move together.
+    // Wind: near crowns sway a few centimetres. Neighbouring vertices move together.
     let mat = v.pm.w & 0xffu;
     let tip = (v.pm.w >> 9u) & 1u;
     if (mat == 14u || mat == 15u) {
         let t = params.prev_right.w;
-        rel += crown_sway(p * r.cell, t);
+        rel += crown_sway(p * r.cell, t) * wind_near(length(rel));
     }
     if (mat == 10u && tip == 1u) {
         // Grass blade tip: bends in the wind, and shrinks back into the ground
@@ -44,7 +44,7 @@ fn vs(v: VIn) -> VOut {
         let w = p * r.cell;
         let height = v.n.w * 32.0 * r.cell;
         // Blades lean with the meadow's wave, a few millimetres.
-        rel += vec3<f32>(GRASS_WIND_DIR.x, 0.0, GRASS_WIND_DIR.y) * grass_wave(w.xz, t) * height * 0.06;
+        rel += vec3<f32>(GRASS_WIND_DIR.x, 0.0, GRASS_WIND_DIR.y) * grass_wave(w.xz, t) * height * 0.06 * wind_near(length(rel));
         // Blades are gone before they are thinner than a pixel (thinner ones would sparkle).
         let px_cm = length(rel) * 2.0 * params.cam_fwd.w / f32(params.height);
         // Taller grass lasts further; all of it is gone by 24 m, where the
@@ -199,8 +199,14 @@ fn frond(p: vec2<f32>, len: f32, y_from: f32, needle: f32, slope: f32, gap: f32)
     if (y0 < y_from || y0 > len) {
         return false;
     }
-    let reach = needle * (1.0 - 0.45 * (y0 - y_from) / (len - y_from)) / sqrt(1.0 + slope * slope);
-    return abs(p.x) < reach && fract(y0 / gap + 0.5 * step(0.0, p.x)) < 0.36;
+    // No two needles alike: each has its own length, and a few are missing.
+    let n = floor(y0 / gap + 0.5 * step(0.0, p.x));
+    let own = fract(sin(n * 12.9898 + 4.1 * step(0.0, p.x)) * 43758.5453);
+    if (own < 0.12) {
+        return false;
+    }
+    let reach = needle * (0.62 + 0.38 * own) * (1.0 - 0.45 * (y0 - y_from) / (len - y_from)) / sqrt(1.0 + slope * slope);
+    return abs(p.x) < reach && fract(y0 / gap + 0.5 * step(0.0, p.x)) < 0.46;
 }
 
 // A pine shoot: a bare twig ending in a brush of long needles that fan
@@ -224,15 +230,17 @@ fn pine_tuft(p: vec2<f32>) -> bool {
 
 // A fir spray: a flat frond of short needles, with a side frond each way.
 fn fir_spray(p: vec2<f32>) -> bool {
-    if (frond(p, 0.92, 0.04, 0.11, 0.6, 0.032)) {
+    // (Close-set needles slanting well forward, and four side fronds of
+    // unequal length: with few, evenly spaced, it read as a fern.)
+    if (frond(p, 0.92, 0.04, 0.085, 1.1, 0.021)) {
         return true;
     }
-    for (var k = 0; k < 2; k++) {
-        let s = select(-1.0, 1.0, k == 1);
-        let q = p - vec2<f32>(0.0, 0.22 + 0.2 * f32(k));
-        let dir = vec2<f32>(s * 0.72, 0.69);
+    for (var k = 0; k < 4; k++) {
+        let s = select(-1.0, 1.0, (k & 1) == 1);
+        let q = p - vec2<f32>(0.0, 0.12 + 0.17 * f32(k));
+        let dir = normalize(vec2<f32>(s * (0.80 - 0.08 * f32(k)), 0.62));
         let local = vec2<f32>(q.x * dir.y - q.y * dir.x, dot(q, dir));
-        if (frond(local, 0.52, 0.03, 0.09, 0.6, 0.032)) {
+        if (frond(local, 0.46 - 0.07 * f32(k), 0.03, 0.07, 1.1, 0.021)) {
             return true;
         }
     }
