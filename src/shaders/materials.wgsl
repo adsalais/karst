@@ -1,0 +1,370 @@
+// -------------------------------------------------------------- shading ---
+
+fn pmod(a: i32, m: i32) -> i32 {
+    return ((a % m) + m) % m;
+}
+
+fn hash_cell(c: vec3<i32>) -> u32 {
+    return pcg(bitcast<u32>(c.x) ^ pcg(bitcast<u32>(c.y) ^ pcg(bitcast<u32>(c.z))));
+}
+
+fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
+    let hc = hash_cell(cell);
+    let r1 = f32(hc & 255u) / 255.0;
+    let r2 = f32((hc >> 8u) & 255u) / 255.0;
+    let w = cell * i32(s);   // world position in cm
+    var c = vec3<f32>(1.0, 0.0, 1.0);
+    switch m {
+        case 1u: { c = vec3<f32>(0.15, 0.31, 0.06); }                                         // grass
+        case 2u: { c = vec3<f32>(0.34, 0.23, 0.14); }                                         // dirt
+        case 3u: {                                                                            // stone, with strata
+            let band = pcg(bitcast<u32>((w.y + (w.x >> 3u) + (w.z >> 4u) + 1000000) / 14));
+            c = vec3<f32>(0.43, 0.42, 0.40) * (0.78 + 0.32 * f32(band & 255u) / 255.0);
+        }
+        case 4u: { c = vec3<f32>(0.19, 0.19, 0.23); }                                         // deepslate
+        case 5u: { c = vec3<f32>(0.76, 0.69, 0.48); }                                         // sand
+        case 6u: { c = vec3<f32>(0.90, 0.92, 0.95); }                                         // snow
+        case 7u: { c = vec3<f32>(0.50, 0.90, 1.00); }                                         // crystal
+        case 8u: { c = vec3<f32>(0.08, 0.08, 0.08); }                                         // bedrock
+        case 9u: {                                                                            // brick + mortar
+            c = vec3<f32>(0.58, 0.22, 0.16);
+            if (s <= 4.0) {
+                let row = (w.y + 1000000) / 8;
+                let off = (row & 1) * 11;
+                if (pmod(w.y, 8) == 0 || pmod(w.x + off, 22) == 0 || pmod(w.z + off, 22) == 0) {
+                    c = vec3<f32>(0.62, 0.60, 0.56);
+                } else {
+                    c *= 0.85 + 0.3 * f32(pcg(bitcast<u32>(row * 7 + (w.x + off + 1000000) / 22 + (w.z + off + 1000000) / 22 * 13)) & 255u) / 255.0;
+                }
+            }
+        }
+        case 10u: { c = mix(vec3<f32>(0.16, 0.36, 0.06), vec3<f32>(0.34, 0.46, 0.10), r2); }  // grass blade
+        case 11u: {                                                                           // flower
+            let k = hash_cell(vec3<i32>(cell.x, 0, cell.z)) % 3u;
+            if (k == 0u) { c = vec3<f32>(0.95, 0.80, 0.15); } else if (k == 1u) { c = vec3<f32>(0.92, 0.92, 0.88); } else { c = vec3<f32>(0.80, 0.30, 0.55); }
+        }
+        case 12u: { c = vec3<f32>(0.50, 0.48, 0.45); }                                        // pebble
+        case 13u: { c = vec3<f32>(0.24, 0.17, 0.11); }                                        // bark
+        case 14u: { c = mix(vec3<f32>(0.10, 0.27, 0.05), vec3<f32>(0.24, 0.36, 0.07), r2); }  // leaves
+        case 15u: { c = mix(vec3<f32>(0.05, 0.17, 0.07), vec3<f32>(0.09, 0.24, 0.09), r2); }  // needles
+        case 16u: { c = vec3<f32>(0.60, 0.56, 0.48); }                                        // stone wall
+        case 17u: { c = vec3<f32>(0.44, 0.29, 0.15); }                                        // planks
+        case 18u: { c = vec3<f32>(0.47, 0.17, 0.11); }                                        // roof tiles
+        case 19u: { c = vec3<f32>(0.08, 0.20, 0.06); }                                        // distant forest
+        case 20u: { c = vec3<f32>(0.30, 0.20, 0.10); }                                        // leaf litter
+        case 21u: { c = vec3<f32>(1.00, 0.80, 0.50); }                                        // lamp
+        default: {}
+    }
+    // Per-cell grain: strong for the voxel look, faint under the smooth mesh.
+    return c * select(0.86 + 0.28 * r1, 0.96 + 0.08 * r1, params.mode == 0u);
+}
+
+fn emission(m: u32) -> vec3<f32> {
+    if (m == 7u) {
+        return vec3<f32>(0.6, 2.8, 4.0) * 3.0;
+    }
+    if (m == 21u) {
+        return LAMP_COLOR * params.lamp.w;
+    }
+    return vec3<f32>(0.0);
+}
+
+// Colour and strength of the main light: the sun by day, the moon at night.
+fn sun_color() -> vec3<f32> {
+    let s = params.sun_dir.y;
+    if (params.misc.y > 0.5) {
+        return vec3<f32>(0.11, 0.15, 0.26) * 0.8 * smoothstep(-0.03, 0.15, s);
+    }
+    let tint = mix(vec3<f32>(1.0, 0.45, 0.2), vec3<f32>(1.0, 0.93, 0.82), smoothstep(0.0, 0.45, s));
+    return tint * 3.2 * smoothstep(-0.03, 0.08, s);
+}
+
+fn hash2(p: vec2<i32>) -> f32 {
+    return f32(pcg(bitcast<u32>(p.x) ^ pcg(bitcast<u32>(p.y))) & 1023u) / 1023.0;
+}
+
+fn vnoise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let c = vec2<i32>(i);
+    return mix(mix(hash2(c), hash2(c + vec2<i32>(1, 0)), u.x), mix(hash2(c + vec2<i32>(0, 1)), hash2(c + vec2<i32>(1, 1)), u.x), u.y);
+}
+
+// Camera position in world cm (x, z). Fine for cloud-sized features.
+fn cam_xz() -> vec2<f32> {
+    let r = params.rings[0];
+    return vec2<f32>(r.origin.xz * (64 * i32(r.cell))) + r.cam.xz * r.cell;
+}
+
+// The cloud layer as a function of world position, drifting with the wind.
+// The sky shows it from below and the ground gets its shadows, so a cloud and
+// its shadow always match.
+fn cloud_density(p: vec2<f32>) -> f32 {
+    let q = p / 90000.0 + vec2<f32>(0.011, 0.004) * params.prev_right.w + vec2<f32>(37.0, 11.0);
+    return vnoise2(q) * 0.5 + vnoise2(q * 2.1) * 0.25 + vnoise2(q * 4.3) * 0.125 + vnoise2(q * 8.9) * 0.0625;
+}
+
+// How much sun gets through the clouds to the point at world (x, z).
+fn cloud_shadow(p: vec2<f32>) -> f32 {
+    let s = params.sun_dir.xyz;
+    let n = cloud_density(p + s.xz / max(s.y, 0.12) * CLOUD_H);
+    return 1.0 - 0.62 * smoothstep(0.46, 0.80, n);
+}
+
+// Sky colour in direction `d`. `detail` adds the sun disc and clouds (camera
+// rays only; lighting rays use the plain gradient, which is smoother).
+fn sky(d: vec3<f32>, detail: bool) -> vec3<f32> {
+    let s = params.sun_dir.xyz;
+    let sun_h = params.misc.z;                       // the real sun's height, even when the moon is the light
+    let day = smoothstep(-0.15, 0.35, sun_h);
+    let sun_c = sun_color();
+    // Deep blue overhead, pale haze at the horizon, warm near a low sun.
+    let up = max(d.y, 0.0);
+    let zenith = vec3<f32>(0.16, 0.36, 0.82);
+    let horizon = mix(vec3<f32>(0.95, 0.62, 0.38), vec3<f32>(0.72, 0.83, 0.98), smoothstep(0.0, 0.5, sun_h));
+    var c = mix(horizon, zenith, pow(up, 0.45));
+    if (d.y < 0.0) {
+        c = mix(horizon, vec3<f32>(0.28, 0.27, 0.25), clamp(-d.y * 5.0, 0.0, 1.0));
+    }
+    c *= mix(0.012, 1.0, day);
+    // Glow around the sun.
+    let sd = max(dot(d, s), 0.0);
+    c += sun_c * (0.10 * pow(sd, 6.0) + 0.25 * pow(sd, 48.0)) * (1.0 - 0.7 * up);
+    if (detail) {
+        if (d.y > 0.015) {
+            // A flat cloud layer: wispy noise, thinning toward the horizon.
+            let n = cloud_density(cam_xz() + d.xz / (d.y + 0.07) * CLOUD_H);
+            let cover = smoothstep(0.50, 0.78, n) * smoothstep(0.015, 0.16, d.y);
+            let lit = mix(vec3<f32>(0.62, 0.66, 0.74), vec3<f32>(1.0, 0.98, 0.95), smoothstep(0.55, 0.85, n)) * mix(0.05, 1.0, day)
+                + sun_c * 0.12 * pow(sd, 4.0);
+            c = mix(c, lit, cover * 0.85);
+        }
+        if (day < 0.6 && d.y > 0.0) {
+            // Stars: a few bright points on a fine grid of directions, hidden by cloud.
+            let h = hash_cell(vec3<i32>(floor(d * 170.0)));
+            if ((h & 1023u) < 3u) {
+                c += vec3<f32>(0.9, 0.95, 1.0) * (0.3 + f32((h >> 10u) & 255u) / 200.0) * (1.0 - day / 0.6)
+                    * (1.0 - smoothstep(0.50, 0.70, cloud_density(cam_xz() + d.xz / (d.y + 0.07) * CLOUD_H)));
+            }
+        }
+        if (sd > 0.99965) {
+            c += select(sun_c * 30.0, vec3<f32>(1.6, 1.7, 1.9), params.misc.y > 0.5);
+        }
+    }
+    return c;
+}
+
+fn cosine_dir(n: vec3<f32>) -> vec3<f32> {
+    let r1 = rand();
+    let r2 = rand();
+    let phi = 2.0 * PI * r1;
+    let r = sqrt(r2);
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9);
+    let tx = normalize(cross(up, n));
+    let ty = cross(n, tx);
+    return normalize(tx * (r * cos(phi)) + ty * (r * sin(phi)) + n * sqrt(1.0 - r2));
+}
+
+fn random_unit() -> vec3<f32> {
+    let z = rand() * 2.0 - 1.0;
+    let a = rand() * 2.0 * PI;
+    let r = sqrt(max(0.0, 1.0 - z * z));
+    return vec3<f32>(r * cos(a), r * sin(a), z);
+}
+
+// Smooth value noise in world space. `base` is an exact integer world
+// position (cm), `local` a small float offset from it, `scale` the feature
+// size in cm (a power of two, so the integer part stays exact).
+fn vnoise(base: vec3<i32>, local: vec3<f32>, scale: i32) -> f32 {
+    let q = local / f32(scale);
+    let fl = floor(q);
+    let f = q - fl;
+    let u = f * f * (3.0 - 2.0 * f);
+    let c = base / scale + vec3<i32>(fl);
+    var acc = 0.0;
+    for (var k = 0u; k < 8u; k++) {
+        let d = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32((k >> 2u) & 1u));
+        let w = mix(vec3<f32>(1.0) - u, u, vec3<f32>(d));
+        acc += w.x * w.y * w.z * f32(hash_cell(c + d) & 1023u) / 1023.0;
+    }
+    return acc;
+}
+
+// Masonry, planks and roof tiles, drawn from the exact world position (1 cm steps).
+// `w` = world cm, `n` = surface normal (picks which two axes run along the face).
+fn built_pattern(m: u32, c_in: vec3<f32>, w: vec3<i32>, n: vec3<f32>) -> vec3<f32> {
+    var c = c_in;
+    let an = abs(n);
+    // u runs along the face horizontally, v upward (or along z for floors).
+    var u = w.x;
+    var v = w.y;
+    if (an.x > an.y && an.x > an.z) { u = w.z; }
+    if (an.y >= an.x && an.y >= an.z) { v = w.z; }
+    if (m == 16u || m == 9u) {
+        // Blocks in staggered courses, with mortar lines.
+        let bw = select(22, 44, m == 16u);
+        let bh = select(8, 22, m == 16u);
+        let row = (v + 1000000) / bh;
+        let uu = u + (row & 1) * (bw / 2);
+        if (pmod(v, bh) < 2 || pmod(uu, bw) < 2) {
+            return vec3<f32>(0.40, 0.38, 0.35);
+        }
+        let id = pcg(bitcast<u32>(row * 131 + (uu + 1000000) / bw));
+        return c * (0.80 + 0.35 * f32(id & 255u) / 255.0);
+    }
+    if (m == 17u) {
+        // Planks 18 cm wide.
+        let id = pcg(bitcast<u32>((u + 1000000) / 18));
+        if (pmod(u, 18) < 1) {
+            return c * 0.45;
+        }
+        return c * (0.80 + 0.35 * f32(id & 255u) / 255.0);
+    }
+    if (m == 18u) {
+        // Tile courses down the slope, staggered.
+        let row = (w.y + 1000000) / 14;
+        let uu = w.x + (row & 1) * 11;
+        let id = pcg(bitcast<u32>(row * 57 + (uu + 1000000) / 22));
+        c *= 0.78 + 0.40 * f32(id & 255u) / 255.0;
+        if (pmod(w.y, 14) < 2 || pmod(uu, 22) < 1) {
+            c *= 0.55;
+        }
+    }
+    return c;
+}
+
+// Surface colour for the smooth mesh: the material's base colour with soft
+// multi-scale variation instead of per-voxel squares.
+fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) -> vec3<f32> {
+    let r = params.rings[ring];
+    let s = i32(r.cell);
+    let base = r.origin * (64 * s);          // exact: ring origin in world cm
+    let local = pos * r.cell;                // cm from the ring origin
+    let cell = r.origin * 64 + vec3<i32>(floor(pos));
+    var c = albedo(m, cell, r.cell);
+    let fade = clamp(1.0 - dist_cm / 3000.0, 0.0, 1.0);
+    if (m == 9u || (m >= 16u && m <= 18u)) {
+        if (dist_cm < 6000.0) {
+            c = mix(c, built_pattern(m, c, base + vec3<i32>(floor(local)), n), clamp(2.0 - dist_cm / 3000.0, 0.0, 1.0));
+        }
+        return c * (1.0 + (vnoise(base, local, 32) - 0.5) * 0.25);
+    }
+    // Fine grain fades out with distance so far terrain doesn't shimmer.
+    let fine = vnoise(base, local, 8) - 0.5;
+    let mid = vnoise(base, local, 64) - 0.5;
+    let big = vnoise(base, local, 512) - 0.5;
+    if (m == 1u) {
+        // Grass: drift between a lush and a dry green.
+        c = mix(c, vec3<f32>(0.30, 0.36, 0.08), clamp(0.35 + big * 1.6 + mid * 0.8, 0.0, 1.0) * 0.6);
+    } else if (m == 3u || m == 4u) {
+        // Rock: smooth layered bands, dark cracks, lichen in broad patches.
+        if (m == 3u) {
+            c = vec3<f32>(0.44, 0.43, 0.41) * (0.74 + 0.40 * vnoise(base, local * vec3<f32>(0.25, 3.0, 0.25), 32));
+        }
+        // A few thin cracks: where two noise fields cross their mid level together.
+        let crease = (1.0 - abs(vnoise(base, local, 64) * 2.0 - 1.0)) * smoothstep(0.45, 0.6, vnoise(base, local, 128));
+        c *= 1.0 - 0.45 * smoothstep(0.95, 0.995, crease) * clamp(1.5 - dist_cm / 4000.0, 0.0, 1.0);
+        c = mix(c, c * vec3<f32>(0.78, 0.88, 0.62), smoothstep(0.1, 0.5, big * 2.0 + mid));
+    } else if (m == 20u) {
+        // Fallen leaves: ochre, rust and brown flecks over dark soil.
+        let h = hash_cell((base + vec3<i32>(floor(local))) / 5);
+        let k = f32(h & 255u) / 255.0;
+        if ((h >> 8u & 3u) != 0u) {
+            c = mix(vec3<f32>(0.46, 0.25, 0.07), vec3<f32>(0.30, 0.14, 0.06), k);
+            if ((h >> 10u & 7u) == 0u) { c = vec3<f32>(0.55, 0.42, 0.10); }
+        }
+        c = mix(vec3<f32>(0.33, 0.21, 0.10), c, fade);
+    } else if (m == 13u) {
+        // Bark: vertical streaks.
+        c *= 0.75 + 0.5 * vnoise(base, local * vec3<f32>(1.0, 0.12, 1.0), 4);
+    }
+    return c * (1.0 + fine * 0.45 * fade + mid * 0.30 + big * 0.20);
+}
+
+// Small-scale surface relief for lighting: tilts the normal by the slope of a
+// noise field, so flat triangles catch the light like rough ground or foliage.
+fn bumped(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) -> vec3<f32> {
+    var k = 0.0;
+    var scale = 16;
+    switch m {
+        case 1u, 19u: { k = 0.65; scale = 4; }      // grass
+        case 2u, 5u: { k = 0.5; }                   // dirt, sand
+        case 3u, 4u, 12u: { k = 0.5; scale = 16; }  // rock
+        case 20u: { k = 0.7; scale = 4; }           // leaf litter
+        case 14u, 15u: { k = 1.1; scale = 16; }     // foliage
+        case 13u: { k = 0.7; scale = 4; }           // bark
+        case 18u: { k = 0.35; scale = 8; }          // roof
+        case 16u, 9u: { k = 0.45; scale = 4; }      // masonry
+        case 17u: { k = 0.3; scale = 4; }           // planks
+        case 6u: { k = 0.25; scale = 8; }           // snow
+        default: {}
+    }
+    k *= clamp(1.0 - dist_cm / 4000.0, 0.0, 1.0);
+    if (k <= 0.0) {
+        return n;
+    }
+    let r = params.rings[ring];
+    let base = r.origin * (64 * i32(r.cell));
+    let local = pos * r.cell;
+    var g = vec3<f32>(0.0);
+    // Rock gets creased relief (sharp ridges and cracks); everything else rounded.
+    let creased = m == 3u || m == 4u || m == 12u;
+    // Two sizes of relief: fine grain and broader lumps.
+    for (var o = 0; o < 2; o++) {
+        let sc = scale << u32(o * 2);
+        let e = f32(sc) * 0.35;
+        var v = vec4<f32>(
+            vnoise(base, local, sc),
+            vnoise(base, local + vec3<f32>(e, 0.0, 0.0), sc),
+            vnoise(base, local + vec3<f32>(0.0, e, 0.0), sc),
+            vnoise(base, local + vec3<f32>(0.0, 0.0, e), sc));
+        if (creased) {
+            v = vec4<f32>(1.0) - abs(v * 2.0 - 1.0);
+        }
+        g += (v.yzw - vec3<f32>(v.x)) * (3.0 * k * select(1.0, 0.7, o == 1));
+    }
+    // Only the part of the slope that lies in the surface tilts the normal.
+    return normalize(n - (g - n * dot(g, n)));
+}
+
+// Grass with depth: the mesh surface is treated as the top of a 7 cm layer of
+// procedural blades. The view ray is marched down through that layer until it
+// meets a blade (a thin cone on a 1.6 cm grid) or the soil, so you see blades
+// in front of blades, dark gaps between them and bright tips, and it all
+// shifts correctly as you move (parallax). The wind bends the tips.
+// Returns a colour factor for the grass at this pixel.
+fn grass_blades(wbase: vec3<i32>, wlocal: vec3<f32>, n: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
+    let H = 7.0;
+    let C = 1.6;
+    let down = max(-dot(n, rd), 0.06);
+    let ds = min(0.5 * C / max(length(rd.xz), 0.05), H / 10.0 / down);
+    let t = params.prev_right.w;
+    var s = ds * 0.5;
+    for (var k = 0; k < 24; k++) {
+        let h = H - down * s;
+        if (h <= 0.0) {
+            break;
+        }
+        let p = wlocal + rd * s;
+        let f = h / H;
+        // The same slow wave as the real blades.
+        let wind = GRASS_WIND_DIR * grass_wave(p.xz, t) * f * f * 0.45;
+        let q = (p.xz - wind) / C;
+        let ci = (wbase.xz * 5) / 8 + vec2<i32>(floor(q));
+        let hh = pcg(bitcast<u32>(ci.x) ^ pcg(bitcast<u32>(ci.y) + 77u));
+        if ((hh & 15u) < 13u) {
+            let hb = H * (0.40 + 0.60 * f32((hh >> 4u) & 255u) / 255.0);
+            if (h < hb) {
+                let c = vec2<f32>(0.3 + 0.4 * f32((hh >> 12u) & 255u) / 255.0, 0.3 + 0.4 * f32((hh >> 20u) & 255u) / 255.0);
+                if (length(q - floor(q) - c) < 0.42 * (1.0 - h / hb) + 0.06) {
+                    // Dark at the root, light and slightly yellow at the tip.
+                    let tone = mix(vec3<f32>(0.36, 0.52, 0.26), vec3<f32>(1.38, 1.30, 0.85), f * f);
+                    return tone * (0.80 + 0.40 * f32((hh >> 8u) & 15u) / 15.0);
+                }
+            }
+        }
+        s += ds;
+    }
+    return vec3<f32>(0.34, 0.36, 0.26); // soil and shadow between the blades
+}

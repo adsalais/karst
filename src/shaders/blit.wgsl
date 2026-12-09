@@ -1,0 +1,150 @@
+// Shows the final image: tonemap, anti-alias edges, vignette, crosshair.
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> accum: array<vec4<f32>>;
+
+// 3x5 pixel font: digits, A-Z, ". : space / -". 15 bits per glyph, top row first.
+const FONT: array<u32, 41> = array<u32, 41>(31599u, 11415u, 29671u, 29647u, 23497u, 31183u, 31215u, 29257u, 31727u, 31695u, 11245u, 27566u, 14627u, 27502u, 31143u, 31140u, 14699u, 23533u, 29847u, 4714u, 23469u, 18727u, 24557u, 27501u, 11114u, 27556u, 11123u, 27565u, 14478u, 29842u, 23407u, 23402u, 23549u, 23213u, 23186u, 29351u, 2u, 1040u, 0u, 4772u, 448u);
+
+// The readout in the top-left corner: 8 lines of 20 characters, stored after
+// the image in the work buffer. Returns 1 on a glyph pixel, 0 on the panel
+// behind it, -1 outside.
+fn overlay(x: u32, y: u32) -> f32 {
+    let at = 3u * params.width * params.height;
+    let first = accum[at];
+    if (first.x < 0.0) {
+        return -1.0;
+    }
+    let sc = max(params.height / 360u, 1u);
+    let m = 6u * sc;
+    if (x < m || y < m) {
+        return -1.0;
+    }
+    let col = (x - m) / (4u * sc);
+    let row = (y - m) / (7u * sc);
+    if (col >= 20u || row >= 8u) {
+        return -1.0;
+    }
+    let k = row * 20u + col;
+    let code = u32(accum[at + k / 4u][k % 4u]);
+    let gx = ((x - m) % (4u * sc)) / sc;
+    let gy = ((y - m) % (7u * sc)) / sc;
+    if (gx < 3u && gy < 5u && code < 41u && ((FONT[code] >> (14u - (gy * 3u + gx))) & 1u) == 1u) {
+        return 1.0;
+    }
+    return 0.0;
+}
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn aces(x: vec3<f32>) -> vec3<f32> {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Tonemapped colour of one pixel. The image is the third section of the
+// lighting pass's work buffer.
+fn px(p: vec2<i32>) -> vec3<f32> {
+    let q = clamp(p, vec2<i32>(0), vec2<i32>(i32(params.width) - 1, i32(params.height) - 1));
+    let a = accum[2u * params.width * params.height + u32(q.y) * params.width + u32(q.x)];
+    return aces(a.rgb / max(a.w, 1.0) * params.exposure);
+}
+
+// Bilinear sample at a fractional pixel position.
+fn tex(p: vec2<f32>) -> vec3<f32> {
+    let b = floor(p - 0.5);
+    let f = p - 0.5 - b;
+    let i = vec2<i32>(b);
+    return mix(mix(px(i), px(i + vec2<i32>(1, 0)), f.x), mix(px(i + vec2<i32>(0, 1)), px(i + vec2<i32>(1, 1)), f.x), f.y);
+}
+
+// Linear (not tonemapped) colour of one pixel.
+fn raw(p: vec2<i32>) -> vec3<f32> {
+    let q = clamp(p, vec2<i32>(0), vec2<i32>(i32(params.width) - 1, i32(params.height) - 1));
+    let a = accum[2u * params.width * params.height + u32(q.y) * params.width + u32(q.x)];
+    return a.rgb / max(a.w, 1.0) * params.exposure;
+}
+
+// Bloom: the blurred glow of very bright light, computed at quarter resolution
+// by the lighting shader and stored after the readout text. Sampled smoothly.
+fn bloom_px(q: vec2<i32>) -> vec3<f32> {
+    let bd = vec2<i32>(i32((params.width + 3u) / 4u), i32((params.height + 3u) / 4u));
+    let c = clamp(q, vec2<i32>(0), bd - 1);
+    return accum[3u * params.width * params.height + 40u + u32(c.y * bd.x + c.x)].rgb;
+}
+
+fn bloom(fc: vec2<f32>) -> vec3<f32> {
+    let p = fc / 4.0 - 0.5;
+    let b = floor(p);
+    let f = p - b;
+    let i = vec2<i32>(b);
+    return mix(mix(bloom_px(i), bloom_px(i + vec2<i32>(1, 0)), f.x), mix(bloom_px(i + vec2<i32>(0, 1)), bloom_px(i + vec2<i32>(1, 1)), f.x), f.y);
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+// FXAA: find the direction of a contrast edge and blur along it.
+fn fxaa(fc: vec2<f32>) -> vec3<f32> {
+    let i = vec2<i32>(fc);
+    let m = px(i);
+    let lnw = luma(px(i + vec2<i32>(-1, -1)));
+    let lne = luma(px(i + vec2<i32>(1, -1)));
+    let lsw = luma(px(i + vec2<i32>(-1, 1)));
+    let lse = luma(px(i + vec2<i32>(1, 1)));
+    let lm = luma(m);
+    let lmin = min(lm, min(min(lnw, lne), min(lsw, lse)));
+    let lmax = max(lm, max(max(lnw, lne), max(lsw, lse)));
+    if (lmax - lmin < max(0.03, lmax * 0.125)) {
+        return m;
+    }
+    var dir = vec2<f32>(-((lnw + lne) - (lsw + lse)), (lnw + lsw) - (lne + lse));
+    let reduce = max((lnw + lne + lsw + lse) * 0.03125, 1.0 / 128.0);
+    dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), vec2<f32>(-8.0), vec2<f32>(8.0));
+    let a = 0.5 * (tex(fc + dir * (1.0 / 3.0 - 0.5)) + tex(fc + dir * (2.0 / 3.0 - 0.5)));
+    let b = a * 0.5 + 0.25 * (tex(fc - dir * 0.5) + tex(fc + dir * 0.5));
+    let lb = luma(b);
+    if (lb < lmin || lb > lmax) {
+        return a;
+    }
+    return b;
+}
+
+@fragment
+fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
+    let x = min(u32(fc.x), params.width - 1u);
+    let y = min(u32(fc.y), params.height - 1u);
+    // A still image is already anti-aliased by averaging jittered frames.
+    var c: vec3<f32>;
+    if (params.samples < 12u) {
+        c = fxaa(fc.xy);
+    } else {
+        c = px(vec2<i32>(i32(x), i32(y)));
+    }
+    let glow = bloom(fc.xy);
+    c = c + glow / (vec3<f32>(1.0) + glow) * 0.75 * (vec3<f32>(1.0) - c);
+    // Gentle darkening toward the corners.
+    let uv = fc.xy / vec2<f32>(f32(params.width), f32(params.height)) - 0.5;
+    c *= 1.0 - 0.45 * dot(uv, uv);
+    if ((params.gamma_correct & 1u) != 0u) {
+        c = pow(c, vec3<f32>(1.0 / 2.2));
+    }
+    // Tiny noise hides colour banding in the sky.
+    let h = (x * 1973u + y * 9277u + params.frame * 26699u) | 1u;
+    c += (f32((h * (h * h * 15731u + 789221u) + 1376312589u) & 1023u) / 1023.0 - 0.5) / 255.0;
+    let dx = abs(i32(x) - i32(params.width / 2u));
+    let dy = abs(i32(y) - i32(params.height / 2u));
+    // Crosshair (not in saved images).
+    if ((params.gamma_correct & 2u) == 0u && ((dx < 1 && dy > 2 && dy < 9) || (dy < 1 && dx > 2 && dx < 9))) {
+        c = vec3<f32>(1.0) - c;
+    }
+    let ov = overlay(x, y);
+    if (ov >= 0.0) {
+        c = mix(c * 0.3, vec3<f32>(1.0, 0.95, 0.8), ov);
+    }
+    return vec4<f32>(c, 1.0);
+}

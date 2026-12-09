@@ -1,0 +1,929 @@
+//! Streaming clipmap.
+//!
+//! The world is infinite; only a set of nested cubes ("rings") around the
+//! camera is ever resident. Ring `l` is `r` chunks wide with cells of 4^l cm,
+//! so every ring costs about the same memory and total memory depends on view
+//! distance, not world size.
+//!
+//! * Each ring is a toroidal grid of chunk slots: moving the camera only
+//!   generates the slab of chunks that entered the window.
+//! * Chunks are generated on worker threads, nearest and coarsest first.
+//!   Until a chunk arrives, the tracer falls back to the next coarser ring.
+//! * Chunk data lives in GPU pools (tree nodes, materials, mesh vertices, mesh
+//!   indices). A finished chunk is written straight into free ranges: uploads
+//!   are a few KB per chunk.
+//! * For drawing, a coarse chunk is replaced by its 64 finer chunks only once
+//!   all of them are ready, so there is never a hole while loading.
+
+use crate::chunk::{self, ChunkData, Node, Op, LEAF_FLAG};
+use crate::edits::OpLog;
+use crate::gpu::{Draw, Renderer, RingU};
+use crate::terrain::{self as t, CHUNK};
+use glam::{DVec3, IVec3, Vec3};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering as Atomic};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+pub const EMPTY: u32 = 0xFFFF_FFFF;
+pub const NOT_LOADED: u32 = 0xFFFF_FFFE;
+pub const MAX_RINGS: usize = 8;
+
+// ------------------------------------------------------------ allocator ---
+
+/// Best-fit range allocator over a GPU pool. Free ranges are indexed by
+/// offset (to merge neighbours) and by length (to find a fit without scanning).
+struct RangeAlloc {
+    free: BTreeMap<u32, u32>,     // offset -> length
+    by_len: BTreeSet<(u32, u32)>, // (length, offset)
+    cap: u32,
+    used: u32,
+    quantum: u32,
+}
+
+impl RangeAlloc {
+    fn new(cap: u32, quantum: u32) -> Self {
+        let mut a = RangeAlloc { free: BTreeMap::new(), by_len: BTreeSet::new(), cap, used: 0, quantum };
+        a.add_free(0, cap);
+        a
+    }
+    fn add_free(&mut self, off: u32, len: u32) {
+        if len > 0 {
+            self.free.insert(off, len);
+            self.by_len.insert((len, off));
+        }
+    }
+    fn take_free(&mut self, off: u32, len: u32) {
+        self.free.remove(&off);
+        self.by_len.remove(&(len, off));
+    }
+    fn alloc(&mut self, len: u32) -> Option<(u32, u32)> {
+        let len = len.div_ceil(self.quantum) * self.quantum;
+        let &(flen, off) = self.by_len.range((len, 0)..).next()?;
+        self.take_free(off, flen);
+        self.add_free(off + len, flen - len);
+        self.used += len;
+        Some((off, len))
+    }
+    fn release(&mut self, (mut off, mut len): (u32, u32)) {
+        self.used -= len;
+        if let Some((&noff, &nlen)) = self.free.range(off + len..).next()
+            && noff == off + len
+        {
+            self.take_free(noff, nlen);
+            len += nlen;
+        }
+        if let Some((&poff, &plen)) = self.free.range(..off).next_back()
+            && poff + plen == off
+        {
+            self.take_free(poff, plen);
+            off = poff;
+            len += plen;
+        }
+        self.add_free(off, len);
+    }
+    fn grow(&mut self, new_cap: u32) {
+        let add = (self.cap, new_cap - self.cap);
+        self.cap = new_cap;
+        self.used += add.1;
+        self.release(add);
+    }
+}
+
+// ----------------------------------------------------------------- jobs ---
+
+/// Generate some chunks of one column (they share the column's height tile).
+struct Job {
+    key: f32, // lower = sooner
+    ring: u32,
+    level: u32,
+    mesh: bool,
+    /// Also scatter real grass blades (only near the camera).
+    detail: bool,
+    cx: i32,
+    cz: i32,
+    items: Vec<(i32, u32)>, // (cy, slot version)
+}
+
+impl PartialEq for Job {
+    fn eq(&self, o: &Self) -> bool {
+        self.key == o.key
+    }
+}
+impl Eq for Job {}
+impl PartialOrd for Job {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Job {
+    fn cmp(&self, o: &Self) -> Ordering {
+        o.key.total_cmp(&self.key) // reversed: BinaryHeap pops the smallest key
+    }
+}
+
+struct JobResult {
+    ring: u32,
+    cx: i32,
+    cz: i32,
+    /// Generation crashed: these chunks stay "not loaded" (the coarser ring shows instead).
+    failed: bool,
+    chunks: Vec<(i32, u32, Option<ChunkData>)>,
+}
+
+struct Shared {
+    queue: Mutex<BinaryHeap<Job>>,
+    cv: Condvar,
+    stop: AtomicBool,
+}
+
+fn worker(shared: Arc<Shared>, ops: Arc<RwLock<OpLog>>, tx: Sender<JobResult>) {
+    loop {
+        let job = {
+            let mut q = shared.queue.lock().unwrap();
+            loop {
+                if shared.stop.load(Atomic::Relaxed) {
+                    return;
+                }
+                if let Some(j) = q.pop() {
+                    break j;
+                }
+                q = shared.cv.wait(q).unwrap();
+            }
+        };
+        // A bug in generation must not kill the thread: the main thread
+        // counts on one answer per job.
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let s = t::cell_size(job.level);
+            // Edits that can touch this column (any height).
+            let lo = IVec3::new((job.cx * CHUNK - 1) * s, i32::MIN / 2, (job.cz * CHUNK - 1) * s);
+            let hi = IVec3::new((job.cx * CHUNK + CHUNK + 1) * s, i32::MAX / 2, (job.cz * CHUNK + CHUNK + 1) * s);
+            let my_ops = ops.read().unwrap().query(lo, hi);
+            let tile = t::column_tile(job.level, job.cx, job.cz);
+            job.items
+                .iter()
+                .map(|&(cy, ver)| (cy, ver, chunk::chunk_gen(job.level, IVec3::new(job.cx, cy, job.cz), &tile, &my_ops, job.mesh, job.detail)))
+                .collect::<Vec<_>>()
+        }));
+        let failed = made.is_err();
+        if failed {
+            eprintln!("generating column ({}, {}) at level {} failed; it stays at coarser detail", job.cx, job.cz, job.level);
+        }
+        let chunks = made.unwrap_or_else(|_| job.items.iter().map(|&(cy, ver)| (cy, ver, None)).collect());
+        if tx.send(JobResult { ring: job.ring, cx: job.cx, cz: job.cz, failed, chunks }).is_err() {
+            return;
+        }
+    }
+}
+
+/// What the camera sees: position (cm), axes, and the tangents of half the
+/// field of view.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub pos: DVec3,
+    pub fwd: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub tan_x: f32,
+    pub tan_y: f32,
+}
+
+// ------------------------------------------------------------- streamer ---
+
+#[derive(Clone)]
+struct Slot {
+    coord: IVec3,
+    ver: u32,
+    nodes: Option<(u32, u32)>,
+    mats: Option<(u32, u32)>,
+    verts: Option<(u32, u32)>,
+    idx: Option<(u32, u32)>,
+    idx_count: u32,
+    /// Drawn with a fade-out toward the camera, because the finer ring covers it there.
+    fade: bool,
+}
+
+type Columns = HashMap<(i32, i32), Vec<(i32, u32)>>;
+
+pub struct Streamer {
+    pub num_rings: usize,
+    pub r: i32,
+    /// LOD level of ring 0 (cell size 4^base cm).
+    pub base: u32,
+    /// Build smooth meshes as well as voxel trees.
+    pub mesh: bool,
+    origins: Vec<IVec3>,
+    inited: bool,
+    cam: DVec3,
+    slots: Vec<Slot>,
+    /// Per slot: pool pointer of the chunk's tree, or EMPTY / NOT_LOADED.
+    /// Only ever changed through `set_grid`, which keeps the counters below right.
+    grid: Vec<u32>,
+    /// One bit per 4x4x4 chunk group: does it hold anything a ray could hit?
+    supers: Vec<u32>,
+    /// Per group: how many of its 64 chunks are not EMPTY / are NOT_LOADED.
+    occupied: Vec<u8>,
+    not_loaded: Vec<u8>,
+    /// Slots whose grid word has to be sent to the GPU, per ring.
+    dirty: Vec<Vec<u32>>,
+    /// Rings whose whole grid has to be sent (after a window shift).
+    full: Vec<bool>,
+    supers_dirty: bool,
+    /// Coarse chunks whose fade flag may have changed: (ring, chunk).
+    fade_check: Vec<(usize, IVec3)>,
+    /// Rings whose every fade flag has to be looked at again.
+    fade_rescan: Vec<bool>,
+    nodes: RangeAlloc,
+    mats: RangeAlloc,
+    verts: RangeAlloc,
+    idx: RangeAlloc,
+    shared: Arc<Shared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    rx: Receiver<JobResult>,
+    pub ops: Arc<RwLock<OpLog>>,
+    /// Jobs queued or running whose results have not been applied yet.
+    pub outstanding: usize,
+    /// Columns of the finest ring that carry real grass blades (those near the camera).
+    detail_cols: HashSet<(i32, i32)>,
+    detail_centre: Option<(i32, i32)>,
+    pub loaded_chunks: usize,
+    /// Triangles currently resident in the mesh pools.
+    pub triangles: u64,
+    oom_warned: bool,
+}
+
+impl Drop for Streamer {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Atomic::Relaxed);
+        self.shared.queue.lock().unwrap().clear();
+        self.shared.cv.notify_all();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+impl Streamer {
+    pub fn new(num_rings: usize, r: i32, base: u32, mesh: bool, gpu: &Renderer) -> Self {
+        assert!((1..=MAX_RINGS).contains(&num_rings));
+        assert!(r == 16 || r == 32 || r == 64, "ring size must be 16, 32 or 64 chunks");
+        let n = num_rings * (r * r * r) as usize;
+        let groups = num_rings * ((r / 4) * (r / 4) * (r / 4)) as usize;
+        let shared = Arc::new(Shared { queue: Mutex::new(BinaryHeap::new()), cv: Condvar::new(), stop: AtomicBool::new(false) });
+        let ops = Arc::new(RwLock::new(OpLog::default()));
+        let (tx, rx) = channel();
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).max(2);
+        let workers = (0..threads)
+            .map(|_| {
+                let (s, o, t) = (shared.clone(), ops.clone(), tx.clone());
+                std::thread::spawn(move || worker(s, o, t))
+            })
+            .collect();
+        Streamer {
+            num_rings,
+            r,
+            base,
+            mesh,
+            origins: vec![IVec3::ZERO; num_rings],
+            inited: false,
+            cam: DVec3::ZERO,
+            slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, fade: false }; n],
+            // Everything starts "not loaded".
+            grid: vec![NOT_LOADED; n],
+            supers: vec![!0; Self::supers_words(num_rings, r)],
+            occupied: vec![64; groups],
+            not_loaded: vec![64; groups],
+            dirty: vec![Vec::new(); num_rings],
+            full: vec![true; num_rings],
+            supers_dirty: true,
+            fade_check: Vec::new(),
+            fade_rescan: vec![false; num_rings],
+            nodes: RangeAlloc::new(gpu.nodes_cap(), 16),
+            mats: RangeAlloc::new(gpu.mats_cap(), 64),
+            verts: RangeAlloc::new(gpu.verts_cap(), 64),
+            idx: RangeAlloc::new(gpu.idx_cap(), 128),
+            shared,
+            workers,
+            rx,
+            ops,
+            outstanding: 0,
+            detail_cols: Default::default(),
+            detail_centre: None,
+            loaded_chunks: 0,
+            triangles: 0,
+            oom_warned: false,
+        }
+    }
+
+    pub fn grid_words(num_rings: usize, r: i32) -> usize {
+        num_rings * (r * r * r) as usize
+    }
+    pub fn supers_words(num_rings: usize, r: i32) -> usize {
+        let r4 = (r / 4) as usize;
+        num_rings * (r4 * r4 * r4) / 32
+    }
+
+    /// Cell size of a ring in cm.
+    pub fn cell(&self, ring: usize) -> i32 {
+        t::cell_size(self.base + ring as u32)
+    }
+
+    fn per_ring(&self) -> usize {
+        (self.r * self.r * self.r) as usize
+    }
+
+    fn slot_index(&self, ring: usize, c: IVec3) -> usize {
+        let m = self.r - 1;
+        let r = self.r as usize;
+        ring * r * r * r + (c.x & m) as usize + r * ((c.z & m) as usize + r * (c.y & m) as usize)
+    }
+
+    /// The 4x4x4 chunk group a chunk belongs to (index into the per-group arrays).
+    fn group_index(&self, ring: usize, c: IVec3) -> usize {
+        let r4 = self.r / 4;
+        let sc: IVec3 = (c >> 2i32) & IVec3::splat(r4 - 1);
+        ring * (r4 * r4 * r4) as usize + (sc.x + r4 * (sc.z + r4 * sc.y)) as usize
+    }
+
+    fn in_window(&self, ring: usize, c: IVec3) -> bool {
+        let o = self.origins[ring];
+        c.cmpge(o).all() && c.cmplt(o + IVec3::splat(self.r)).all()
+    }
+
+    /// Is this result (or queued request) still the one the slot is waiting for?
+    fn current(&self, ring: usize, c: IVec3, ver: u32) -> bool {
+        let slot = &self.slots[self.slot_index(ring, c)];
+        slot.coord == c && slot.ver == ver && self.in_window(ring, c)
+    }
+
+    /// Change a slot's grid word. Returns true if its group became, or stopped
+    /// being, completely loaded.
+    fn set_grid(&mut self, i: usize, v: u32) -> bool {
+        let old = self.grid[i];
+        if old == v {
+            return false;
+        }
+        self.grid[i] = v;
+        let ring = i / self.per_ring();
+        let g = self.group_index(ring, self.slots[i].coord);
+        if !self.full[ring] {
+            self.dirty[ring].push(i as u32);
+        }
+        if (old == EMPTY) != (v == EMPTY) {
+            if v == EMPTY { self.occupied[g] -= 1 } else { self.occupied[g] += 1 }
+            let bit = g; // groups and mask bits are numbered alike
+            let want = self.occupied[g] > 0;
+            if (self.supers[bit >> 5] >> (bit & 31)) & 1 != want as u32 {
+                self.supers[bit >> 5] ^= 1 << (bit & 31);
+                self.supers_dirty = true;
+            }
+        }
+        if (old == NOT_LOADED) != (v == NOT_LOADED) {
+            let before = self.not_loaded[g] == 0;
+            if v == NOT_LOADED { self.not_loaded[g] += 1 } else { self.not_loaded[g] -= 1 }
+            return before != (self.not_loaded[g] == 0);
+        }
+        false
+    }
+
+    fn free_slot(&mut self, i: usize) {
+        if let Some(a) = self.slots[i].nodes.take() {
+            self.nodes.release(a);
+            self.loaded_chunks -= 1;
+        }
+        if let Some(a) = self.slots[i].mats.take() {
+            self.mats.release(a);
+        }
+        if let Some(a) = self.slots[i].verts.take() {
+            self.verts.release(a);
+        }
+        if let Some(a) = self.slots[i].idx.take() {
+            self.idx.release(a);
+            self.triangles -= self.slots[i].idx_count as u64 / 3;
+        }
+        self.slots[i].idx_count = 0;
+    }
+
+    /// How soon a column should be generated: its distance from the camera in chunks.
+    fn priority(&self, ring: usize, cx: i32, cz: i32) -> f32 {
+        let size = (CHUNK * self.cell(ring)) as f64;
+        let dx = (cx as f64 + 0.5) * size - self.cam.x;
+        let dz = (cz as f64 + 0.5) * size - self.cam.z;
+        ((dx * dx + dz * dz).sqrt() / size) as f32
+    }
+
+    fn enqueue(&mut self, ring: usize, cols: Columns, urgent: bool) {
+        if cols.is_empty() {
+            return;
+        }
+        let shared = self.shared.clone();
+        let mut q = shared.queue.lock().unwrap();
+        for ((cx, cz), items) in cols {
+            let key = if urgent { -1.0 + ring as f32 * 0.01 } else { self.priority(ring, cx, cz) };
+            let detail = ring == 0 && self.detail_cols.contains(&(cx, cz));
+            q.push(Job { key, ring: ring as u32, level: self.base + ring as u32, mesh: self.mesh, detail, cx, cz, items });
+            self.outstanding += 1;
+        }
+        drop(q);
+        shared.cv.notify_all();
+    }
+
+    /// Drop queued work nobody is waiting for any more (the window moved on,
+    /// or a newer request replaced it) and re-sort the rest by distance from
+    /// where the camera is now. Without this, flying fast leaves the workers
+    /// busy with chunks that are thrown away while the ones in view wait.
+    fn prune_queue(&mut self) {
+        let shared = self.shared.clone();
+        let mut q = shared.queue.lock().unwrap();
+        let jobs = std::mem::take(&mut *q).into_vec();
+        for mut job in jobs {
+            let ring = job.ring as usize;
+            job.items.retain(|&(cy, ver)| self.current(ring, IVec3::new(job.cx, cy, job.cz), ver));
+            if job.items.is_empty() {
+                self.outstanding -= 1;
+                continue;
+            }
+            if job.key >= 0.0 {
+                job.key = self.priority(ring, job.cx, job.cz);
+            }
+            job.detail = ring == 0 && self.detail_cols.contains(&(job.cx, job.cz));
+            q.push(job);
+        }
+    }
+
+    /// Move a ring's window: slots that left are freed, slots that entered are queued.
+    fn shift(&mut self, ring: usize, origin: IVec3) {
+        self.origins[ring] = origin;
+        let mut cols = Columns::new();
+        for y in 0..self.r {
+            for z in 0..self.r {
+                for x in 0..self.r {
+                    let c = origin + IVec3::new(x, y, z);
+                    let i = self.slot_index(ring, c);
+                    if self.slots[i].coord == c {
+                        continue;
+                    }
+                    self.free_slot(i);
+                    self.slots[i].coord = c;
+                    self.slots[i].ver = self.slots[i].ver.wrapping_add(1);
+                    if c.y < 0 {
+                        self.set_grid(i, EMPTY); // below the world floor
+                    } else {
+                        self.set_grid(i, NOT_LOADED);
+                        cols.entry((c.x, c.z)).or_default().push((c.y, self.slots[i].ver));
+                    }
+                }
+            }
+        }
+        // Most of the ring changed: send its grid whole, and look at every
+        // fade flag that depends on this window again.
+        self.full[ring] = true;
+        self.dirty[ring].clear();
+        if ring + 1 < self.num_rings {
+            self.fade_rescan[ring + 1] = true;
+        }
+        self.enqueue(ring, cols, false);
+    }
+
+    /// Recentre the rings on the camera (position in cm).
+    pub fn set_camera(&mut self, cam: DVec3) {
+        self.cam = cam;
+        let mut moved = false;
+        for ring in 0..self.num_rings {
+            let size = (CHUNK * self.cell(ring)) as f64;
+            let cc = (cam / size).floor().as_ivec3();
+            let centre = self.origins[ring] + IVec3::splat(self.r / 2);
+            // Windows move in steps of 4 chunks, with hysteresis, so the
+            // coarse occupancy mask stays aligned and nothing thrashes.
+            if !self.inited || (cc - centre).abs().max_element() > 2 {
+                let origin = (cc - IVec3::splat(self.r / 2) + IVec3::splat(2)).div_euclid(IVec3::splat(4)) * 4;
+                if !self.inited || origin != self.origins[ring] {
+                    self.shift(ring, origin);
+                    moved = true;
+                }
+            }
+        }
+        self.inited = true;
+        if self.update_detail() || moved {
+            self.prune_queue();
+        }
+    }
+
+    /// Real grass blades are only worth their memory within a few metres, so
+    /// only the columns of the finest ring nearest the camera carry them.
+    /// Blades have zero height at that distance, so this never shows.
+    /// Returns true if any column was queued again.
+    fn update_detail(&mut self) -> bool {
+        const IN: i32 = 4; // chunks: gain blades inside this
+        const OUT: i32 = 6; // lose them outside this
+        if !self.mesh || self.cell(0) > 4 {
+            return false;
+        }
+        let size = (CHUNK * self.cell(0)) as f64;
+        let c = ((self.cam.x / size).floor() as i32, (self.cam.z / size).floor() as i32);
+        if self.detail_centre == Some(c) {
+            return false;
+        }
+        self.detail_centre = Some(c);
+        let mut changed: Vec<(i32, i32)> = Vec::new();
+        for dz in -IN..=IN {
+            for dx in -IN..=IN {
+                if self.detail_cols.insert((c.0 + dx, c.1 + dz)) {
+                    changed.push((c.0 + dx, c.1 + dz));
+                }
+            }
+        }
+        let far: Vec<(i32, i32)> = self.detail_cols.iter().copied().filter(|k| (k.0 - c.0).abs().max((k.1 - c.1).abs()) > OUT).collect();
+        for k in far {
+            self.detail_cols.remove(&k);
+            changed.push(k);
+        }
+        // Regenerate the changed columns (the old version stays visible meanwhile).
+        let o = self.origins[0];
+        let mut cols = Columns::new();
+        for (cx, cz) in changed {
+            for y in o.y.max(0)..o.y + self.r {
+                let cc = IVec3::new(cx, y, cz);
+                if !self.in_window(0, cc) {
+                    continue;
+                }
+                let i = self.slot_index(0, cc);
+                // Only chunks that hold (or may still get) a mesh need redoing.
+                if self.slots[i].verts.is_some() || self.grid[i] == NOT_LOADED {
+                    self.slots[i].ver = self.slots[i].ver.wrapping_add(1);
+                    cols.entry((cx, cz)).or_default().push((y, self.slots[i].ver));
+                }
+            }
+        }
+        let any = !cols.is_empty();
+        self.enqueue(0, cols, false);
+        any
+    }
+
+    /// How far from the camera (cm, measured along the axes) ring `ring` is
+    /// always fully inside its window. Rings cross-fade just inside this.
+    pub fn fade_radius(&self, ring: usize) -> f32 {
+        if ring + 1 >= self.num_rings {
+            return 0.0; // the outermost ring never fades out
+        }
+        ((self.r / 2 - 3) * CHUNK * self.cell(ring)) as f32 * 0.97
+    }
+
+    /// Should this chunk fade out toward the camera? Yes if the finer ring has it covered.
+    fn wants_fade(&self, ring: usize, c: IVec3) -> bool {
+        ring > 0 && self.in_window(ring - 1, c * 4) && self.group_ready(ring - 1, c * 4)
+    }
+
+    /// Per-ring shader constants for a camera position.
+    pub fn ring_uniforms(&self, cam: DVec3) -> [RingU; MAX_RINGS] {
+        let mut out = [RingU::default(); MAX_RINGS];
+        for (l, u) in out.iter_mut().enumerate().take(self.num_rings) {
+            let s = self.cell(l) as f64;
+            let o = self.origins[l];
+            let local = (cam - (o * CHUNK).as_dvec3() * s) / s;
+            u.cam = local.as_vec3().to_array();
+            u.cell = s as f32;
+            u.fade = self.fade_radius(l);
+            u.origin = o.to_array();
+            if l + 1 < self.num_rings {
+                // p(l+1) = p(l) / 4 + to_next
+                u.to_next = (o * 16 - self.origins[l + 1] * 64).as_vec3().to_array();
+            }
+        }
+        out
+    }
+
+    /// Reserve `len` units in a pool, growing the pool if it is full.
+    fn reserve(pool: &mut RangeAlloc, len: usize, mut grow: impl FnMut(u64) -> Option<u32>) -> Option<(u32, u32)> {
+        loop {
+            if let Some(a) = pool.alloc(len as u32) {
+                return Some(a);
+            }
+            pool.grow(grow(pool.cap as u64 + len as u64)?);
+        }
+    }
+
+    /// Put a finished chunk into the GPU pools. Returns its grid word, or None
+    /// if a pool is full (nothing stays reserved in that case).
+    fn upload(&mut self, gpu: &mut Renderer, i: usize, ring: usize, c: IVec3, d: &ChunkData) -> Option<u32> {
+        // Reserve everything first (growing replaces a buffer, so it must
+        // happen before writing), and give it all back if anything fails.
+        let mut got: [Option<(u32, u32)>; 4] = [None; 4];
+        let mut ok = true;
+        if !d.nodes.is_empty() {
+            got[0] = Self::reserve(&mut self.nodes, d.nodes.len(), |n| gpu.grow_nodes(n));
+            got[1] = Self::reserve(&mut self.mats, d.mats.len() / 4, |n| gpu.grow_mats(n));
+            ok &= got[0].is_some() && got[1].is_some();
+        }
+        if !d.idx.is_empty() {
+            got[2] = Self::reserve(&mut self.verts, d.verts.len(), |n| gpu.grow_verts(n));
+            got[3] = Self::reserve(&mut self.idx, d.idx.len(), |n| gpu.grow_idx(n));
+            ok &= got[2].is_some() && got[3].is_some();
+        }
+        if !ok {
+            let pools = [&mut self.nodes, &mut self.mats, &mut self.verts, &mut self.idx];
+            for (pool, a) in pools.into_iter().zip(got) {
+                if let Some(a) = a {
+                    pool.release(a);
+                }
+            }
+            return None;
+        }
+        let mut word = EMPTY;
+        if let (Some(na), Some(ma)) = (got[0], got[1]) {
+            self.slots[i].nodes = Some(na);
+            self.slots[i].mats = Some(ma);
+            self.loaded_chunks += 1;
+            // Turn chunk-local pointers into pool pointers.
+            let fixed: Vec<Node> = d
+                .nodes
+                .iter()
+                .map(|n| {
+                    let mut n = *n;
+                    n.child += if n.info & LEAF_FLAG != 0 { ma.0 * 4 } else { na.0 };
+                    n
+                })
+                .collect();
+            gpu.write_nodes(na.0, &fixed);
+            gpu.write_mats(ma.0, &d.mats);
+            word = na.0;
+        }
+        if let (Some(va), Some(ia)) = (got[2], got[3]) {
+            self.slots[i].verts = Some(va);
+            self.slots[i].idx = Some(ia);
+            self.slots[i].idx_count = d.idx.len() as u32;
+            gpu.write_verts(va.0, &d.verts);
+            gpu.write_idx(ia.0, &d.idx);
+            let fade = self.wants_fade(ring, c);
+            self.slots[i].fade = fade;
+            gpu.write_instance(i, [c.x, c.y, c.z, ring as i32 | (fade as i32) << 8]);
+            self.triangles += d.idx.len() as u64 / 3;
+        }
+        Some(word)
+    }
+
+    /// Apply finished chunks (up to a time budget) and upload what changed.
+    /// Returns true if the scene changed.
+    pub fn pump(&mut self, gpu: &mut Renderer, budget: Duration) -> bool {
+        let t0 = Instant::now();
+        let mut changed = false;
+        while let Ok(res) = self.rx.try_recv() {
+            self.outstanding -= 1;
+            let ring = res.ring as usize;
+            for (cy, ver, data) in res.chunks {
+                let c = IVec3::new(res.cx, cy, res.cz);
+                if res.failed || !self.current(ring, c, ver) {
+                    continue; // the window moved on, or an edit superseded this result
+                }
+                let i = self.slot_index(ring, c);
+                self.free_slot(i);
+                let word = match &data {
+                    None => EMPTY,
+                    Some(d) => self.upload(gpu, i, ring, c, d).unwrap_or_else(|| {
+                        if !self.oom_warned {
+                            self.oom_warned = true;
+                            eprintln!("GPU pool is full: some chunks stay at coarser detail (try --ring 16)");
+                        }
+                        NOT_LOADED // keep using the coarser ring here
+                    }),
+                };
+                // If this completed (or broke) a group, the coarser chunk over it changes its fade.
+                if self.set_grid(i, word) && ring + 1 < self.num_rings {
+                    self.fade_check.push((ring + 1, c >> 2i32));
+                }
+                changed = true;
+            }
+            if t0.elapsed() > budget {
+                break;
+            }
+        }
+        self.flush(gpu) || changed
+    }
+
+    fn update_fade(&mut self, gpu: &Renderer, ring: usize, i: usize) {
+        if self.slots[i].verts.is_none() {
+            return;
+        }
+        let c = self.slots[i].coord;
+        let fade = self.wants_fade(ring, c);
+        if fade != self.slots[i].fade {
+            self.slots[i].fade = fade;
+            gpu.write_instance(i, [c.x, c.y, c.z, ring as i32 | (fade as i32) << 8]);
+        }
+    }
+
+    /// Send what changed to the GPU: grid words, the occupancy mask, fade flags.
+    fn flush(&mut self, gpu: &Renderer) -> bool {
+        let per_ring = self.per_ring();
+        let mut any = false;
+        for ring in 0..self.num_rings {
+            let base = ring * per_ring;
+            let mut dirty = std::mem::take(&mut self.dirty[ring]);
+            if self.full[ring] || dirty.len() > per_ring / 16 {
+                self.full[ring] = false;
+                gpu.write_grid(base, &self.grid[base..base + per_ring]);
+                any = true;
+            } else if !dirty.is_empty() {
+                // Write runs of neighbouring words together.
+                dirty.sort_unstable();
+                dirty.dedup();
+                let mut k = 0;
+                while k < dirty.len() {
+                    let mut e = k + 1;
+                    while e < dirty.len() && dirty[e] <= dirty[e - 1] + 8 {
+                        e += 1;
+                    }
+                    let (a, b) = (dirty[k] as usize, dirty[e - 1] as usize + 1);
+                    gpu.write_grid(a, &self.grid[a..b]);
+                    k = e;
+                }
+                any = true;
+            }
+            dirty.clear();
+            self.dirty[ring] = dirty; // keep the allocation
+        }
+        for ring in 1..self.num_rings {
+            if std::mem::take(&mut self.fade_rescan[ring]) {
+                for i in ring * per_ring..(ring + 1) * per_ring {
+                    self.update_fade(gpu, ring, i);
+                }
+            }
+        }
+        for (ring, c) in std::mem::take(&mut self.fade_check) {
+            if self.in_window(ring, c) {
+                self.update_fade(gpu, ring, self.slot_index(ring, c));
+            }
+        }
+        if std::mem::take(&mut self.supers_dirty) {
+            gpu.write_supers(&self.supers);
+            any = true;
+        }
+        any
+    }
+
+    /// Record an edit and regenerate every resident chunk it touches, at every level.
+    pub fn edit(&mut self, op: Op) {
+        self.ops.write().unwrap().push(op);
+        self.invalidate(&[op]);
+    }
+
+    /// Regenerate the resident chunks these edits touch. Each chunk is queued
+    /// once, however many of the edits touch it.
+    fn invalidate(&mut self, ops: &[Op]) {
+        for ring in 0..self.num_rings {
+            let s = self.cell(ring) as i64;
+            let size = CHUNK as i64 * s;
+            let (wlo, whi) = (self.origins[ring].max(IVec3::new(i32::MIN, 0, i32::MIN)), self.origins[ring] + IVec3::splat(self.r - 1));
+            let mut chunks: HashSet<IVec3> = HashSet::new();
+            for op in ops {
+                // 64-bit, and clamped to the window: a far-away or huge edit costs nothing.
+                let reach = op.r.ceil() as i64 + 2 * s;
+                let axis = |c: i32, lo: i32, hi: i32| ((c as i64 - reach).div_euclid(size).max(lo as i64) as i32, (c as i64 + reach).div_euclid(size).min(hi as i64) as i32);
+                let (x, y, z) = (axis(op.c.x, wlo.x, whi.x), axis(op.c.y, wlo.y, whi.y), axis(op.c.z, wlo.z, whi.z));
+                for cy in y.0..=y.1 {
+                    for cz in z.0..=z.1 {
+                        for cx in x.0..=x.1 {
+                            chunks.insert(IVec3::new(cx, cy, cz));
+                        }
+                    }
+                }
+            }
+            let mut cols = Columns::new();
+            for c in chunks {
+                let i = self.slot_index(ring, c);
+                // The old version stays visible until the new one arrives.
+                self.slots[i].ver = self.slots[i].ver.wrapping_add(1);
+                cols.entry((c.x, c.z)).or_default().push((c.y, self.slots[i].ver));
+            }
+            self.enqueue(ring, cols, true);
+        }
+        self.prune_queue();
+    }
+
+    /// Replace all edits (after loading a save) and regenerate what they touch.
+    pub fn set_ops(&mut self, new_ops: Vec<Op>) {
+        let new = OpLog::from_ops(new_ops);
+        let mut touched = new.all().to_vec();
+        let old = std::mem::replace(&mut *self.ops.write().unwrap(), new);
+        touched.extend_from_slice(old.all());
+        self.invalidate(&touched);
+    }
+
+    pub fn gpu_bytes_used(&self) -> u64 {
+        self.nodes.used as u64 * 16 + self.mats.used as u64 * 4 + self.verts.used as u64 * 12 + self.idx.used as u64 * 2
+    }
+
+    /// Triangles resident per ring (for diagnostics).
+    pub fn ring_triangles(&self) -> Vec<u64> {
+        let per = (self.r * self.r * self.r) as usize;
+        (0..self.num_rings).map(|r| self.slots[r * per..(r + 1) * per].iter().map(|s| s.idx_count as u64 / 3).sum()).collect()
+    }
+
+    fn group_ready(&self, ring: usize, c: IVec3) -> bool {
+        self.not_loaded[self.group_index(ring, c)] == 0
+    }
+
+    /// Chunk meshes to draw this frame, culled to the view frustum.
+    ///
+    /// Each ring hands over to the next coarser one at a fixed distance from
+    /// the camera, with a cross-fade over the last fifth of that distance
+    /// (done per pixel in the mesh shader). So a ring's chunks are drawn out to
+    /// its hand-over distance, and the coarser ring's chunks from where the
+    /// fade begins. A fine chunk is only used once its whole 4x4x4 group has
+    /// loaded; until then the coarser chunk is drawn in full.
+    pub fn draw_list(&self, view: &View, out: &mut Vec<Draw>) {
+        let View { pos: cam, fwd, right, up, tan_x, tan_y } = *view;
+        out.clear();
+        let mut found: Vec<(f32, Draw)> = Vec::new();
+        let r = self.r as usize;
+        let per_ring = r * r * r;
+        let (sec_x, sec_y) = ((1.0 + tan_x * tan_x).sqrt(), (1.0 + tan_y * tan_y).sqrt());
+        for ring in 0..self.num_rings {
+            let s = self.cell(ring) as f64;
+            let size = CHUNK as f64 * s;
+            let radius = (size * 0.9 + 4.0 * s) as f32;
+            let outer = self.fade_radius(ring);
+            let inner = if ring > 0 { self.fade_radius(ring - 1) * 0.8 } else { 0.0 };
+            for i in ring * per_ring..(ring + 1) * per_ring {
+                let slot = &self.slots[i];
+                let (Some(va), Some(ia)) = (slot.verts, slot.idx) else { continue };
+                let c = slot.coord;
+                if ring + 1 < self.num_rings && !self.group_ready(ring, c) {
+                    continue;
+                }
+                // Nearest and farthest point of the chunk from the camera, along the axes.
+                let lo = (c.as_dvec3() * size - cam).as_vec3();
+                let hi = lo + Vec3::splat(size as f32);
+                let nearest = lo.max(-hi).max(Vec3::ZERO).max_element();
+                let farthest = lo.abs().max(hi.abs()).max_element();
+                if (outer > 0.0 && nearest > outer) || (slot.fade && farthest < inner) {
+                    continue;
+                }
+                let centre = (lo + hi) * 0.5;
+                let z = centre.dot(fwd);
+                if z < -radius || centre.dot(right).abs() - z * tan_x > radius * sec_x || centre.dot(up).abs() - z * tan_y > radius * sec_y {
+                    continue;
+                }
+                found.push((z, Draw { first_index: ia.0, index_count: slot.idx_count, base_vertex: va.0 as i32, instance: i as u32 }));
+            }
+        }
+        // Nearest first: what is drawn later and lies behind is then rejected
+        // by the depth test before any shading work is spent on it.
+        found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        out.extend(found.into_iter().map(|(_, d)| d));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Random allocate / release / grow: ranges never overlap, the books
+    /// balance, and when everything is released the pool is one free range again.
+    #[test]
+    fn allocator_never_overlaps_and_merges_back() {
+        let mut a = RangeAlloc::new(4096, 16);
+        let mut live: Vec<(u32, u32)> = Vec::new();
+        let mut seed = 1u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(747796405).wrapping_add(2891336453);
+            seed >> 12
+        };
+        for step in 0..20000 {
+            if rnd() % 5 < 3 {
+                match a.alloc(1 + rnd() % 300) {
+                    Some(r) => {
+                        assert!(r.0 + r.1 <= a.cap && r.0 % 16 == 0 && r.1 % 16 == 0);
+                        assert!(live.iter().all(|l| r.0 + r.1 <= l.0 || l.0 + l.1 <= r.0), "step {step}: {r:?} overlaps a live range");
+                        live.push(r);
+                    }
+                    None => a.grow(a.cap + 1024),
+                }
+            } else if !live.is_empty() {
+                let k = rnd() as usize % live.len();
+                a.release(live.swap_remove(k));
+            }
+            assert_eq!(a.used, live.iter().map(|l| l.1).sum::<u32>());
+            assert_eq!(a.free.len(), a.by_len.len());
+        }
+        for r in live.drain(..) {
+            a.release(r);
+        }
+        assert_eq!(a.used, 0);
+        assert_eq!(a.free.iter().map(|(&o, &l)| (o, l)).collect::<Vec<_>>(), vec![(0, a.cap)]);
+    }
+
+    #[test]
+    fn allocator_takes_the_smallest_hole_that_fits() {
+        let mut a = RangeAlloc::new(1024, 16);
+        let big = a.alloc(256).unwrap();
+        let _keep1 = a.alloc(16).unwrap();
+        let small = a.alloc(64).unwrap();
+        let _keep2 = a.alloc(16).unwrap();
+        a.release(big);
+        a.release(small);
+        assert_eq!(a.alloc(48).unwrap().0, small.0, "should reuse the 64-unit hole, not split the 256-unit one");
+    }
+}
