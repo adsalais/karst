@@ -612,3 +612,77 @@ photograph: few, strong colours, and distance shown by colour.
   differ in colour (warm against blue) and not only in brightness.
 - **Grade** (`SATURATION`, `CONTRAST` in `shaders/blit.wgsl`): a little more
   saturation and an S-shaped curve for firmer darks.
+
+## Trees
+
+Trees are grown by `src/trees.rs` from a handful of numbers per species
+(height, girth, where the boughs fork, how far and how steeply they reach,
+size and flatness of the foliage clumps). A tree is sticks for trunk and
+boughs plus flattened balls of foliage; the terrain turns them into voxels
+like everything else, so they cast shadows and can be dug into.
+
+- **Species**: oak (broad dome, 11-19 m), camphor (a rare giant, 24-33 m),
+  birch (slender and narrow), pine (leaning trunk, flat pads of needles on
+  level boughs), fir (tall cone of tiers) and bushes.
+- **Where**: firs on the heights, pines along the shore, oak woods with
+  birch groves in between; four layers (giants, canopy, young trees, bushes
+  thickest at the forest's edge), each a grid with at most one plant a cell.
+- **Distance**: coarser levels grow the same tree with fewer shapes: thin
+  sticks are left out and small clumps merge, down to one shape per big tree
+  at 2.5 m cells, so forests no longer stop at 650 m.
+- **Colour** (`mesh_albedo`): each clump is warm yellow-green where it faces
+  the sky and deep blue-green underneath, and trees differ a little in hue.
+
+- **Leaves are sprigs.** Each leaf card is a square that the mesh shader
+  cuts into a twig with pointed leaves, or a spray of needles (`sprig` in
+  `shaders/mesh.wgsl`). The solid crown behind them is shaded dark and
+  bluish, the sprigs in three flat tones, as in a painted background.
+- **The oak has an open crown** (first species converted): boughs fork into
+  visible branches that carry small pads of leaves with sky between them.
+  Other species still use a few large clumps.
+- **Clumps are smooth for now.** A ragged version exists (`Prim::rough` in
+  `terrain.rs`, switched off in `Sink::clump`): under their leaf cards the
+  ragged clumps read as balls covered in polygons. To be revisited.
+- **Bushes** come in three habits: a rounded shrub of many small clumps, a
+  low spreading one, and a tall one on bare leaning stems.
+- **Height bands**, blending into each other: pines in a strip along the
+  water, oak and birch below, more and more firs from about 95 m to 140 m,
+  then the forest thins and the trees are stunted up to the treeline (about
+  185 m, uneven). Crests that stand well above the land around stay bare.
+
+Cost: loading takes about 27 s at the default view distance (18-20 s with
+the old toy trees) and about a fifth more GPU memory; frame time is about
+the same.
+
+## Higher mountains, taller grass
+
+- Above 125 m the land now climbs faster and faster (`natural_height`), so
+  the ranges behind the lake hills reach about 400 m, with bare alpine slopes
+  above the treeline and snow from about 270 m. The lowlands are unchanged.
+- Grass has three heights by where it grows (`grass_height`): short turf,
+  knee-high meadow in broad patches, and scattered tussocks; shorter again
+  toward the heights.
+- Grass blades reach about 24 m (they used to shrink away within 5 m, so
+  the grass seemed to grow as you walked): full density to 10 m, then a
+  third as many, wider blades (`update_detail` in `stream.rs`), and taller
+  grass lasts further before it shrinks into the ground.
+
+## Materials
+
+Every ground and building material now has detail finer than the voxels,
+not just rock. Three small repeating 3D textures (`src/detail.rs`) and a
+recipe per material (`recipe` in `shaders/materials.wgsl`):
+
+| Texture | Looks like | Used by |
+|---|---|---|
+| rock | lumps, patches of hairline cracks, pits | rock, pebbles, masonry |
+| grain | packed crumbs and grit | soil, leaf litter, sand, snow, roof tiles |
+| fibre | ridges and furrows | bark (stretched up the trunk), planks (along the plank) |
+
+A recipe says which texture, how often it repeats along each axis, and what
+its height does: how far it tilts the normal, lightens and darkens the
+colour, darkens the lowest spots, and changes the gloss.
+
+Palette, after painted backgrounds: ochre soil, cream sand, slate-blue deep
+rock, warm grey bark, cream stone walls, terracotta roof, weathered planks,
+a less orange lamp, and moss in patches on the tops of rocks.

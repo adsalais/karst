@@ -51,6 +51,8 @@ struct Node {
 // Fine surface detail (see detail.rs): rgb = slope, a = height, repeating.
 @group(0) @binding(10) var detail_tex: texture_3d<f32>;
 @group(0) @binding(11) var detail_samp: sampler;
+@group(0) @binding(12) var grain_tex: texture_3d<f32>;
+@group(0) @binding(13) var fibre_tex: texture_3d<f32>;
 
 const LEAF: u32 = 256u;
 const EMPTY: u32 = 0xffffffffu;
@@ -60,7 +62,7 @@ const HS: u32 = 5u;            // history entries per pixel
 const CLOUD_H: f32 = 150000.0; // cloud layer height above the ground (cm)
 const SHAFT_RANGE: f32 = 6000.0; // sun shafts are traced through the nearest 60 m
 const MIST: f32 = 1.0 / 42000.0;
-const LAMP_COLOR: vec3<f32> = vec3<f32>(17.0, 9.0, 3.2);
+const LAMP_COLOR: vec3<f32> = vec3<f32>(15.0, 10.0, 5.2);
 // Feature switches (for measuring what each one costs).
 const F_SHAFTS: u32 = 1u;
 const F_PARALLAX_GRASS: u32 = 2u;

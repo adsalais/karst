@@ -16,14 +16,14 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
     var c = vec3<f32>(1.0, 0.0, 1.0);
     switch m {
         case 1u: { c = vec3<f32>(0.095, 0.235, 0.05); }                                         // grass
-        case 2u: { c = vec3<f32>(0.34, 0.23, 0.14); }                                         // dirt
+        case 2u: { c = vec3<f32>(0.40, 0.255, 0.13); }                                         // dirt
         case 3u: {                                                                            // stone, with strata
             let band = pcg(bitcast<u32>((w.y + (w.x >> 3u) + (w.z >> 4u) + 1000000) / 14));
             c = vec3<f32>(0.42, 0.395, 0.35) * (0.78 + 0.32 * f32(band & 255u) / 255.0);
         }
-        case 4u: { c = vec3<f32>(0.19, 0.19, 0.23); }                                         // deepslate
-        case 5u: { c = vec3<f32>(0.78, 0.68, 0.45); }                                         // sand
-        case 6u: { c = vec3<f32>(0.90, 0.92, 0.95); }                                         // snow
+        case 4u: { c = vec3<f32>(0.19, 0.21, 0.28); }                                         // deepslate
+        case 5u: { c = vec3<f32>(0.82, 0.73, 0.52); }                                         // sand
+        case 6u: { c = vec3<f32>(0.90, 0.93, 0.98); }                                         // snow
         case 7u: { c = vec3<f32>(0.50, 0.90, 1.00); }                                         // crystal
         case 8u: { c = vec3<f32>(0.08, 0.08, 0.08); }                                         // bedrock
         case 9u: {                                                                            // brick + mortar
@@ -43,15 +43,15 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
             let k = hash_cell(vec3<i32>(cell.x, 0, cell.z)) % 3u;
             if (k == 0u) { c = vec3<f32>(0.95, 0.80, 0.15); } else if (k == 1u) { c = vec3<f32>(0.92, 0.92, 0.88); } else { c = vec3<f32>(0.80, 0.30, 0.55); }
         }
-        case 12u: { c = vec3<f32>(0.50, 0.48, 0.45); }                                        // pebble
-        case 13u: { c = vec3<f32>(0.24, 0.17, 0.11); }                                        // bark
-        case 14u: { c = mix(vec3<f32>(0.035, 0.15, 0.065), vec3<f32>(0.10, 0.23, 0.055), r2); }  // leaves
-        case 15u: { c = mix(vec3<f32>(0.03, 0.12, 0.075), vec3<f32>(0.06, 0.17, 0.09), r2); }  // needles
-        case 16u: { c = vec3<f32>(0.60, 0.56, 0.48); }                                        // stone wall
-        case 17u: { c = vec3<f32>(0.44, 0.29, 0.15); }                                        // planks
-        case 18u: { c = vec3<f32>(0.47, 0.17, 0.11); }                                        // roof tiles
+        case 12u: { c = vec3<f32>(0.50, 0.47, 0.42); }                                        // pebble
+        case 13u: { c = vec3<f32>(0.30, 0.225, 0.16); }                                        // bark
+        case 14u: { c = mix(vec3<f32>(0.035, 0.15, 0.065), vec3<f32>(0.10, 0.23, 0.055), 0.35 + 0.3 * r2); }  // leaves
+        case 15u: { c = mix(vec3<f32>(0.03, 0.12, 0.075), vec3<f32>(0.06, 0.17, 0.09), 0.35 + 0.3 * r2); }  // needles
+        case 16u: { c = vec3<f32>(0.70, 0.65, 0.54); }                                        // stone wall
+        case 17u: { c = vec3<f32>(0.40, 0.30, 0.20); }                                        // planks
+        case 18u: { c = vec3<f32>(0.56, 0.24, 0.15); }                                        // roof tiles
         case 19u: { c = vec3<f32>(0.045, 0.15, 0.075); }                                        // distant forest
-        case 20u: { c = vec3<f32>(0.30, 0.20, 0.10); }                                        // leaf litter
+        case 20u: { c = vec3<f32>(0.33, 0.20, 0.09); }                                        // leaf litter
         case 21u: { c = vec3<f32>(1.00, 0.80, 0.50); }                                        // lamp
         default: {}
     }
@@ -270,6 +270,9 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
         let crease = (1.0 - abs(mid * 2.0)) * smoothstep(0.45, 0.6, vnoise(base, local, 128));
         c *= 1.0 - 0.45 * smoothstep(0.95, 0.995, crease) * clamp(1.5 - dist_cm / 4000.0, 0.0, 1.0);
         c = mix(c, c * vec3<f32>(0.78, 0.88, 0.62), smoothstep(0.1, 0.5, big * 2.0 + mid));
+        // Moss on the tops and ledges, in patches: soft green cushions.
+        let moss = smoothstep(0.45, 0.85, n.y) * smoothstep(-0.05, 0.25, big + 0.6 * mid) * clamp(1.5 - dist_cm / 20000.0, 0.0, 1.0);
+        c = mix(c, vec3<f32>(0.17, 0.25, 0.06), moss * 0.8);
     } else if (m == 20u) {
         // Fallen leaves: ochre, rust and brown flecks over dark soil.
         let h = hash_cell((base + vec3<i32>(floor(local))) / 5);
@@ -279,6 +282,15 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
             if ((h >> 10u & 7u) == 0u) { c = vec3<f32>(0.55, 0.42, 0.10); }
         }
         c = mix(vec3<f32>(0.33, 0.21, 0.10), c, fade);
+    } else if (m == 14u || m == 15u) {
+        // Foliage, blocked in like a painted tree: each clump is a warm
+        // yellow-green where it faces the sky and a deep blue-green
+        // underneath, and whole trees differ a little in hue.
+        let facing = smoothstep(-0.45, 0.85, n.y);
+        c *= mix(vec3<f32>(0.50, 0.72, 0.98), vec3<f32>(1.45, 1.22, 0.62), facing);
+        let hue = vnoise(base, local, 1024) - 0.5 + 0.5 * (vnoise(base, local, 256) - 0.5);
+        c *= mix(vec3<f32>(0.80, 0.96, 1.12), vec3<f32>(1.28, 1.10, 0.72), clamp(0.5 + hue * 1.6, 0.0, 1.0));
+        return c * (1.0 + fine * 0.30 * fade + mid * 0.20);
     } else if (m == 13u) {
         // Bark: vertical streaks.
         c *= 0.75 + 0.5 * vnoise(base, local * vec3<f32>(1.0, 0.12, 1.0), 4);
@@ -332,30 +344,74 @@ fn bumped(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) -> vec3
     return normalize(n - (g - n * dot(g, n)));
 }
 
-// Detail finer than the voxels, for rock: grain, pits and hairline creases
-// read from a small 3D texture that repeats every DETAIL_TILE cm (a quarter
-// of a centimetre per texel). It is read twice, the second time seven times
-// larger, so the repetition does not show and middle-sized relief comes with
-// it. A surface far away reads a pre-blurred version, chosen from the size of
-// a pixel there (`px_cm`, stretched when the surface is seen at a slant), so
-// the detail melts away with distance instead of shimmering.
-// Returns the slope in xyz and the height (0..1, 0.5 on average) in w.
-const DETAIL_TILE: i32 = 32;
-const DETAIL_WIDE: i32 = 224;
+// Detail finer than the voxels. Three small 3D textures that repeat through
+// space (rock: lumps, creases and pits; grain: crumbs and grit; fibre: ridges
+// and furrows) and a recipe per material saying which one to read, how often
+// it repeats along each axis (so fibre can be stretched into bark or wood
+// grain), and what the height it returns does to the surface.
+// A surface far away reads a pre-blurred version, chosen from the size of a
+// pixel there, so detail melts away with distance instead of shimmering.
+struct Recipe {
+    tex: u32,              // 0 none, 1 rock, 2 grain, 3 fibre
+    tiles: vec3<i32>,      // cm per repeat along x, y, z
+    wide: i32,             // a second, larger reading of the same texture (0 = none): hides the repetition
+    relief: f32,           // how strongly the slope tilts the normal
+    tone: f32,             // how much the height lightens and darkens the colour
+    pit: f32,              // extra darkening of the lowest spots (cracks, furrows, gaps)
+    gloss: f32,            // high spots smoother, low spots rougher
+}
 
-fn rock_detail(ring: u32, pos: vec3<f32>, px_cm: f32) -> vec4<f32> {
-    let r = params.rings[ring];
-    let base = r.origin * (64 * i32(r.cell));
-    let local = pos * r.cell;
-    // Whole tiles are dropped from the exact integer part, so the texture
+fn recipe(m: u32, n: vec3<f32>) -> Recipe {
+    var r = Recipe(0u, vec3<i32>(32), 0, 0.0, 0.0, 0.0, 0.0);
+    switch m {
+        case 3u, 4u, 12u: { r = Recipe(1u, vec3<i32>(32), 224, 2.2, 0.76, 0.45, 0.5); }      // rock
+        case 2u: { r = Recipe(2u, vec3<i32>(28), 140, 1.5, 0.55, 0.30, 0.1); }               // soil
+        case 20u: { r = Recipe(2u, vec3<i32>(36), 180, 1.3, 0.45, 0.35, 0.0); }              // leaf litter
+        case 5u: { r = Recipe(2u, vec3<i32>(14), 126, 0.7, 0.22, 0.10, 0.2); }               // sand
+        case 6u: { r = Recipe(2u, vec3<i32>(20), 160, 0.5, 0.08, 0.0, 0.5); }                // snow
+        case 13u: { r = Recipe(3u, vec3<i32>(22, 176, 22), 0, 2.8, 0.70, 0.55, 0.2); }       // bark: furrows run up the trunk
+        case 17u: {                                                                          // planks: grain runs along them
+            r = Recipe(3u, vec3<i32>(26, 208, 26), 0, 0.9, 0.38, 0.25, 0.4);
+            if (abs(n.y) > 0.7) { r.tiles = vec3<i32>(26, 26, 208); }
+        }
+        case 16u, 9u: { r = Recipe(1u, vec3<i32>(40), 0, 1.1, 0.36, 0.30, 0.2); }            // masonry
+        case 18u: { r = Recipe(2u, vec3<i32>(18), 0, 0.8, 0.30, 0.20, 0.1); }                // roof tiles
+        default: {}
+    }
+    return r;
+}
+
+fn detail_read(tex: u32, uvw: vec3<f32>, level: f32) -> vec4<f32> {
+    // (All three are read: a texture lookup may not sit inside a branch.)
+    let a = textureSampleLevel(detail_tex, detail_samp, uvw, level);
+    let b = textureSampleLevel(grain_tex, detail_samp, uvw, level);
+    let c = textureSampleLevel(fibre_tex, detail_samp, uvw, level);
+    return select(select(c, b, tex == 2u), a, tex == 1u);
+}
+
+// Returns the slope in xyz and the height (0..1, 0.5 on average) in w.
+fn surface_detail(r: Recipe, ring: u32, pos: vec3<f32>, px_cm: f32) -> vec4<f32> {
+    let g = params.rings[ring];
+    let base = g.origin * (64 * i32(g.cell));
+    let local = pos * g.cell;
+    // Whole repeats are dropped from the exact integer part, so the texture
     // stays sharp however far the world position is from zero.
-    let fine_uv = (vec3<f32>(base % DETAIL_TILE) + local) / f32(DETAIL_TILE);
-    let wide_uv = (vec3<f32>(base % DETAIL_WIDE) + local) / f32(DETAIL_WIDE) + vec3<f32>(0.37, 0.11, 0.73);
-    let level = log2(max(px_cm * 128.0 / f32(DETAIL_TILE), 1e-3));
-    let fine = textureSampleLevel(detail_tex, detail_samp, fine_uv, max(level, 0.0));
-    let wide = textureSampleLevel(detail_tex, detail_samp, wide_uv.zxy, max(level - 2.807, 0.0));
-    let slope = (fine.rgb - 0.5) + (wide.rgb - 0.5).yzx * 0.8;
-    return vec4<f32>(slope, 0.5 + (fine.a - 0.47) * 0.6 + (wide.a - 0.47) * 0.6);
+    let tiles = vec3<f32>(r.tiles);
+    let finest = min(tiles.x, min(tiles.y, tiles.z));
+    let uvw = (vec3<f32>(base % r.tiles) + local) / tiles;
+    let level = log2(max(px_cm * 128.0 / finest, 1e-3));
+    let fine = detail_read(r.tex, uvw, max(level, 0.0));
+    var slope = (fine.rgb - 0.5) * (finest / tiles);
+    var height = 0.5 + (fine.a - 0.47) * 0.6;
+    if (r.wide > 0) {
+        let wuv = (vec3<f32>(base % r.wide) + local) / f32(r.wide) + vec3<f32>(0.37, 0.11, 0.73);
+        let wide = detail_read(r.tex, wuv.zxy, max(level - log2(f32(r.wide) / finest), 0.0));
+        slope += (wide.rgb - 0.5).yzx * 0.8;
+        height += (wide.a - 0.47) * 0.6;
+    } else {
+        height += (fine.a - 0.47) * 0.4;
+    }
+    return vec4<f32>(slope, height);
 }
 
 // Grass with depth: the mesh surface is treated as the top of a 7 cm layer of

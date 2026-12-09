@@ -171,8 +171,8 @@ mod tests {
                 for dx in 0..=1 {
                     let cc = cc0 + IVec3::new(dx, dy, dz);
                     let tile = t::column_tile(l, cc.x, cc.z);
-                    let a = chunk::chunk_gen(l, cc, &tile, &ops, true, false);
-                    let b = chunk::chunk_gen(l, cc, &tile, log.all(), true, false);
+                    let a = chunk::chunk_gen(l, cc, &tile, &ops, true, 0);
+                    let b = chunk::chunk_gen(l, cc, &tile, log.all(), true, 0);
                     match (a, b) {
                         (None, None) => {}
                         (Some(a), Some(b)) => {

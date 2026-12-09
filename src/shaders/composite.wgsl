@@ -3,7 +3,6 @@
 const TAA_NEW: f32 = 0.1;    // how much the new frame counts in the anti-aliased picture
 const TAA_NEW_STILL: f32 = 0.025;  // the same for solid things once the camera stands still
 const TAA_NEW_WATER: f32 = 0.2;
-const DETAIL_RELIEF: f32 = 2.2; // how strongly the fine detail texture tilts the surface normal
 const TAA_RANGE: f32 = 1.25; // history is kept within this many standard deviations of the pixel's surroundings
 
 // How rough each material is: 1 = chalky, 0 = mirror.
@@ -240,6 +239,21 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 alb = mesh_albedo(mat, ring, sp, n, g1.w);
             }
             ns = bumped(mat, ring, pos, n, g1.w);
+            if (foliage) {
+                // Both fade where the sprigs dissolve with distance, so a far
+                // crown is one calm mass instead of bright specks on dark.
+                let near_leaf = 1.0 - smoothstep(1.2, 3.5, g1.w * 2.0 * params.cam_fwd.w / f32(params.height));
+                if (((info >> 9u) & 1u) == 0u) {
+                    // The solid crown behind the sprigs: the dark, bluish
+                    // inside of the tree that the leaves stand out against.
+                    alb *= mix(vec3<f32>(0.42, 0.56, 0.74), vec3<f32>(0.85), near_leaf);
+                } else {
+                    // Sprigs in three flat tones, in patches, as painted.
+                    let r0 = params.rings[ring];
+                    let tone = vnoise(r0.origin * (64 * i32(r0.cell)), pos * r0.cell, 16);
+                    alb *= mix(1.0, select(select(1.0, 0.80, tone < 0.38), 1.24, tone > 0.60), near_leaf);
+                }
+            }
             let cell_cm = i32(r.cell);
             let wbase = r.origin * (64 * cell_cm);
             let wlocal = pos * r.cell;
@@ -265,36 +279,24 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let blades = grass_blades(wbase, wlocal, n, rd);
                 alb *= mix(vec3<f32>(1.0), blades / 0.82, (1.0 - smoothstep(0.65, 1.3, px_cm)) * smoothstep(0.5, 0.8, grassy));
             }
-            if (foliage) {
-                // Each 8 cm patch is a leaf cluster with its own tilt and shade,
-                // so a crown glitters with many small facets.
-                // Take the crown's sway back out, so a cluster keeps its look as it moves.
-                let still = wlocal - crown_sway(pos * r.cell, params.prev_right.w);
-                let h = hash_cell((wbase + vec3<i32>(floor(still))) / select(8, 4, mat == 15u));
-                let tilt = vec3<f32>(f32(h & 255u), f32((h >> 8u) & 255u), f32((h >> 16u) & 255u)) / 127.5 - 1.0;
-                let near = 1.0 - smoothstep(1.2, 3.0, px_cm);   // clusters fade out before they are pixel-sized
-                ns = normalize(ns + tilt * 0.55 * near);
-                alb *= 1.0 + (f32((h >> 4u) & 255u) / 255.0 - 0.5) * 0.7 * near;
-                if (((h >> 24u) & 7u) == 0u) {
-                    alb = mix(alb, vec3<f32>(0.34, 0.33, 0.06), 0.55 * near);   // a yellowing cluster
-                }
-            }
         }
         let L = light_for(gid.xy, g1.xyz, n, g1.w, select(0.0, 12.0, mat == 10u || mat == 1u));
         let v = -rd;
         let wxz = cam_xz() + g1.xz;                  // world position (cm)
         let above = g1.y - params.sun_dir.w;         // height above the water line (cm)
         var rough = roughness(mat);
-        if (feat(F_DETAIL) && (mat == 3u || mat == 4u || mat == 12u) && g1.w < 6000.0) {
-            // Rock, finer than the voxels: the pits are darker and duller, the
-            // high spots lighter and a little polished, and the slope of the
-            // detail tilts the normal so the sun picks out every grain.
+        let rc = recipe(mat, n);
+        if (feat(F_DETAIL) && rc.tex != 0u && g1.w < 6000.0) {
+            // Finer than the voxels (see `recipe`): the low spots are darker
+            // and duller, the high spots lighter and a little polished, and
+            // the slope of the detail tilts the normal so the sun picks out
+            // every grain.
             let px_cm = g1.w * 2.0 * params.cam_fwd.w / f32(params.height);
-            let d = rock_detail(ring, pos, px_cm / sqrt(max(dot(n, v), 0.08)));
+            let d = surface_detail(rc, ring, pos, px_cm / sqrt(max(dot(n, v), 0.08)));
             let tilt = d.xyz - n * dot(d.xyz, n);
-            ns = normalize(ns - tilt * DETAIL_RELIEF);
-            alb *= (0.62 + 0.76 * d.w) * mix(0.55, 1.0, smoothstep(0.12, 0.38, d.w));
-            rough = clamp(rough + (0.5 - d.w) * 0.5, 0.25, 0.95);
+            ns = normalize(ns - tilt * rc.relief);
+            alb *= (1.0 - rc.tone * 0.5 + rc.tone * d.w) * mix(1.0 - rc.pit, 1.0, smoothstep(0.12, 0.38, d.w));
+            rough = clamp(rough + (0.5 - d.w) * rc.gloss, 0.25, 0.95);
         }
         var sun_gain = cloud_shadow(wxz);            // moving cloud shadows
         if (grassy > 0.5) {

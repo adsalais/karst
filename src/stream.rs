@@ -101,7 +101,7 @@ struct Job {
     level: u32,
     mesh: bool,
     /// Also scatter real grass blades (only near the camera).
-    detail: bool,
+    detail: u8,
     cx: i32,
     cz: i32,
     items: Vec<(i32, u32)>, // (cy, slot version)
@@ -251,7 +251,7 @@ pub struct Streamer {
     /// Jobs queued or running whose results have not been applied yet.
     pub outstanding: usize,
     /// Columns of the finest ring that carry real grass blades (those near the camera).
-    detail_cols: HashSet<(i32, i32)>,
+    detail_cols: HashMap<(i32, i32), u8>,
     detail_centre: Option<(i32, i32)>,
     pub loaded_chunks: usize,
     /// Triangles currently resident in the mesh pools.
@@ -429,7 +429,7 @@ impl Streamer {
         let mut q = shared.queue.lock().unwrap();
         for ((cx, cz), items) in cols {
             let key = if urgent { -1.0 + ring as f32 * 0.01 } else { self.priority(ring, cx, cz) };
-            let detail = ring == 0 && self.detail_cols.contains(&(cx, cz));
+            let detail = if ring == 0 { self.detail_cols.get(&(cx, cz)).copied().unwrap_or(0) } else { 0 };
             q.push(Job { key, ring: ring as u32, level: self.base + ring as u32, mesh: self.mesh, detail, cx, cz, items });
             self.outstanding += 1;
         }
@@ -455,7 +455,7 @@ impl Streamer {
             if job.key >= 0.0 {
                 job.key = self.priority(ring, job.cx, job.cz);
             }
-            job.detail = ring == 0 && self.detail_cols.contains(&(job.cx, job.cz));
+            job.detail = if ring == 0 { self.detail_cols.get(&(job.cx, job.cz)).copied().unwrap_or(0) } else { 0 };
             q.push(job);
         }
     }
@@ -518,13 +518,17 @@ impl Streamer {
         }
     }
 
-    /// Real grass blades are only worth their memory within a few metres, so
-    /// only the columns of the finest ring nearest the camera carry them.
-    /// Blades have zero height at that distance, so this never shows.
+    /// Real grass blades are only worth their memory near the camera, so
+    /// only the nearest columns of the finest ring carry them: at full
+    /// density close by (2), thinned out with wider blades further off (1).
+    /// Blades have shrunk into the ground by the outer distance, so their
+    /// coming and going does not show.
     /// Returns true if any column was queued again.
     fn update_detail(&mut self) -> bool {
-        const IN: i32 = 4; // chunks: gain blades inside this
-        const OUT: i32 = 6; // lose them outside this
+        // In chunks: a column gains a level inside the first distance and
+        // only loses it again outside the second.
+        const FULL: (i32, i32) = (4, 6);
+        const THIN: (i32, i32) = (10, 12);
         if !self.mesh || self.cell(0) > 4 {
             return false;
         }
@@ -535,17 +539,32 @@ impl Streamer {
         }
         self.detail_centre = Some(c);
         let mut changed: Vec<(i32, i32)> = Vec::new();
-        for dz in -IN..=IN {
-            for dx in -IN..=IN {
-                if self.detail_cols.insert((c.0 + dx, c.1 + dz)) {
-                    changed.push((c.0 + dx, c.1 + dz));
+        let mut cols: Vec<(i32, i32)> = self.detail_cols.keys().copied().collect();
+        for dz in -THIN.0..=THIN.0 {
+            for dx in -THIN.0..=THIN.0 {
+                if !self.detail_cols.contains_key(&(c.0 + dx, c.1 + dz)) {
+                    cols.push((c.0 + dx, c.1 + dz));
                 }
             }
         }
-        let far: Vec<(i32, i32)> = self.detail_cols.iter().copied().filter(|k| (k.0 - c.0).abs().max((k.1 - c.1).abs()) > OUT).collect();
-        for k in far {
-            self.detail_cols.remove(&k);
-            changed.push(k);
+        for k in cols {
+            let d = (k.0 - c.0).abs().max((k.1 - c.1).abs());
+            let now = self.detail_cols.get(&k).copied().unwrap_or(0);
+            let want = if d <= FULL.0 || (now == 2 && d <= FULL.1) {
+                2
+            } else if d <= THIN.0 || (now >= 1 && d <= THIN.1) {
+                1
+            } else {
+                0
+            };
+            if want != now {
+                if want == 0 {
+                    self.detail_cols.remove(&k);
+                } else {
+                    self.detail_cols.insert(k, want);
+                }
+                changed.push(k);
+            }
         }
         // Regenerate the changed columns (the old version stays visible meanwhile).
         let o = self.origins[0];

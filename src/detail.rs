@@ -1,10 +1,11 @@
 //! Fine surface detail, finer than the voxels: a small 3D texture that repeats
 //! through space and is read where a surface is shaded (never by the rays).
 //!
-//! The voxels give the shape and the material; this gives the grain, pits and
-//! hairline creases of rock at a quarter of a centimetre. It holds a height
-//! (alpha) and the height's slope (rgb), with ready-made coarser versions so a
-//! distant surface reads a blurred one instead of shimmering.
+//! The voxels give the shape and the material; these give what is finer:
+//! three textures (rock, grain, fibre) that the materials read at their own
+//! scale and stretch. Each holds a height (alpha) and the height's slope
+//! (rgb), with ready-made coarser versions so a distant surface reads a
+//! blurred one instead of shimmering.
 
 /// Texels along each side. With `TILE_CM` in the shader this is 0.25 cm a texel.
 pub const SIZE: usize = 128;
@@ -39,7 +40,9 @@ fn height(p: [f32; 3]) -> f32 {
     // Lumps of several sizes, each half as tall as the one before.
     let lumps = 0.50 * noise(p, 4, 1) + 0.25 * noise(p, 8, 2) + 0.15 * noise(p, 16, 3) + 0.10 * noise(p, 32, 4);
     // Hairline creases where a noise field crosses its middle, and small pits.
-    let crease = 1.0 - (1.0 - (noise(p, 6, 5) * 2.0 - 1.0).abs()).powi(12);
+    // (Only in patches: everywhere, they join up into a maze.)
+    let cracked = ((noise(p, 3, 8) - 0.45) / 0.2).clamp(0.0, 1.0);
+    let crease = 1.0 - (1.0 - (noise(p, 6, 5) * 2.0 - 1.0).abs()).powi(12) * cracked;
     let pits = 1.0 - ((noise(p, 24, 6) - 0.72) / 0.28).clamp(0.0, 1.0);
     // Grit: the finest grain, texel-sized.
     let grit = noise(p, 64, 7) - 0.5;
@@ -49,6 +52,31 @@ fn height(p: [f32; 3]) -> f32 {
 /// The texture and its coarser versions, as RGBA bytes: rgb = slope
 /// (0.5 = flat), a = height. First entry is `SIZE` cubed, each next one half.
 pub fn rock() -> Vec<Vec<u8>> {
+    build(height)
+}
+
+/// Grain: packed crumbs and grit, for soil, sand, snow and roof tiles.
+pub fn grain() -> Vec<Vec<u8>> {
+    build(|p| {
+        let crumbs = ((noise(p, 40, 11) - 0.35) / 0.3).clamp(0.0, 1.0);
+        let crumbs = crumbs * crumbs * (3.0 - 2.0 * crumbs);
+        (0.42 * crumbs + 0.28 * noise(p, 12, 12) + 0.18 * noise(p, 64, 13) + 0.12 * noise(p, 5, 14)).clamp(0.0, 1.0)
+    })
+}
+
+/// Fibre: ridges and furrows. Read stretched along one axis it gives the
+/// furrowed bark of a trunk or the grain of a plank.
+pub fn fibre() -> Vec<Vec<u8>> {
+    build(|p| {
+        let ridge = |period: u32, seed: u32| 1.0 - (noise(p, period, seed) * 2.0 - 1.0).abs();
+        let furrow = ridge(7, 21).powi(3);
+        (0.50 * (1.0 - furrow) + 0.30 * ridge(18, 22) * 0.8 + 0.20 * noise(p, 48, 23)).clamp(0.0, 1.0)
+    })
+}
+
+/// Builds a texture and its coarser versions from a height function.
+fn build(height: impl Fn([f32; 3]) -> f32 + Sync) -> Vec<Vec<u8>> {
+    let height = &height;
     let n = SIZE;
     let threads = std::thread::available_parallelism().map_or(4, |t| t.get());
     let mut h = vec![0f32; n * n * n];
@@ -107,6 +135,11 @@ mod tests {
     fn rock_wraps_and_has_all_levels() {
         let levels = rock();
         assert_eq!(levels.len(), 8);
+        for other in [grain(), fibre()] {
+            assert_eq!(other.len(), 8);
+            let hs: Vec<u8> = other[0].iter().skip(3).step_by(4).copied().collect();
+            assert!(*hs.iter().max().unwrap() > 170 && *hs.iter().min().unwrap() < 80);
+        }
         assert_eq!(levels[0].len(), SIZE * SIZE * SIZE * 4);
         assert_eq!(levels[7].len(), 4);
         // Seamless: the step across the edge is no bigger than steps inside.

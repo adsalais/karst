@@ -37,6 +37,7 @@ mod edits;
 mod gpu;
 mod stream;
 mod terrain;
+mod trees;
 mod walk;
 
 use chunk::Op;
