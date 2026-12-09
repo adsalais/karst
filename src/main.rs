@@ -8,11 +8,11 @@
 //!                  Space/C up/down, Shift = 10x faster, Ctrl = 100x faster
 //!   K              run the day and night cycle     H / J  one hour forward / back
 //!   F1             readout (frame time, GPU time per pass, triangles, memory)
-//!   F2 F3 F4 F6    switch sun shafts / parallax grass / contact shadows / glossy reflections
-//!   F7             lighting at half / full resolution
+//!   F3 F4 F6       switch parallax grass / contact shadows / glossy reflections
+//!   F7             lighting detail: automatic / full / half / a third of the resolution
 //!   Left click     dig (smooth sphere)   Right click  build a brick block (sharp edges)
 //!   V              switch between the smooth hybrid view and the pure voxel view
-//!   N              denoiser on / off
+//!   N              denoiser on / off     G  wind on / off (it only moves what is near you)
 //!   T              pause time (water, clouds, wind); paused + still = image refines to a clean still
 //!   Mouse wheel    brush radius       B  cycle bounces (0-3)
 //!   Arrows         move the sun       F5 / F9  save / load edits (edits.bin)
@@ -93,7 +93,7 @@ struct Settings {
     voxel_view: bool,
     /// Reuse and filter lighting across frames.
     denoise: bool,
-    /// Feature switches: 1 sun shafts, 2 parallax grass, 4 contact shadows, 8 glossy reflections.
+    /// Feature switches: (1 unused,) 2 parallax grass, 4 contact shadows, 8 glossy reflections.
     features: u32,
     /// Time of day in hours. None = the sun is placed by hand (arrow keys).
     tod: Option<f32>,
@@ -337,6 +337,8 @@ struct App {
     /// ever outstanding (for the progress bar), and how strongly the screen
     /// shows (1 while loading, then fading to 0).
     loading: bool,
+    /// Space was pressed on the finished loading screen: the game is on.
+    entered: bool,
     load_peak: usize,
     load_veil: f32,
     /// Frames since the camera or the scene last changed (lighting keeps refining).
@@ -416,6 +418,9 @@ impl App {
     }
 
     fn update(&mut self, dt: f32) {
+        if !self.entered {
+            return;
+        }
         let (fwd, right, _) = self.cam.basis();
         let flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or_zero();
         let mut v = Vec3::ZERO;
@@ -461,6 +466,14 @@ impl App {
     }
 
     fn on_key(&mut self, code: KeyCode) {
+        if !self.entered {
+            // The loading screen: only Space does anything, once it is ready.
+            if code == KeyCode::Space && !self.loading {
+                self.entered = true;
+                self.set_grab(true);
+            }
+            return;
+        }
         match code {
             KeyCode::Tab => self.set_grab(!self.grabbed),
             KeyCode::Escape => self.set_grab(false),
@@ -488,9 +501,8 @@ impl App {
                 self.samples = 0;
                 self.light_changed = true;
             }
-            KeyCode::F2 | KeyCode::F3 | KeyCode::F4 | KeyCode::F6 | KeyCode::F8 | KeyCode::F10 | KeyCode::F11 | KeyCode::F12 | KeyCode::KeyX | KeyCode::KeyZ => {
+            KeyCode::F3 | KeyCode::F4 | KeyCode::F6 | KeyCode::F8 | KeyCode::F10 | KeyCode::F11 | KeyCode::F12 | KeyCode::KeyX | KeyCode::KeyZ | KeyCode::KeyG => {
                 let (bit, name) = match code {
-                    KeyCode::F2 => (1, "sun shafts"),
                     KeyCode::F3 => (2, "parallax grass"),
                     KeyCode::F4 => (4, "contact shadows"),
                     KeyCode::F6 => (8, "glossy reflections"),
@@ -499,6 +511,7 @@ impl App {
                     KeyCode::F12 => (128, "automatic exposure"),
                     KeyCode::KeyX => (256, "fine detail textures"),
                     KeyCode::KeyZ => (512, "sharpening"),
+                    KeyCode::KeyG => (1024, "wind"),
                     _ => (32, "showing skipped pixels (blue) and traced ones (red)"),
                 };
                 self.settings.features ^= bit;
@@ -592,10 +605,13 @@ impl ApplicationHandler for App {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
                         ElementState::Pressed => {
+                            let playing = self.entered;
                             if !event.repeat {
                                 self.on_key(code);
                             }
-                            self.keys.insert(code);
+                            if playing {
+                                self.keys.insert(code);
+                            }
                         }
                         ElementState::Released => {
                             self.keys.remove(&code);
@@ -605,6 +621,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => match button {
                 // The first click only turns mouse look on.
+                _ if !self.entered => {}
                 _ if !self.grabbed => self.set_grab(true),
                 MouseButton::Left => self.edit(false),
                 MouseButton::Right => self.edit(true),
@@ -640,12 +657,13 @@ impl ApplicationHandler for App {
                     if st.outstanding == 0 && self.frame > 2 {
                         self.loading = false;
                     }
-                } else {
+                } else if self.entered {
                     self.load_veil = (self.load_veil - real_dt / 0.7).max(0.0);
                 }
                 let load_flags = if self.load_veil > 0.0 {
                     let done = 1.0 - st.outstanding as f32 / self.load_peak.max(1) as f32;
-                    4 | ((done.clamp(0.0, 1.0) * 255.0) as u32) << 8 | ((self.load_veil * 255.0) as u32) << 16
+                    // (8: ready, waiting for Space.)
+                    4 | if self.loading { 0 } else { 8 } | ((done.clamp(0.0, 1.0) * 255.0) as u32) << 8 | ((self.load_veil * 255.0) as u32) << 16
                 } else {
                     0
                 };
@@ -823,7 +841,7 @@ fn main() {
         mesh: !args.iter().any(|a| a == "--voxels"),
         voxel_view: args.iter().any(|a| a == "--voxel-view"),
         denoise: !args.iter().any(|a| a == "--no-denoise"),
-        features: arg(&args, "--features").unwrap_or(991),
+        features: arg(&args, "--features").unwrap_or(2015),
         tod: arg(&args, "--tod"),
         cycle: false,
         walk: !args.iter().any(|a| a == "--fly-mode"),
@@ -865,6 +883,7 @@ fn main() {
         light_changed: true,
         relight_frames: 0,
         loading: true,
+        entered: false,
         load_peak: 0,
         load_veil: 1.0,
         still_frames: 0,

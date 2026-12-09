@@ -213,9 +213,51 @@ fn title(x: i32, y: i32) -> f32 {
     let half = (h * 3) / 10;
     let by = top + 8 * sc;
     let thick = max(sc / 3, 2);
-    if (y >= by && y < by + thick && abs(x - w / 2) <= half) {
+    if ((params.gamma_correct & 8u) != 0u) {
+        // Ready: the invitation to come in, pulsing slowly.
+        let es = max(sc / 3, 2);
+        let ex = x - (w / 2 - (20 * 4 * es) / 2);
+        let ey = y - (by - 2 * es);
+        if (ex >= 0 && ey >= 0 && ex < 20 * 4 * es && ey < 5 * es) {
+            let k = u32(ex / (4 * es));
+            let code = (ENTER[k / 5u] >> (6u * (k % 5u))) & 63u;
+            let gx2 = u32((ex % (4 * es)) / es);
+            let gy2 = u32(ey / es);
+            if (gx2 < 3u && code < 41u && ((FONT[code] >> (14u - (gy2 * 3u + gx2))) & 1u) == 1u) {
+                return 0.75 + 0.25 * sin(f32(params.frame) * 0.07);
+            }
+        }
+    } else if (y >= by && y < by + thick && abs(x - w / 2) <= half) {
         let done = f32((params.gamma_correct >> 8u) & 255u) / 255.0;
         return select(0.22, 1.0, f32(x - (w / 2 - half)) <= done * f32(2 * half));
     }
+    // And the keys, under the bar.
+    return 0.8 * help(x, y, by + 4 * sc);
+}
+// The keys, listed on the loading screen: 14 lines of 32 characters,
+// five to a word (six bits each, codes of `FONT`). The text is kept with
+// the controls at the top of main.rs; regenerate this table when they change.
+const HELP_LINES: i32 = 15;
+const HELP_COLS: i32 = 32;
+const HELP: array<u32, 96> = array<u32, 96>(641057440u, 647653798u, 176318886u, 647652629u, 647653798u, 647653798u, 306563494u, 647653199u, 647653798u, 647591835u, 647653798u, 647653798u, 479881638u, 641254041u, 647653798u, 377043366u, 647653785u, 647653798u, 647653798u, 647652326u, 647653798u, 261777830u, 647915669u, 642863776u, 647653798u, 175532454u, 245004683u, 647652124u, 477726118u, 409033102u, 643664276u, 255691175u, 242345494u, 490530150u, 305555878u, 647653776u, 647653798u, 647653798u, 509700518u, 309224348u, 647615568u, 223684491u, 647653798u, 647653798u, 546990502u, 643097489u, 647653798u, 510441894u, 309486684u, 647652259u, 647653798u, 647652646u, 647653798u, 228223398u, 388655242u, 273250701u, 573728593u, 642049356u, 647575975u, 647653798u, 460948582u, 544048102u, 664327882u, 338731750u, 647653789u, 647653798u, 174483878u, 496559902u, 647554450u, 647653798u, 647563686u, 647653798u, 647653798u, 641037472u, 647914968u, 647558104u, 261777830u, 647653761u, 647653798u, 171555238u, 645260813u, 647653798u, 647653798u, 647525350u, 647653798u, 362441126u, 309662738u, 238445591u, 643113629u, 87976358u, 155085286u, 647653798u, 243050278u, 408316390u, 221930314u, 647612242u);
+// "PRESS SPACE TO ENTER", the same way: shown in place of the bar once the world is ready.
+const ENTER: array<u32, 4> = array<u32, 4>(477161177u, 204052262u, 643946894u, 456775118u);
+
+// 1 on the lettering of the key list, which starts `top` pixels down.
+fn help(x: i32, y: i32, top: i32) -> f32 {
+    let sc = max(i32(params.height) / 300, 2);
+    let gx = x - (i32(params.width) / 2 - (HELP_COLS * 4 * sc) / 2);
+    let gy = y - top;
+    if (gx < 0 || gy < 0 || gx >= HELP_COLS * 4 * sc || gy >= HELP_LINES * 8 * sc) {
+        return 0.0;
+    }
+    let k = u32((gy / (8 * sc)) * HELP_COLS + gx / (4 * sc));
+    let code = (HELP[k / 5u] >> (6u * (k % 5u))) & 63u;
+    let px = u32((gx % (4 * sc)) / sc);
+    let py = u32((gy % (8 * sc)) / sc);
+    if (px < 3u && py < 5u && code < 41u && ((FONT[code] >> (14u - (py * 3u + px))) & 1u) == 1u) {
+        return 1.0;
+    }
     return 0.0;
 }
+

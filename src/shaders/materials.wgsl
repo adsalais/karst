@@ -308,9 +308,15 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
         return c * (1.0 + fine * 0.15 * fade);
     } else if (m == 30u) {
         // Pine bark: reddish plates with dark cracks between them.
-        c *= 0.72 + 0.56 * vnoise(base, local * vec3<f32>(1.0, 0.3, 1.0), 11);
-        let crack = abs(vnoise(base, local * vec3<f32>(1.0, 0.35, 1.0), 13) - 0.5);
-        c *= 1.0 - 0.6 * (1.0 - smoothstep(0.0, 0.05, crack)) * fade;
+        // Each plate has its own tone, from grey-brown to orange; the cracks
+        // are the lines where two noise fields pass their middle, so they
+        // join into a net round plates taller than wide.
+        let tone = vnoise(base, local * vec3<f32>(1.0, 0.3, 1.0), 11);
+        c = mix(c * vec3<f32>(0.80, 0.82, 0.86), c * vec3<f32>(1.35, 1.05, 0.80), tone);
+        let ca = abs(vnoise(base, local * vec3<f32>(1.0, 0.28, 1.0), 14) - 0.5);
+        let cb = abs(vnoise(base, local * vec3<f32>(1.0, 0.45, 1.0) + vec3<f32>(37.0, 11.0, 5.0), 9) - 0.5);
+        let crack = 1.0 - smoothstep(0.0, 0.07, min(ca, cb * 1.6));
+        c *= 1.0 - 0.78 * crack * mix(0.4, 1.0, fade);
     } else if (m == 13u || m == 22u) {
         // Bark: vertical streaks.
         c *= 0.75 + 0.5 * vnoise(base, local * vec3<f32>(1.0, 0.12, 1.0), 4);
@@ -456,7 +462,7 @@ fn grass_blades(wbase: vec3<i32>, wlocal: vec3<f32>, n: vec3<f32>, rd: vec3<f32>
         let p = wlocal + rd * s;
         let f = h / H;
         // The same slow wave as the real blades.
-        let wind = GRASS_WIND_DIR * grass_wave(p.xz, t) * f * f * 0.45;
+        let wind = GRASS_WIND_DIR * grass_wave(p.xz, t) * f * f * 0.45 * wind_near(0.0);
         let q = (p.xz - wind) / C;
         let ci = (wbase.xz * 5) / 8 + vec2<i32>(floor(q));
         let hh = pcg(bitcast<u32>(ci.x) ^ pcg(bitcast<u32>(ci.y) + 77u));

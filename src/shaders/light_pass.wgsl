@@ -104,7 +104,11 @@ fn light_at(first: Surf) -> Light {
             out.ind += thr * sky(rd, false);
             break;
         }
-        if (b > 0u) {
+        // (Not the lamp's own glow: `lamp_light` below already brings the
+        // lamp's light to every bounce point. Counted here as well, the one
+        // ray in thousands that happens to hit the small flame left a bright
+        // spot that came and went: very visible at night.)
+        if (b > 0u && s.emis.r <= s.emis.b) {
             out.ind += thr * s.emis;
         }
         // Secondary rays start in the ring the surface was found in.
@@ -144,7 +148,10 @@ fn light_at(first: Surf) -> Light {
         if (b == 0u) {
             out.lamp = lamp_vis(p, s.ring, s.n, s.t_min);
         } else {
-            out.ind += thr * s.alb * lamp_light(p, s.ring, s.ns, s.t_min);
+            // (Capped at what the lamp gives from 3 m: a bounce that lands
+            // right beside the flame is a hundred times brighter, and the rare
+            // ray from a leaf outside that does so left a bright spot on it.)
+            out.ind += thr * s.alb * min(lamp_light(p, s.ring, s.ns, s.t_min), LAMP_COLOR * params.lamp.w / 9.0);
         }
         if (gndl <= 0.0 && b == 0u && s.foliage && sun_c.x > 0.0) {
             // The shaded side of a tree crown: is the crown itself in the sun?
@@ -300,31 +307,6 @@ fn water_reflection(rd: vec3<f32>, t: f32) -> vec3<f32> {
 // water, polished planks, crystal.
 fn is_glossy(mat: u32, above_water: f32) -> bool {
     return mat == 17u || mat == 7u || (above_water > -1.0 && above_water < 24.0 && mat != 10u && mat != 14u && mat != 15u);
-}
-
-// --------------------------------------------------------- sun shafts ---
-
-// Fraction of the first 60 m of the camera ray that is in sunlight: shadow
-// rays at jittered points along it. Where trees or walls block the sun, the
-// mist along the ray stays dark; the gaps show as shafts of light.
-// Mist has no edges: the result is averaged over frames and over
-// neighbouring pixels, so a single ray per pixel is enough.
-const SHAFT_RAYS: i32 = 1;
-
-fn sun_shafts(rd: vec3<f32>, dist: f32) -> f32 {
-    if (sun_color().x <= 0.0) {
-        return 0.0;
-    }
-    let range = select(min(dist, SHAFT_RANGE), SHAFT_RANGE, dist <= 0.0);
-    let r = params.rings[0];
-    let j = rand();
-    var lit = 0.0;
-    for (var k = 0; k < SHAFT_RAYS; k++) {
-        let t = range * (f32(k) + j) / f32(SHAFT_RAYS);
-        let h = trace(r.cam + rd * (t / r.cell), 0u, params.sun_dir.xyz, params.lod_secondary * 2.0, 96u, 0.0);
-        lit += select(1.0, 0.0, h.hit || h.spent);
-    }
-    return lit / f32(SHAFT_RAYS);
 }
 
 // ------------------------------------------------- pass 1: trace + reuse ---
@@ -614,10 +596,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    var shaft = 1.0;
-    if (feat(F_SHAFTS)) {
-        shaft = sun_shafts(rd, select(dist, tw, tw > 0.0));
-    }
+    var shaft = 1.0;   // (the sun-lit mist that used this is gone: it showed as white grain toward the sun)
 
     if (!s.ok) {
         // Sky: shafts are reused by view direction (the sky has no position).
@@ -643,7 +622,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = s.n;
 
     let light = light_at(s);
-    var L = vec4<f32>(min(light.ind, vec3<f32>(20.0)), light.vis); // firefly clamp
+    // Firefly clamp: no single sample may be absurdly bright for the hour
+    // (by night the picture is so dark that far less shows as a spot).
+    let ceiling = mix(0.6, 20.0, smoothstep(-0.15, 0.35, params.misc.z));
+    var L = vec4<f32>(min(light.ind, vec3<f32>(ceiling)), light.vis);
     if (any(L != L)) {
         L = vec4<f32>(0.0);
     }
@@ -666,6 +648,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         busy = max(h.busy - 1.0, 0.0);
         if (contradicts) {
             busy = select(1.0, ACTIVE_FRAMES, h.busy >= 1.0);
+        }
+        // One sample far brighter than what this point has shown so far is
+        // a rare lucky ray, not news: it is let in at four times the known
+        // level at most (real changes still arrive, over a few frames).
+        if (h.count >= 4.0) {
+            L = vec4<f32>(min(L.rgb, h.L.rgb * 4.0 + vec3<f32>(0.02)), L.w);
         }
         L = mix(h.L, L, 1.0 / count);
         shaft = mix(h.shaft, shaft, max(1.0 / count, 0.04));

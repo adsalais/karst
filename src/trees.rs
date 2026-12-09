@@ -357,7 +357,7 @@ fn oak(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, a
     let steps = if sink.s <= 64.0 { 6 } else { 1 };
     for k in 0..steps {
         let (h0, h1) = (flare * k as f32 / steps as f32, flare * (k + 1) as f32 / steps as f32);
-        let bell = 1.0 + 0.42 * (-(h0 + h1) * 0.5 / (r0 * 1.1)).exp();
+        let bell = 1.0 + 0.42 * t::smoothstep(0.3, 0.7, age) * (-(h0 + h1) * 0.5 / (r0 * 1.1)).exp();
         let top = if steps == 1 { fork } else { foot + up * h1 };
         sink.stick(foot + up * h0 - Vec3::Y * if k == 0 { 30.0 } else { 0.0 }, top, r0 * if steps == 1 { 0.95 } else { bell });
     }
@@ -365,7 +365,8 @@ fn oak(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, a
     // as a ridge down the trunk's flank, low, runs out along the ground half
     // buried, thinning, and sinks into the soil. Nothing stands off the
     // trunk like a leg. They follow the ground on a slope.
-    if sink.s <= 64.0 {
+    // (A young tree has not grown them yet: its foot is a plain stem.)
+    if sink.s <= 64.0 && age > 0.45 {
         let ground = |p: Vec3, sunk: f32| Vec3::new(p.x, t::base_height(p.x as i32, p.z as i32).min(foot.y + r0 * 2.0) - sunk, p.z);
         let roots = 6 + (rng.unit() * 3.0) as u32;
         let turn = rng.unit() * t::TURN;
@@ -462,7 +463,8 @@ fn pine(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, 
     let mut knots = vec![foot];
     let mut drift = Vec3::ZERO;
     for k in 1..=4 {
-        drift += rng.around() * ht * rng.range((0.02, 0.06));
+        // (A young pine is straight; the crookedness comes with the years.)
+        drift += rng.around() * ht * rng.range((0.02, 0.06)) * t::smoothstep(0.25, 0.8, age);
         knots.push(foot + up * ht * 0.86 * k as f32 / 4.0 + drift);
     }
     let thick = |u: f32| (r0 * (1.0 - 0.68 * u)).max(2.5);
@@ -494,10 +496,13 @@ fn pine(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, 
         mass(sink, rng, from, c + Vec3::Y * radii.y * 0.4, radii);
     };
     let w0 = ht * 0.095;
-    let n = ((rng.count((5, 8)) as f32 * (0.5 + 0.5 * age)).round() as u32).max(3);
+    let n = ((rng.count((5, 8)) as f32 * (0.5 + 0.5 * age)).round() as u32).max(5);
     let turn = rng.unit() * t::TURN;
     for i in 0..n {
-        let u = 0.48 + 0.47 * (i as f32 + rng.unit()) / n as f32;
+        // An old pine has shed its lower boughs; a young one is clothed
+        // nearly to the ground, its boughs shorter toward the top: a cone.
+        let low = 0.48 - 0.30 * (1.0 - t::smoothstep(0.3, 0.75, age));
+        let u = low + (0.95 - low) * (i as f32 + rng.unit()) / n as f32;
         let from = at(u);
         let az = turn + i as f32 * 2.399_963 + rng.range((-0.4, 0.4));
         let out = Vec3::new(az.cos(), 0.0, az.sin());

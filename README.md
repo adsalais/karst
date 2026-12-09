@@ -37,7 +37,7 @@ cargo test --release
 | Arrow keys | place the sun by hand |
 | T | pause time (water, clouds, wind). Paused and standing still, the image refines into a clean still |
 | F1 | readout: frame time, GPU time per pass, triangles drawn, GPU memory |
-| F2 / F3 / F4 / F6 | switch sun shafts / parallax grass / contact shadows / glossy reflections, to see their cost |
+| F3 / F4 / F6 | switch parallax grass / contact shadows / glossy reflections, to see their cost |
 | F7 | lighting at half resolution (default) or full |
 | F11 | temporal anti-aliasing on (default) / off (then FXAA is used) |
 | F12 | automatic exposure on (default) / off |

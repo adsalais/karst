@@ -346,8 +346,9 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (grassy > 0.5) {
             // Wind: gusts cross the grass as bands of lighter, shinier blades.
             let gust = vnoise2(wxz / 900.0 + vec2<f32>(0.45, 0.18) * params.prev_right.w);
-            alb *= 0.92 + 0.18 * gust;
-            rough = mix(rough, 0.55, gust * gust);
+            let near = wind_near(g1.w);
+            alb *= 1.0 + (0.18 * gust - 0.08) * near;
+            rough = mix(rough, 0.55, gust * gust * near);
         }
         // Wet band along the shore: darker and glossy.
         let wet = (1.0 - smoothstep(3.0, 28.0, above)) * step(-1.0, above);
@@ -427,33 +428,11 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         c = fogged(c, rd, g1.w);
     }
 
-    // Ground mist lit by the sun, with shafts where the light gets through.
-    // The shaft amount is smoothed over neighbouring pixels (mist has no edges).
-    var shaft = 0.0;
-    let ld = light_dims();
-    let lscale = i32(light_scale());
-    // (5 x 5, weighted toward the middle: with fewer, the one ray per pixel
-    // showed as grain when looking toward the sun, where mist is brightest.)
-    var wsum = 0.0;
-    for (var k = 0; k < 25; k++) {
-        let o = vec2<i32>(k % 5, k / 5) - 2;
-        let q = clamp(vec2<i32>(gid.xy) / lscale + o * (2 / lscale), vec2<i32>(0), vec2<i32>(ld) - 1);
-        let w = (3.0 - f32(abs(o.x))) * (3.0 - f32(abs(o.y)));
-        shaft += w * hist_cur[(u32(q.y) * ld.x + u32(q.x)) * HS + 4u].x;
-        wsum += w;
-    }
-    shaft /= wsum;
-    let seen = select(g1.w, tw, tw > 0.0);
-    let seg = select(min(seen, SHAFT_RANGE), SHAFT_RANGE, seen <= 0.0);
-    let tau = MIST * (0.25 + exp(-max(-params.sun_dir.w, 0.0) / 2500.0)) * seg;
-    let toward = max(dot(rd, sun), 0.0);
-    let phase = 0.07 + 0.40 * pow(toward, 3.0) + 2.4 * pow(toward, 24.0);   // mist glows most when looking toward the sun
-    c = c * exp(-tau * 0.6) + sun_c * phase * (1.0 - exp(-tau)) * shaft * cloud_shadow(cam_xz());
-
     if (any(c != c)) {
         c = vec3<f32>(0.0);
     }
     if (feat(F_SHOW_SKIP)) {
+        let ld = light_dims();
         let q = min(gid.xy / light_scale(), ld - vec2<u32>(1u));
         let j = (q.y * ld.x + q.x) * HS;
         if (hist_cur[j + 1u].w > 0.0) {
