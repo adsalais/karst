@@ -18,6 +18,7 @@ struct VOut {
     @location(2) @interpolate(flat) info: u32,    // material | hard << 8 | detail << 9 | fade << 12 | ring << 16
     @location(3) grass: f32,                      // 1 at grass vertices: blends smoothly across triangles
     @location(4) wp: vec3<f32>,                   // world-anchored position (cm, wraps every 20.48 m)
+    @location(5) uv: vec2<f32>,                   // across a leaf card: (0.5, 0) is the foot of its twig
 };
 
 @vertex
@@ -41,12 +42,15 @@ fn vs(v: VIn) -> VOut {
         // with distance, before blades get thinner than a pixel.
         let t = params.prev_right.w;
         let w = p * r.cell;
-        let height = v.n.w * 8.0 * r.cell;
+        let height = v.n.w * 32.0 * r.cell;
         // Blades lean with the meadow's wave, a few millimetres.
         rel += vec3<f32>(GRASS_WIND_DIR.x, 0.0, GRASS_WIND_DIR.y) * grass_wave(w.xz, t) * height * 0.06;
         // Blades are gone before they are thinner than a pixel (thinner ones would sparkle).
         let px_cm = length(rel) * 2.0 * params.cam_fwd.w / f32(params.height);
-        rel -= v.n.xyz * height * smoothstep(0.45, 1.0, px_cm);
+        // Taller grass lasts further; all of it is gone by 24 m, where the
+        // columns that carry blades end.
+        let reach = clamp(height / 10.0, 1.0, 3.0);
+        rel -= v.n.xyz * height * max(smoothstep(1.6 * reach, 4.0 * reach, px_cm), smoothstep(1700.0, 2400.0, length(rel)));
     }
 
     let w = dot(params.cam_fwd.xyz, rel);
@@ -62,6 +66,7 @@ fn vs(v: VIn) -> VOut {
     o.rel = rel;
     o.n = v.n.xyz;
     o.info = v.pm.w | (fade_in << 12u) | (ring << 16u);
+    o.uv = vec2<f32>(f32((v.pm.w >> 10u) & 1u), f32((v.pm.w >> 11u) & 1u));
     // Grass weight for soft borders; for blades, 2 + how far up the blade (0 root, 1 tip).
     o.grass = select(select(0.0, 1.0, mat == 1u || mat == 19u), 2.0 + f32(tip), mat == 10u);
     let cell_cm = i32(r.cell);
@@ -83,6 +88,35 @@ fn wnoise(p: vec3<f32>, mask: i32) -> f32 {
         acc += w.x * w.y * w.z * f32(pcg(bitcast<u32>(q.x) ^ pcg(bitcast<u32>(q.y) ^ pcg(bitcast<u32>(q.z)))) & 1023u) / 1023.0;
     }
     return acc;
+}
+
+// Is this point of a leaf card part of the sprig drawn on it? A twig up the
+// middle with pointed leaves leaving it left and right and one at the tip,
+// or, for conifers, a spray of needles.
+fn sprig(uv: vec2<f32>, needles: bool) -> bool {
+    let p = vec2<f32>(uv.x - 0.5, uv.y);
+    if (abs(p.x) < 0.012 && p.y < 0.80) {
+        return true;
+    }
+    let count = select(7, 13, needles);
+    let half_len = select(0.19, 0.20, needles);
+    let half_wid = select(0.068, 0.013, needles);
+    for (var k = 0; k < count; k++) {
+        let t = (f32(k) + 0.5) / f32(count);
+        var dir = normalize(vec2<f32>(select(-0.85, 0.85, (k & 1) == 1), 0.55));
+        var foot = vec2<f32>(0.0, 0.05 + t * 0.72);
+        if (k == count - 1) {
+            dir = vec2<f32>(0.0, 1.0);    // the leaf at the tip
+            foot = vec2<f32>(0.0, 0.60);
+        }
+        let d = p - (foot + dir * half_len);
+        let along = dot(d, dir) / half_len;
+        let side = abs(d.x * dir.y - d.y * dir.x);
+        if (abs(along) < 1.0 && side < half_wid * (1.0 - along * along)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 struct FOut {
@@ -127,8 +161,8 @@ fn fs(v: VOut) -> FOut {
     let card = ((v.info >> 9u) & 1u) != 0u;
     let px_cm = max(far, 1.0) * 2.0 * params.cam_fwd.w / f32(params.height);   // size of a pixel here, roughly
     if ((mat == 14u || mat == 15u) && card) {
-        // Loose leaves dissolve before they are pixel-sized (they would sparkle).
-        if (pattern < smoothstep(0.9, 2.0, px_cm)) {
+        // Sprigs dissolve before their leaves are pixel-sized (they would sparkle).
+        if (pattern < smoothstep(1.8, 4.5, px_cm) || !sprig(v.uv, mat == 15u)) {
             discard;
         }
         if (dot(n, v.rel) > 0.0) {

@@ -158,6 +158,23 @@ pub fn noise3i(x: i32, y: i32, z: i32, pxz: i32, py: i32, seed: u32) -> f32 {
     lerp(lerp(x00, x10, v), lerp(x01, x11, v), w)
 }
 
+/// Three independent smooth noises at once, each in -1..1, for the price of
+/// one (they share the four lattice hashes). Used where speed matters more
+/// than the quality of the noise.
+pub fn noise3ch(x: i32, z: i32, period: i32, seed: u32) -> [f32; 3] {
+    let (xi, zi) = (x.div_euclid(period), z.div_euclid(period));
+    let fx = x.rem_euclid(period) as f32 / period as f32;
+    let fz = z.rem_euclid(period) as f32 / period as f32;
+    let (u, v) = (fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz));
+    let corner = |dx: i32, dz: i32| hash3(xi + dx, 0x3C, zi + dz, seed);
+    let (a, b, c, d) = (corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1));
+    let ch = |sh: u32| {
+        let f = |h: u32| ((h >> sh) & 1023) as f32 / 511.5 - 1.0;
+        lerp(lerp(f(a), f(b), u), lerp(f(c), f(d), u), v)
+    };
+    [ch(0), ch(10), ch(20)]
+}
+
 fn fbm(x: i32, z: i32, period: i32, octaves: u32, seed: u32) -> f32 {
     let (mut sum, mut amp, mut norm, mut p) = (0.0, 1.0, 0.0, period);
     for i in 0..octaves {
@@ -181,7 +198,7 @@ fn ridged(x: i32, z: i32, period: i32, octaves: u32, seed: u32) -> f32 {
     sum / norm
 }
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -213,7 +230,13 @@ fn natural_height(x: i32, z: i32) -> f32 {
     let step = raw / 130.0;
     let outcrop = (step.floor() + smoothstep(0.30, 0.70, step - step.floor())) * 130.0;
     let bumps = noise2i(x, z, 800, SEED ^ 0x801) * 60.0 + noise2i(x, z, 400, SEED ^ 0x802) * 24.0;
-    (hills + mask * r * 13000.0).clamp(400.0, 24000.0) + outcrop + bumps
+    // Above 125 m the land climbs faster and faster: the hills round the
+    // lakes stay as they are, and the ranges behind them become real
+    // mountains (up to about 400 m) with room for a treeline, bare alpine
+    // slopes and snow.
+    let low = hills + mask * r * 13000.0;
+    let high = (low - 12500.0).max(0.0);
+    (low + high * high / 9000.0).clamp(400.0, 42000.0) + outcrop + bumps
 }
 
 /// Terrain height at a point, as the finest level sees it.
@@ -221,8 +244,24 @@ pub fn surface_height(x: i32, z: i32) -> f32 {
     base_height(x, z) + detail_height(x, z, 1)
 }
 
+/// Snow lies above this height (cm), give or take.
+pub const SNOW_LINE: f32 = 27000.0;
+
+/// The height (cm) above which no tree grows. It wanders by some 15 m.
+pub fn treeline(x: i32, z: i32) -> f32 {
+    18500.0 + noise2i(x, z, 3000, SEED ^ 0x7E1) * 1500.0
+}
+
+/// How tall the grass grows here: 1 = short turf, up to 3.2 in the meadows,
+/// and more in scattered tussocks. Shorter again toward the heights.
+pub fn grass_height(x: i32, z: i32, ground: f32) -> f32 {
+    let meadow = smoothstep(-0.05, 0.25, noise2i(x, z, 2400, SEED ^ 0x6A1) + 0.3 * noise2i(x, z, 500, SEED ^ 0x6A2));
+    let tussock = smoothstep(0.30, 0.42, noise2i(x, z, 70, SEED ^ 0x6A3)) * smoothstep(-0.2, 0.2, noise2i(x, z, 900, SEED ^ 0x6A4));
+    (1.0 + meadow * 2.2 + tussock * 3.0) * (1.0 - 0.6 * smoothstep(15000.0, 21000.0, ground))
+}
+
 /// Forest density in 0..1.
-fn forest(x: i32, z: i32) -> f32 {
+pub fn forest(x: i32, z: i32) -> f32 {
     smoothstep(-0.10, 0.40, noise2i(x, z, 9000, SEED ^ 0xF0) + 0.4 * noise2i(x, z, 2200, SEED ^ 0xF1))
 }
 
@@ -325,8 +364,9 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
             t.hmax = t.hmax.max(h);
             let hv = hash3(px, 17, pz, SEED ^ 0x51);
             let jitter = (hv & 255) as f32 / 255.0;
-            let rocky = slope[i] + jitter * 0.18 > 0.8;
-            let kind = if h > 16800.0 + noise2i(px, pz, 1400, SEED ^ 0x5A0) * 900.0 {
+            // Higher up the grass gives way to bare rock on gentler and gentler slopes.
+            let rocky = slope[i] + jitter * 0.18 > 0.8 - 0.45 * smoothstep(19000.0, 27000.0, h);
+            let kind = if h > SNOW_LINE + noise2i(px, pz, 1400, SEED ^ 0x5A0) * 1500.0 {
                 if slope[i] > 1.5 { K_ROCK } else { K_SNOW }
             } else if h < WATER + 110.0 {
                 K_SAND
@@ -334,7 +374,7 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
                 K_ROCK
             } else if noise2i(px, pz, 1100, SEED ^ 0xD1) + 0.5 * noise2i(px, pz, 260, SEED ^ 0xD2) > 0.42 {
                 K_DIRT
-            } else if s > 64 && h < 15800.0 && forest(px, pz) > 0.55 {
+            } else if s > 64 && h < treeline(px, pz) - 2500.0 && forest(px, pz) > 0.55 {
                 K_FOREST
             } else if s <= 64 && forest(px, pz) > 0.45 && noise2i(px, pz, 300, SEED ^ 0x117) + 0.5 * noise2i(px, pz, 90, SEED ^ 0x118) > 0.08 {
                 K_LITTER
@@ -448,7 +488,9 @@ pub fn natural(l: u32, x: i32, y: i32, z: i32, h: f32, kind: u8, tuft: u8) -> u8
 
 // ---------------------------------------------------------------- features ---
 
-pub const SPHERE: u8 = 0; // ellipsoid with radii h
+pub const SPHERE: u8 = 0; // ellipsoid with radii h; r > 0 makes it ragged (see `Prim::rough`)
+/// A ragged ball reaches at most this many times its smooth radii.
+const ROUGH_REACH: f32 = 1.45;
 pub const BOX: u8 = 1; // half-extents h
 pub const CYL: u8 = 2; // vertical cylinder: radius h.x, half-height h.y
 pub const CONE: u8 = 3; // vertical cone: base centre c, base radius h.x, height h.y
@@ -478,6 +520,8 @@ impl Prim {
     pub fn bounds(&self) -> (Vec3, Vec3) {
         if self.shape == CAPSULE {
             (self.c + self.h * 0.5, self.h.abs() * 0.5 + self.r + 1.0)
+        } else if self.shape == SPHERE && self.r > 0.0 {
+            (self.c, self.h * ROUGH_REACH + 1.0)
         } else {
             (self.c, self.h + 1.0)
         }
@@ -503,8 +547,37 @@ impl Prim {
                 let k = h.z * h.y / (h.z * h.z + h.y * h.y).sqrt();
                 ((d.z.abs() / h.z + d.y / h.y - 1.0) * k).max(-d.y).max(d.x.abs() - h.x)
             }
+            _ if self.r > 0.0 => {
+                // Far outside, the exact shape doesn't matter: skip the noise.
+                let far = (d / (h * ROUGH_REACH)).length();
+                if far > 1.25 {
+                    return (far - 1.0) * h.min_element();
+                }
+                let (wide, top, bottom) = self.rough(p.x, p.z);
+                let radii = Vec3::new(h.x * wide, h.y * if d.y > 0.0 { top } else { bottom }, h.z * wide);
+                ((d / radii).length() - 1.0) * h.min_element()
+            }
             _ => ((d / h).length() - 1.0) * h.min_element(),
         }
+    }
+
+    /// A ragged ball (`SPHERE` with `r` > 0): how much wider, and how much
+    /// taller above and below its centre, it is in the column at world
+    /// (x, z). Foliage clumps use this so they are lumpy masses with tufts
+    /// hanging underneath, not smooth eggs. `r` >= 2 adds leaf-sized detail.
+    fn rough(&self, x: f32, z: f32) -> (f32, f32, f32) {
+        let lobe = ((self.h.x.min(self.h.z) * 0.8) as i32).max(8);
+        // Each clump gets its own stretch of the noise.
+        let (qx, qz) = ((x + self.c.y * 3.7) as i32, (z - self.c.y * 2.3) as i32);
+        let n = noise3ch(qx, qz, lobe, SEED ^ 0x10B0);
+        let (mut wide, mut top, mut bottom) = (0.34 * n[0], 0.44 * n[1], 0.60 * n[2]);
+        if self.r >= 2.0 {
+            let f = noise3ch(qx, qz, 13, SEED ^ 0x10B1);
+            wide += 0.10 * f[0];
+            top += 0.16 * f[1];
+            bottom += 0.22 * f[2];
+        }
+        ((1.0 + wide).clamp(0.6, ROUGH_REACH), (1.0 + top).clamp(0.5, ROUGH_REACH), (1.0 + bottom).clamp(0.45, ROUGH_REACH))
     }
 
     /// The vertical extent (world y, cm) of the shape above the point (dx, dz) from its centre.
@@ -556,6 +629,11 @@ impl Prim {
                 (r < h.x).then(|| (c.y, c.y + h.y * (1.0 - r / h.x)))
             }
             PRISM => (dx.abs() <= h.x && dz.abs() < h.z).then(|| (c.y, c.y + h.y * (1.0 - dz.abs() / h.z))),
+            _ if self.r > 0.0 => {
+                let (wide, top, bottom) = self.rough(c.x + dx, c.z + dz);
+                let q = 1.0 - (dx / (h.x * wide)).powi(2) - (dz / (h.z * wide)).powi(2);
+                (q >= 0.0).then(|| (c.y - h.y * bottom * q.sqrt(), c.y + h.y * top * q.sqrt()))
+            }
             _ => {
                 let q = 1.0 - (dx / h.x) * (dx / h.x) - (dz / h.z) * (dz / h.z);
                 (q >= 0.0).then(|| (c.y - h.y * q.sqrt(), c.y + h.y * q.sqrt()))
@@ -606,75 +684,13 @@ fn house(out: &mut Vec<Prim>) {
     add(LAMP_POS, [8.0, 10.0, 8.0], LAMP, BOX); // the lamp
 }
 
-fn near_house(x: i32, z: i32, r: i32) -> bool {
+pub fn near_house(x: i32, z: i32, r: i32) -> bool {
     (x - HOUSE_X).abs() < 384 + r && (z - HOUSE_Z).abs() < 304 + r
 }
 
 #[inline]
 fn rnd(h: u32, shift: u32) -> f32 {
     ((h >> shift) & 1023) as f32 / 1023.0
-}
-
-/// One tree per 3.2 m grid cell at most, where the forest density allows.
-fn tree(gx: i32, gz: i32, out: &mut Vec<Prim>) {
-    const G: i32 = 320;
-    let h = hash3(gx, 91, gz, SEED ^ 0x7EE);
-    let (x, z) = (gx * G + 40 + (h % 240) as i32, gz * G + 40 + ((h >> 8) % 240) as i32);
-    let h2 = hash3(gx, 92, gz, SEED ^ 0x7EF);
-    if rnd(h2, 0) >= forest(x, z) * 0.42 || near_house(x, z, 520) {
-        return;
-    }
-    let ground = surface_height(x, z);
-    if !(WATER + 190.0..15800.0).contains(&ground) {
-        return;
-    }
-    let slope = (base_height(x + 80, z) - base_height(x - 80, z)).abs().max((base_height(x, z + 80) - base_height(x, z - 80)).abs()) / 160.0;
-    if slope > 0.55 || cave_field(x, ground as i32 - 60, z, false).0 < 0.001 {
-        return;
-    }
-    let p = Vec3::new(x as f32, ground, z as f32);
-    let k = 0.75 + rnd(h2, 10) * 0.7;
-    let conifer = ground > 10500.0 + rnd(h2, 20) * 2500.0 || h2.is_multiple_of(7);
-    // A slight lean, so no two trunks are parallel.
-    let lean = Vec3::new(rnd(h, 2) - 0.5, 0.0, rnd(h, 12) - 0.5) * 0.16;
-    if conifer {
-        let ht = (520.0 + rnd(h, 16) * 300.0) * k;
-        let r = 10.0 * k + 3.0;
-        let top = p + (Vec3::Y + lean) * ht * 0.8;
-        out.push(Prim::capsule(p - Vec3::Y * 25.0, top, r, BARK));
-        for (base, rad, hgt) in [(0.16, 0.30, 0.30), (0.30, 0.26, 0.30), (0.44, 0.21, 0.28), (0.58, 0.16, 0.26), (0.72, 0.11, 0.30)] {
-            let c = p + (Vec3::Y + lean) * ht * base;
-            out.push(Prim { c, h: Vec3::new(ht * rad, ht * hgt, ht * rad), mat: NEEDLES, shape: CONE, r: 0.0 });
-        }
-    } else {
-        // Trunk, then four boughs forking outward and upward; a cluster of
-        // leaves at the end of each bough and one on top.
-        let ht = (270.0 + rnd(h, 16) * 190.0) * k;
-        let r = 9.0 * k + 6.0;
-        let cr = (105.0 + rnd(h, 22) * 50.0) * k;
-        let top = p + (Vec3::Y + lean) * ht;
-        out.push(Prim::capsule(p - Vec3::Y * 25.0, p + (Vec3::Y + lean) * ht * 0.55, r, BARK));
-        out.push(Prim::capsule(p + (Vec3::Y + lean) * ht * 0.55, top, r * 0.7, BARK));
-        let mut tips = vec![top + Vec3::Y * cr * 0.25];
-        for i in 0..4 {
-            let hb = hash3(gx, 100 + i, gz, SEED ^ 0xB10B);
-            let a = i as f32 * 1.571 + rnd(hb, 0) * 1.1;
-            let from = p + (Vec3::Y + lean) * ht * (0.50 + rnd(hb, 10) * 0.28);
-            let reach = ht * (0.30 + rnd(hb, 20) * 0.16);
-            let tip = from + Vec3::new(a.cos() * reach, reach * (0.55 + rnd(hb, 5) * 0.5), a.sin() * reach);
-            out.push(Prim::capsule(from, tip, r * 0.42, BARK));
-            tips.push(tip);
-        }
-        for (i, tip) in tips.iter().enumerate() {
-            let hb = hash3(gx, 120 + i as i32, gz, SEED ^ 0xB10C);
-            let rr = cr * if i == 0 { 0.95 } else { 0.62 + rnd(hb, 0) * 0.25 };
-            out.push(Prim { c: *tip, h: Vec3::new(rr, rr * 0.78, rr), mat: LEAVES, shape: SPHERE, r: 0.0 });
-            // One smaller lobe beside each cluster for an uneven outline.
-            let a = rnd(hb, 10) * TURN;
-            let off = Vec3::new(a.cos(), rnd(hb, 20) - 0.3, a.sin()) * rr * 0.75;
-            out.push(Prim { c: *tip + off, h: Vec3::splat(rr * 0.55), mat: LEAVES, shape: SPHERE, r: 0.0 });
-        }
-    }
 }
 
 /// Boulders: half-buried stone blobs, more of them where the ground is rocky.
@@ -720,7 +736,7 @@ fn boulder(gx: i32, gz: i32, min_r: f32, out: &mut Vec<Prim>) {
 pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
     let s = cell_size(l);
     let mut out = Vec::new();
-    if s > 64 {
+    if s > 256 {
         return out;
     }
     let (x0, z0) = ((cx * CHUNK - 1) * s, (cz * CHUNK - 1) * s);
@@ -728,6 +744,11 @@ pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
     let lo = Vec3::new(x0 as f32, -1e9, z0 as f32);
     let hi = Vec3::new(x1 as f32, 1e9, z1 as f32);
     let mut all = Vec::new();
+    if s > 64 {
+        // Far away only the big trees still show (as one shape each).
+        crate::trees::place(s, (x0, z0), (x1, z1), &mut out);
+        return out;
+    }
     if x0 < HOUSE_X + 440 && x1 > HOUSE_X - 440 && z0 < HOUSE_Z + 380 && z1 > HOUSE_Z - 380 {
         house(&mut all);
     }
@@ -740,12 +761,7 @@ pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
             }
         }
     }
-    let (g, m) = (320, 300);
-    for gz in (z0 - m).div_euclid(g)..=(z1 + m).div_euclid(g) {
-        for gx in (x0 - m).div_euclid(g)..=(x1 + m).div_euclid(g) {
-            tree(gx, gz, &mut all);
-        }
-    }
+    crate::trees::place(s, (x0, z0), (x1, z1), &mut all);
     out.extend(all.into_iter().filter(|p| p.overlaps(lo, hi)));
     out
 }

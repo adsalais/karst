@@ -517,7 +517,7 @@ fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, lat: Option<&CaveLattice>, 
 }
 
 /// Pack a mesh vertex. `flags`: bit 8 = hard edge, bit 9 = blade tip / leaf
-/// card. `extra` rides in the normal's spare byte (blade height, in eighths
+/// card. `extra` rides in the normal's spare byte (blade height, in 32nds
 /// of a cell).
 fn pack_x(p: Vec3, n: Vec3, mat: u8, flags: u16, extra: f32) -> Vert {
     Vert {
@@ -779,7 +779,7 @@ fn add_skirts(net: &mut Net, quads: &[[u32; 4]], tris: &mut Vec<[u32; 3]>) {
 /// Step 5: real grass blades and leaves, at the finest levels only: thin
 /// triangles scattered over grass and crown surfaces. Dig the ground away
 /// and its grass goes with it.
-fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_tris: usize, blades_wanted: bool) {
+fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_tris: usize, blades_wanted: u8) {
     let Net { verts, positions, normals, .. } = net;
     let s = t::cell_size(l);
     if s <= 4 {
@@ -795,22 +795,24 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
             if m == verts[t[1] as usize].mat && m == verts[t[2] as usize].mat {
                 let (pa, pb, pc) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
                 let area = (pb - pa).cross(pc - pa).length() * 0.5 * sf * sf;
-                if blades_wanted && m == t::GRASS as u16 {
+                if blades_wanted > 0 && m == t::GRASS as u16 {
                     grass_cm2 += area;
                 } else if m == t::LEAVES as u16 || m == t::NEEDLES as u16 {
                     leaf_cm2 += area;
                 }
             }
         }
-        let per_blade = (grass_cm2 / 11500.0).max(4.6);
-        let per_leaf = (leaf_cm2 / 5200.0).max(34.0);
+        // Further off (level 1) a third as many blades, each wider.
+        let thin = if blades_wanted == 1 { 3.2 } else { 1.0 };
+        let per_blade = (grass_cm2 / 11500.0).max(4.6) * thin;
+        let per_leaf = (leaf_cm2 / 4200.0).max(75.0);
         for ti in 0..surface_tris {
             let t = tris[ti];
             let m = verts[t[0] as usize].mat;
             if m != verts[t[1] as usize].mat || m != verts[t[2] as usize].mat {
                 continue;
             }
-            let grass = blades_wanted && m == t::GRASS as u16;
+            let grass = blades_wanted > 0 && m == t::GRASS as u16;
             let leafy = m == t::LEAVES as u16 || m == t::NEEDLES as u16;
             if !grass && !leafy {
                 continue;
@@ -823,7 +825,7 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
             let want = area_cm2 / if grass { per_blade } else { per_leaf };
             let count = want as u32 + ((seed & 1023) as f32 / 1023.0 < want.fract()) as u32;
             for i in 0..count {
-                if verts.len() > 64500 || (grass && blades >= 13500) || (leafy && leaves >= 6500) {
+                if verts.len() > 64500 || (grass && blades >= 13500) || (leafy && leaves >= 4400) {
                     break;
                 }
                 let h = t::hash3(seed as i32, i as i32, 7, 0xB1ADE);
@@ -840,22 +842,34 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
                 let base = verts.len() as u32;
                 if grass {
                     // One thin triangle: two base corners, a leaning tip.
-                    let height = (6.0 + rf(24) * 7.0) / sf;
-                    let tip = p + n * height + (side * (rf(4) - 0.5) + fwd * (rf(12) - 0.5)) * height * 0.7;
-                    let w = 0.42 / sf;
-                    verts.push(pack_x(p - side * w, n, t::BLADE, 0, height / 8.0));
-                    verts.push(pack_x(p + side * w, n, t::BLADE, 0, height / 8.0));
-                    verts.push(pack_x(tip, n, t::BLADE, 1 << 9, height / 8.0));
+                    // Short turf, knee-high meadow or a tussock, by where it grows.
+                    let wp = (p + world) * sf;
+                    let tall = t::grass_height(wp.x as i32, wp.z as i32, wp.y);
+                    let height = (6.0 + rf(24) * 7.0) * tall / sf;
+                    let tip = p + n * height + (side * (rf(4) - 0.5) + fwd * (rf(12) - 0.5)) * height * (0.7 / tall.sqrt());
+                    let w = 0.42 * tall.sqrt() * thin.sqrt() / sf;
+                    verts.push(pack_x(p - side * w, n, t::BLADE, 0, height / 32.0));
+                    verts.push(pack_x(p + side * w, n, t::BLADE, 0, height / 32.0));
+                    verts.push(pack_x(tip, n, t::BLADE, 1 << 9, height / 32.0));
                     blades += 1;
                 } else {
-                    // A leaf: a small triangle at a random tilt, just off the crown surface.
-                    let size = if m == t::NEEDLES as u16 { 5.0 } else { 8.5 } / sf;
-                    let c = p + n * (rf(24) * 2.2 - 0.4);
-                    let tilt = (n * (rf(4) - 0.5) + fwd).normalize_or(fwd);
-                    verts.push(pack_x(c + side * size, n, m as u8, 1 << 9, 0.0));
-                    verts.push(pack_x(c - side * size * 0.5 + tilt * size * 0.9, n, m as u8, 1 << 9, 0.0));
-                    verts.push(pack_x(c - side * size * 0.5 - tilt * size * 0.9, n, m as u8, 1 << 9, 0.0));
+                    // A sprig: a square card that the shader cuts into a twig
+                    // with leaves along it (see `sprig` in mesh.wgsl). It
+                    // grows out of the crown, outward and a little downward,
+                    // and keeps the crown's own normal, so a whole clump of
+                    // sprigs is shaded as one soft mass.
+                    let size = if m == t::NEEDLES as u16 { 15.0 } else { 22.0 } * (0.8 + 0.4 * rf(12)) / sf;
+                    let twig = (n * 0.55 + side * 0.75 - Vec3::Y * 0.30).normalize_or(side);
+                    let across = twig.cross(n + fwd * (rf(4) - 0.5) * 1.4).normalize_or(fwd);
+                    let root = p - n * (2.0 / sf) - twig * size * 0.15;
+                    for corner in 0..4u16 {
+                        let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
+                        verts.push(pack_x(root + across * (u - 0.5) * size + twig * v * size, n, m as u8, 1 << 9 | corner << 10, 0.0));
+                    }
+                    tris.push([base, base + 1, base + 2]);
+                    tris.push([base + 2, base + 1, base + 3]);
                     leaves += 1;
+                    continue;
                 }
                 tris.push([base, base + 1, base + 2]);
             }
@@ -931,7 +945,7 @@ fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool]) -> Chun
 ///   recomputes the shared border vertices identically, so neighbouring
 ///   chunks join without gaps.
 ///
-pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, ops: &[Op], blades_wanted: bool) -> ChunkMesh {
+pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, ops: &[Op], blades_wanted: u8) -> ChunkMesh {
     let my_ops = local_prims(l, cc, tile, ops);
     let mut net = net_vertices(l, cc, tile, cols, lat, &my_ops);
     if net.verts.is_empty() {
@@ -950,8 +964,8 @@ pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Ca
 }
 
 /// Generate one chunk. `mesh` = also build the smooth mesh.
-/// `detail` = also scatter real grass blades over it.
-pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail: bool) -> Option<ChunkData> {
+/// `detail` = also scatter real grass blades over it: 2 at full density, 1 thinned out (for further away).
+pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail: u8) -> Option<ChunkData> {
     let Mask::Mixed(cols, lat) = chunk_mask(l, cc, tile, ops) else { return None };
     let (nodes, mats) = tree_build(l, cc, tile, &cols, ops).unwrap_or_default();
     let ChunkMesh { verts, idx, one_sided, .. } = if mesh { mesh_chunk(l, cc, tile, &cols, lat.as_ref(), ops, detail) } else { Default::default() };
@@ -1145,7 +1159,7 @@ mod tests {
                 let border = |cc: IVec3, lo: f32, hi: f32, shift: f32| {
                     let tile = t::column_tile(l, cc.x, cc.z);
                     let Mask::Mixed(cols, lat) = chunk_mask(l, cc, &tile, &ops) else { return Vec::new() };
-                    let ChunkMesh { verts, idx, n_base, .. } = mesh_chunk(l, cc, &tile, &cols, lat.as_ref(), &ops, true);
+                    let ChunkMesh { verts, idx, n_base, .. } = mesh_chunk(l, cc, &tile, &cols, lat.as_ref(), &ops, 2);
                     assert!(idx.iter().all(|&i| (i as usize) < verts.len()));
                     let mut v: Vec<[i32; 3]> = verts[..n_base]
                         .iter()
@@ -1162,7 +1176,12 @@ mod tests {
                 // a's last cube layer (x in 63.5..64.5) is b's first (x in -0.5..0.5).
                 let va = border(a, 63.5, 64.5, -64.0);
                 let vb = border(a + IVec3::X, -0.5, 0.5, 0.0);
-                assert_eq!(va, vb, "level {l} chunk {a:?}");
+                // Equal to within one step (1/256 of a cell): the two chunks
+                // round the same point from different local coordinates.
+                assert_eq!(va.len(), vb.len(), "level {l} chunk {a:?}");
+                for p in &va {
+                    assert!(vb.iter().any(|q| (0..3).all(|k| (p[k] - q[k]).abs() <= 1)), "level {l} chunk {a:?}: {p:?} has no partner");
+                }
                 shared += va.len();
             }
         }

@@ -132,7 +132,7 @@ pub struct Renderer {
     compute_pipelines: Vec<wgpu::ComputePipeline>,
     compute_bgl: wgpu::BindGroupLayout,
     /// The repeating 3D texture of fine rock detail, and how it is sampled.
-    detail: (wgpu::TextureView, wgpu::Sampler),
+    detail: ([wgpu::TextureView; 3], wgpu::Sampler),
     /// Two bind groups: the history buffers swap roles every frame.
     compute_bg: [wgpu::BindGroup; 2],
     parity: std::cell::Cell<usize>,
@@ -280,6 +280,26 @@ impl Renderer {
                 storage_entry(9, cs, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 10,
+                    visibility: cs,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: cs,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
                     visibility: cs,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -523,10 +543,10 @@ impl Renderer {
         GBuffer { pos: tex("g position", GPOS_FORMAT), nrm: tex("g normal", GNRM_FORMAT), depth: tex("depth", DEPTH_FORMAT) }
     }
 
-    /// Uploads the fine-detail texture (see `detail.rs`) with all its coarser versions.
-    fn make_detail(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, wgpu::Sampler) {
-        let levels = crate::detail::rock();
+    /// Uploads the fine-detail textures (see `detail.rs`: rock, grain, fibre) with all their coarser versions.
+    fn make_detail(device: &wgpu::Device, queue: &wgpu::Queue) -> ([wgpu::TextureView; 3], wgpu::Sampler) {
         let n = crate::detail::SIZE as u32;
+        let views = [crate::detail::rock(), crate::detail::grain(), crate::detail::fibre()].map(|levels| {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rock detail"),
             size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n },
@@ -547,6 +567,8 @@ impl Renderer {
                 wgpu::Extent3d { width: m, height: m, depth_or_array_layers: m },
             );
         }
+        tex.create_view(&Default::default())
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("detail sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -557,7 +579,7 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        (tex.create_view(&Default::default()), sampler)
+        (views, sampler)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -572,7 +594,7 @@ impl Renderer {
         work: &wgpu::Buffer,
         g: &GBuffer,
         hist: &[wgpu::Buffer; 2],
-        detail: &(wgpu::TextureView, wgpu::Sampler),
+        detail: &([wgpu::TextureView; 3], wgpu::Sampler),
     ) -> [wgpu::BindGroup; 2] {
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
@@ -592,7 +614,9 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&g.nrm) },
                     e(8, prev),
                     e(9, cur),
-                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&detail.0) },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&detail.0[0]) },
+                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&detail.0[1]) },
+                    wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&detail.0[2]) },
                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&detail.1) },
                 ],
             })
