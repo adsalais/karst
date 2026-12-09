@@ -874,6 +874,9 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
         // frame gets one new sample per pixel. The image saved is the last frame.
         let mut prev = cam;
         let mut pass_ms = [0.0f64; 5];
+        // `--freeze`: the clock stands still (no wind, ripples or drifting
+        // clouds), to tell animation apart from rendering noise.
+        let freeze = args.iter().any(|a| a == "--freeze");
         for i in 0..moving {
             let (fwd, right, _) = cam.basis();
             // With --hold the camera stays put and only time advances: what
@@ -895,7 +898,7 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
             st.set_camera(cam.pos);
             st.pump(&mut r, Duration::from_millis(2));
             visible(&cam, &settings, &st, w, h, &mut draws);
-            let p = make_params(&cam, &prev, history_cap(&settings, if hold { i.saturating_sub(moving - settle.min(moving)) } else { 0 }, false), time + i as f32 / 60.0, &settings, &st, w, h, i, if hold { moving - settle.min(moving) } else { i }, 0, 2);
+            let p = make_params(&cam, &prev, history_cap(&settings, if hold { i.saturating_sub(moving - settle.min(moving)) } else { 0 }, false), time + if freeze { 0.0 } else { i as f32 / 60.0 }, &settings, &st, w, h, i, if hold { moving - settle.min(moving) } else { i }, 0, 2);
             r.trace_only(&p, &draws);
             r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
             if let Some(ms) = r.gpu_ms() {
