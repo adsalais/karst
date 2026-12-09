@@ -179,7 +179,8 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
         height: h,
         frame,
         samples,
-        // bit 0: target needs gamma applied by the shader, bit 1: hide the crosshair
+        // bit 0: target needs gamma applied by the shader, bit 1: hide the crosshair,
+        // bit 2: loading screen, with its progress in bits 8-15 and its strength in bits 16-23
         gamma_correct: display_flags,
         exposure: s.exposure,
         num_rings: st.num_rings as u32,
@@ -305,6 +306,12 @@ struct App {
     light_changed: bool,
     /// For this many frames after an edit, arriving chunks restart the lighting history.
     relight_frames: u32,
+    /// Loading screen: still waiting for the first chunks, the most that were
+    /// ever outstanding (for the progress bar), and how strongly the screen
+    /// shows (1 while loading, then fading to 0).
+    loading: bool,
+    load_peak: usize,
+    load_veil: f32,
     /// Frames since the camera or the scene last changed (lighting keeps refining).
     still_frames: u32,
     /// Frames in which the camera moved (see `make_params`).
@@ -593,7 +600,24 @@ impl ApplicationHandler for App {
                 self.update(dt);
                 let (Some(r), Some(st)) = (&mut self.renderer, &mut self.streamer) else { return };
                 st.set_camera(self.cam.pos);
-                if st.pump(r, Duration::from_millis(4)) {
+                // Loading screen: from the start until everything first asked
+                // for has arrived, then it fades away.
+                if self.loading {
+                    self.load_peak = self.load_peak.max(st.outstanding);
+                    if st.outstanding == 0 && self.frame > 2 {
+                        self.loading = false;
+                    }
+                } else {
+                    self.load_veil = (self.load_veil - real_dt / 0.7).max(0.0);
+                }
+                let load_flags = if self.load_veil > 0.0 {
+                    let done = 1.0 - st.outstanding as f32 / self.load_peak.max(1) as f32;
+                    4 | ((done.clamp(0.0, 1.0) * 255.0) as u32) << 8 | ((self.load_veil * 255.0) as u32) << 16
+                } else {
+                    0
+                };
+                // (While it shows, more of each frame goes to taking in chunks.)
+                if st.pump(r, Duration::from_millis(if self.loading { 14 } else { 4 })) {
                     self.samples = 0;
                     // Chunks arriving while you walk only refine what is
                     // already lit, so the lighting history is kept. (Dropping
@@ -617,7 +641,7 @@ impl ApplicationHandler for App {
                 if !camera_still(&self.cam, &self.prev_cam) {
                     self.motion = self.motion.wrapping_add(1);
                 }
-                let p = make_params(&self.cam, &self.prev_cam, history, self.time as f32, &self.settings, st, r.width, r.height, self.frame, self.motion, out_samples, r.gamma_correct() as u32);
+                let p = make_params(&self.cam, &self.prev_cam, history, self.time as f32, &self.settings, st, r.width, r.height, self.frame, self.motion, out_samples, r.gamma_correct() as u32 | load_flags);
                 visible(&self.cam, &self.settings, st, r.width, r.height, &mut self.draws);
                 r.render(&p, &self.draws);
                 self.prev_cam = self.cam;
@@ -766,6 +790,9 @@ fn main() {
         prev_cam: cam,
         light_changed: true,
         relight_frames: 0,
+        loading: true,
+        load_peak: 0,
+        load_veil: 1.0,
         still_frames: 0,
         motion: 0,
         time: arg(&args, "--time").unwrap_or(0.0),

@@ -49,7 +49,7 @@ struct Form {
 
 fn form(sp: Species) -> Form {
     match sp {
-        Species::Oak => Form { height: (1100.0, 1900.0), girth: 0.024, fork: (0.26, 0.38), boughs: (5, 7), reach: (0.32, 0.44), pitch: (0.25, 0.80), rise: 0.40, clump: 0.125, flat: 0.68, lean: 0.07, leaf: t::LEAVES },
+        Species::Oak => Form { height: (1300.0, 2100.0), girth: 0.036, fork: (0.26, 0.38), boughs: (5, 7), reach: (0.32, 0.44), pitch: (0.25, 0.80), rise: 0.40, clump: 0.125, flat: 0.68, lean: 0.07, leaf: t::LEAVES },
         Species::Camphor => Form { height: (2400.0, 3300.0), girth: 0.030, fork: (0.22, 0.32), boughs: (7, 9), reach: (0.36, 0.46), pitch: (0.20, 0.85), rise: 0.45, clump: 0.105, flat: 0.72, lean: 0.05, leaf: t::LEAVES },
         Species::Birch => Form { height: (900.0, 1500.0), girth: 0.012, fork: (0.40, 0.55), boughs: (4, 6), reach: (0.15, 0.22), pitch: (0.70, 1.10), rise: 0.20, clump: 0.085, flat: 1.00, lean: 0.05, leaf: t::LEAVES },
         Species::Pine => Form { height: (800.0, 1500.0), girth: 0.020, fork: (0.50, 0.65), boughs: (4, 6), reach: (0.28, 0.40), pitch: (-0.05, 0.30), rise: 0.10, clump: 0.150, flat: 0.36, lean: 0.24, leaf: t::NEEDLES },
@@ -88,6 +88,8 @@ struct Sink<'a> {
     leaf: u8,
     /// Bounding box of the clumps merged so far.
     merged: Option<(Vec3, Vec3)>,
+    /// Leaves on twigs instead of masses of foliage, where the cells are fine enough.
+    twiggy: bool,
 }
 
 impl Sink<'_> {
@@ -133,6 +135,13 @@ impl Sink<'_> {
 /// Grows one tree standing at `foot` (cm) into `out`, for cells `s` cm wide.
 /// `age` scales it: 1 = full-grown, 0.3 = a young tree.
 pub fn grow(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut Vec<Prim>) {
+    grow_as(sp, foot, seed, age, s, out, false)
+}
+
+/// As `grow`. With `twiggy`, a tree seen up close (4 cm cells) has no
+/// masses of foliage: its branches divide down to twigs, and the leaves grow
+/// on the twigs (only the oak does this so far).
+pub fn grow_as(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut Vec<Prim>, twiggy: bool) {
     let f = form(sp);
     let mut rng = Rng(seed);
     let ht = rng.range(f.height) * age;
@@ -140,7 +149,7 @@ pub fn grow(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut Vec<
     let r0 = ht * f.girth * (0.6 + 0.4 * age);
     let lean = rng.around() * f.lean * rng.unit();
     let up = (Vec3::Y + lean).normalize();
-    let mut sink = Sink { s: s as f32, out, leaf: f.leaf, merged: None };
+    let mut sink = Sink { s: s as f32, out, leaf: f.leaf, merged: None, twiggy };
 
     if sp == Species::Bush {
         // Three habits: a rounded shrub of many small clumps, a low
@@ -208,6 +217,12 @@ pub fn grow(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut Vec<
         return;
     }
 
+    if sp == Species::Oak {
+        oak(&mut sink, &mut rng, foot, up, ht, r0, age);
+        sink.finish();
+        return;
+    }
+
     // --- Trunk: up to the fork in two pieces that wander a little, flaring
     // into the ground, then a thinner leader on to the top.
     let fork_h = ht * rng.range(f.fork);
@@ -236,7 +251,6 @@ pub fn grow(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut Vec<
         let v = |sh: u32| 0.80 + 0.45 * ((k >> sh) & 255) as f32 / 255.0;
         Vec3::new(r * v(0), r * f.flat * (0.85 + 0.3 * ((k >> 24) & 255) as f32 / 255.0), r * v(8))
     };
-    let open = sp == Species::Oak;
     for i in 0..n {
         let az = turn0 + (i as f32 + rng.range((-0.3, 0.3))) * t::TURN / n as f32;
         let pitch = rng.range(f.pitch);
@@ -250,35 +264,6 @@ pub fn grow(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut Vec<
         let rb = r0 * (0.42 - along * 0.15);
         sink.stick(from, mid, rb);
         sink.stick(mid, tip, rb * 0.65);
-        if open {
-            // An open crown: the bough forks into branches that stay
-            // visible, each carrying a few small flat pads of leaves with
-            // sky between them.
-            let pad = |sink: &mut Sink, rng: &mut Rng, at: Vec3, k: f32| {
-                let rp = ht * 0.062 * k * rng.range((0.8, 1.25));
-                sink.clump(at + Vec3::Y * rp * 0.35, Vec3::new(rp * rng.range((0.95, 1.45)), rp * rng.range((0.55, 0.85)), rp * rng.range((0.95, 1.45))));
-            };
-            let side = Vec3::new(-dir.z, 0.0, dir.x).normalize_or(Vec3::X);
-            let twigs = rng.count((3, 4));
-            for j in 0..twigs {
-                let p0 = from.lerp(mid, 0.75).lerp(tip, (j as f32 + rng.unit()) / twigs as f32 * 0.8);
-                let turn = if j % 2 == 0 { 1.0 } else { -1.0 } * rng.range((0.5, 1.1));
-                let d = (dir * turn.cos() + side * turn.sin() + Vec3::Y * rng.range((0.0, 0.55))).normalize();
-                let e = p0 + d * len * rng.range((0.30, 0.52));
-                sink.stick(p0, e, rb * 0.42);
-                pad(&mut sink, &mut rng, e, 1.0);
-                for _ in 0..rng.count((2, 3)) {
-                    let at = p0.lerp(e, rng.range((0.45, 0.85))) + rng.around() * ht * 0.035 + Vec3::Y * ht * rng.range((0.0, 0.03));
-                    let k = rng.range((0.55, 0.9));
-                    pad(&mut sink, &mut rng, at, k);
-                }
-            }
-            pad(&mut sink, &mut rng, tip, 1.15);
-            let back = tip - dir * len * 0.14 + rng.around() * ht * 0.04 + Vec3::Y * ht * 0.03;
-            pad(&mut sink, &mut rng, back, 0.9);
-            sink.group();
-            continue;
-        }
         let rc = rc0 * rng.range((0.85, 1.20));
         sink.clump(tip + Vec3::Y * rc * f.flat * 0.3, squash(rc));
         sink.clump(mid.lerp(tip, 0.35) + Vec3::Y * rc * f.flat * 0.75, squash(rc * 0.82));
@@ -291,16 +276,179 @@ pub fn grow(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut Vec<
         }
     }
     // --- The top: a big clump on the leader and a ring of smaller ones.
-    let rc = rc0 * if open { 0.62 } else { 1.25 };
+    let rc = rc0 * 1.25;
     sink.clump(top + Vec3::Y * rc * f.flat * 0.4, squash(rc));
-    for _ in 0..if open { 5 } else { 3 } {
-        let c = top + rng.around() * rc * if open { 1.7 } else { 0.95 } - Vec3::Y * rc * rng.range((0.1, 0.6));
-        if open {
-            sink.stick(top - up * rc, c, r0 * 0.14);
-        }
+    for _ in 0..3 {
+        let c = top + rng.around() * rc * 0.95 - Vec3::Y * rc * rng.range((0.1, 0.6));
         sink.clump(c, squash(rc * rng.range((0.6, 0.85))));
     }
     sink.finish();
+}
+
+/// How far an oak's crown reaches sideways and how big its leaf pads are, as
+/// fractions of its height.
+const OAK_REACH: f32 = 0.64;
+const OAK_PAD: f32 = 0.098;
+
+/// An old field oak, after photographs: a short massive trunk that divides
+/// low into a few great limbs; these fork again and again, crookedly, out to
+/// a dome wider than the tree is tall, whose lowest boughs run level. The
+/// leaves sit in many small masses on the outside of the dome, so the inside
+/// is open and its branches show.
+///
+/// The crown is grown backwards: first the points on the dome where foliage
+/// should be, then limbs that divide until each point has its own twig.
+fn oak(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, age: f32) {
+    // In a wood an oak is drawn up toward the light: a longer trunk and a
+    // narrow crown. Alone in a field it spreads.
+    let open = 1.0 - t::smoothstep(0.15, 0.5, t::forest(foot.x as i32, foot.z as i32));
+    // (An old one carries its first limbs at least 3 m up.)
+    let fork_h = (ht * (rng.range((0.17, 0.25)) + 0.2 * (1.0 - open))).max(330.0 * age.min(1.0));
+    let fork = foot + up * fork_h;
+    // The trunk tapers from a swollen foot to the fork.
+    sink.stick(foot - Vec3::Y * 30.0, foot + up * r0 * 0.7, r0 * 1.12);
+    taper(sink, foot, foot + up * fork_h * 0.5 + rng.around() * r0 * 0.25, fork, r0 * 1.04, r0 * 0.86, 4);
+    // Buttress roots: each leaves the trunk a little way up, sweeps out and
+    // down, thins to nothing as it enters the ground, and forks on the way.
+    let roots = 5 + (rng.unit() * 3.0) as u32;
+    let turn = rng.unit() * t::TURN;
+    for i in 0..roots {
+        let az = turn + (i as f32 + rng.range((-0.3, 0.3))) * t::TURN / roots as f32;
+        let d = Vec3::new(az.cos(), 0.0, az.sin());
+        let side = Vec3::new(-d.z, 0.0, d.x);
+        let start = foot + d * r0 * 0.45 + Vec3::Y * r0 * rng.range((1.3, 2.3));
+        let reach = r0 * rng.range((2.6, 4.2));
+        let end = foot + (d + side * rng.range((-0.35, 0.35))) * reach - Vec3::Y * r0 * 0.45;
+        let knee = foot + d * (r0 * 1.25 + reach * 0.25) + side * reach * rng.range((-0.15, 0.15)) + Vec3::Y * r0 * rng.range((0.25, 0.5));
+        let thick = r0 * rng.range((0.34, 0.5));
+        taper(sink, start, knee, end, thick, thick * 0.22, 5);
+        // The fork: a thinner root leaving at the knee, to one side.
+        let to = if rng.unit() < 0.5 { 1.0 } else { -1.0 };
+        let end2 = knee + (d * 0.6 + side * to * rng.range((0.5, 0.9))) * reach * 0.6 - Vec3::Y * r0 * 0.7;
+        taper(sink, knee, knee.lerp(end2, 0.5) + Vec3::Y * r0 * 0.1, end2, thick * 0.6, thick * 0.15, 3);
+    }
+
+    // Points on the dome, evenly spread (a spiral), from a little below the
+    // fork up to the top.
+    let n = (((13.0 + 17.0 * open) * age.powf(1.5)) as usize).clamp(5, 38);
+    let (rx, ry) = (ht * OAK_REACH * (0.75 + 0.25 * age) * (0.5 + 0.5 * open), ht - fork_h);
+    let turn0 = rng.unit() * t::TURN;
+    let squash = rng.range((0.85, 1.0));
+    let mut ends: Vec<(f32, Vec3)> = (0..n)
+        .map(|i| {
+            let az = turn0 + i as f32 * 2.399_963 + rng.range((-0.25, 0.25));
+            let y = 0.04 + 0.96 * (i as f32 + rng.unit()) / n as f32;
+            let flat = (1.0 - y * y).max(0.0).sqrt();
+            let k = rng.range((0.84, 1.0));
+            (az.rem_euclid(t::TURN), fork + Vec3::new(az.cos() * flat * rx, y * ry * 0.96, az.sin() * flat * rx * squash) * k)
+        })
+        .collect();
+    // The great limbs: each takes a sector of the dome.
+    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let limbs = ((n as f32 / 6.0).round() as usize).clamp(2, 5);
+    let all: Vec<Vec3> = ends.iter().map(|e| e.1).collect();
+    for part in all.chunks(n.div_ceil(limbs)) {
+        let mut part = part.to_vec();
+        // The body of the crown: one mass per limb, set back from the
+        // dome, that the leaf masses at the twig ends stand out from as
+        // lumps. Seen from the side an old oak is a solid dome; from below
+        // it is open, with its limbs showing.
+        if part.len() >= 3 && !(sink.twiggy && sink.s <= 16.0) {
+            let c = part.iter().copied().sum::<Vec3>() / part.len() as f32;
+            let ext = part.iter().map(|e| (*e - c).length()).fold(0.0, f32::max);
+            let at = c.lerp(fork + up * ry * 0.5, 0.22);
+            let radii = Vec3::new(ext * 0.66, (ext * 0.55).min(ry * 0.4), ext * 0.66);
+            sink.clump(at, radii);
+        }
+        let r = r0 * 0.85 * (part.len() as f32 / n as f32).powf(0.42);
+        let c = part.iter().copied().sum::<Vec3>() / part.len() as f32;
+        let heading = ((c - fork).normalize_or(up) * 0.45 + up).normalize();
+        limb(sink, rng, fork - up * r0 * 0.5, r, &mut part, ht, heading);
+        sink.group();
+    }
+}
+
+/// A curved, tapering piece of wood from `a` to `b`, bending toward `ctrl`,
+/// as a chain of `n` sticks.
+fn taper(sink: &mut Sink, a: Vec3, ctrl: Vec3, b: Vec3, r_a: f32, r_b: f32, n: u32) {
+    let at = |k: u32| {
+        let u = k as f32 / n as f32;
+        a.lerp(ctrl, u).lerp(ctrl.lerp(b, u), u)
+    };
+    for k in 0..n {
+        sink.stick(at(k), at(k + 1), r_a + (r_b - r_a) * (k as f32 + 0.5) / n as f32);
+    }
+}
+
+/// One limb of an oak and everything it carries: it runs part of the way
+/// toward the points it must reach, with a kink, then divides in two.
+///
+/// `heading` is the direction the wood it grows from was running: the limb
+/// leaves that way and curves into its own, and it tapers along its length,
+/// so forks are smooth joints, not sticks stuck together.
+fn limb(sink: &mut Sink, rng: &mut Rng, from: Vec3, r: f32, ends: &mut [Vec3], ht: f32, heading: Vec3) {
+    let n = ends.len();
+    let centre = ends.iter().copied().sum::<Vec3>() / n as f32;
+    let to = if n == 1 { centre } else { from.lerp(centre, rng.range((0.42, 0.58))) };
+    let run = to - from;
+    // Crooked: the middle is pushed aside and a little upward, so limbs arch.
+    let aside = run.cross(Vec3::new(rng.unit() - 0.5, rng.unit() - 0.5, rng.unit() - 0.5)).normalize_or_zero();
+    let bend = from.lerp(to, rng.range((0.4, 0.6))) + aside * run.length() * 0.2 + Vec3::Y * run.length() * 0.09;
+    let ctrl = bend.lerp(from + heading * run.length() * 0.5, 0.5);
+    let r_end = r * 0.8;
+    taper(sink, from, ctrl, to, r, r_end, if r > 10.0 { 5 } else if r > 4.0 { 3 } else { 1 });
+    let elbow = from.lerp(ctrl, 0.5).lerp(ctrl.lerp(to, 0.5), 0.5);
+    let heading = (to - ctrl).normalize_or(heading);
+    if n == 1 {
+        // A twig end: a mass of leaves, with smaller ones around and behind
+        // it so the dome's outline is lumpy.
+        let rp = ht * OAK_PAD * rng.range((0.85, 1.25));
+        if sink.twiggy && sink.s <= 16.0 {
+            // The branch ends in a few sprays: a fan of twigs reaching up
+            // and out, inside a generous lumpy mass that the mesher fills
+            // with leaves on finer, virtual twigs (see `chunk::twig_leaves`).
+            // The masses are the tree's foliage from a distance too: there
+            // is no other, bigger shape over them.
+            for _ in 0..5 {
+                let at = elbow.lerp(to, rng.range((0.35, 1.1))) + rng.around() * rp * rng.range((0.25, 1.0)) + Vec3::Y * rp * rng.range((-0.35, 0.55));
+                let w = rp * rng.range((0.40, 0.62));
+                let from = elbow.lerp(to, rng.range((0.3, 0.9)));
+                sink.stick(from, at, 4.5);
+                let radii = Vec3::new(w * rng.range((1.25, 1.6)), w * rng.range((0.9, 1.15)), w * rng.range((1.25, 1.6)));
+                sink.out.push(Prim { c: at + Vec3::Y * w * 0.3, h: radii, mat: t::SHADE, shape: SPHERE, r: 4.0 });
+                let out_from = (at - from).normalize_or(Vec3::X);
+                for _ in 0..7 {
+                    let d = (rng.around() + out_from * 0.4 + Vec3::Y * rng.range((-0.1, 0.9))).normalize_or(Vec3::X);
+                    let tip = at + d * w * rng.range((0.7, 1.3));
+                    if sink.s <= 4.0 {
+                        sink.out.push(Prim::capsule(at, tip, 3.4, t::TWIG));
+                    }
+                }
+            }
+            return;
+        }
+        let mut pad = |at: Vec3, k: f32, rng: &mut Rng| {
+            let rp = rp * k;
+            sink.clump(at, Vec3::new(rp * rng.range((0.9, 1.35)), rp * rng.range((0.65, 0.9)), rp * rng.range((0.9, 1.35))));
+        };
+        pad(to + Vec3::Y * rp * 0.3, 1.0, rng);
+        for _ in 0..2 {
+            let at = to + rng.around() * rp * rng.range((0.8, 1.3)) + Vec3::Y * rp * rng.range((-0.45, 0.5));
+            let k = rng.range((0.55, 0.85));
+            pad(at, k, rng);
+        }
+        return;
+    }
+    // Divide the points in two along the direction they are most spread in.
+    let far = ends.iter().copied().max_by(|a, b| (*a - centre).length_squared().total_cmp(&(*b - centre).length_squared())).unwrap();
+    let axis = (far - centre).normalize_or(Vec3::X);
+    ends.sort_by(|a, b| a.dot(axis).total_cmp(&b.dot(axis)));
+    let cut = if n <= 3 { 1 } else { ((n as f32 * rng.range((0.35, 0.65))) as usize).clamp(1, n - 1) };
+    let (a, b) = ends.split_at_mut(cut);
+    for half in [a, b] {
+        let rc = (r_end * 1.04 * (half.len() as f32 / n as f32).powf(0.42)).max(2.2);
+        limb(sink, rng, to, rc, half, ht, heading);
+    }
 }
 
 /// Farthest a tree's shapes can lie from its foot, sideways (cm).
@@ -308,6 +456,9 @@ fn spread(sp: Species) -> f32 {
     let f = form(sp);
     if sp == Species::Bush {
         return f.height.1 * 1.7 * 0.9;
+    }
+    if sp == Species::Oak {
+        return f.height.1 * (OAK_REACH + OAK_PAD * 4.2);
     }
     f.height.1 * (f.reach.1 + f.clump * 5.2 + f.lean * 1.6 + 0.02)
 }
@@ -374,6 +525,14 @@ const LAYERS: [Layer; 4] = [
 
 /// All tree shapes that can touch the box x0..x1, z0..z1 (cm), for cells `s` cm wide.
 pub fn place(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<Prim>) {
+    // The house oak: one full-grown oak planted by hand, on your left as
+    // you face the door.
+    let (hx, hz) = (t::HOUSE_X + 900, t::HOUSE_Z - 650);
+    let m = spread(Species::Oak).ceil() as i32;
+    let m = m * 13 / 10;   // it is older and bigger than any other
+    if x0 - m < hx && hx < x1 + m && z0 - m < hz && hz < z1 + m {
+        grow_as(Species::Oak, Vec3::new(hx as f32, t::surface_height(hx, hz), hz as f32), 0x0A4, 1.25, s, out, true);
+    }
     for (li, layer) in LAYERS.iter().enumerate() {
         if s > layer.max_cell {
             continue;

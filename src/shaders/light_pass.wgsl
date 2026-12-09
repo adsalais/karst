@@ -21,7 +21,7 @@ fn surf_from_hit(h: Hit) -> Surf {
     s.ns = h.normal;
     s.alb = albedo(h.mat, h.cell, params.rings[h.ring].cell);
     s.emis = emission(h.mat);
-    s.foliage = h.mat == 14u || h.mat == 15u;
+    s.foliage = h.mat == 14u || h.mat == 15u || h.mat == 23u;
     s.lift = 0.02;
     s.t_min = 0.0;
     return s;
@@ -113,10 +113,23 @@ fn light_at(first: Surf) -> Light {
             // the long ones skimming the ground toward a low sun, and most of
             // them are on their way into a hillside: counting them as clear
             // let dawn light through the mountain the sun was still behind.
-            let sh = trace(p, s.ring, sd, params.lod_secondary, SHADOW_STEPS, min(s.t_min / max(gndl, 0.15), 10.0));
+            var sh = trace(p, s.ring, sd, params.lod_secondary, SHADOW_STEPS, min(s.t_min / max(gndl, 0.15), 10.0));
+            // A mass of leaves round a spray of twigs (material 23) is not a
+            // wall: the sun gets through, losing part of its light for
+            // every 70 cm of foliage. So the leaves drawn inside such a
+            // mass are lit, less and less with depth, and the shade under
+            // the tree is soft.
+            var through = 1.0;
+            for (var k = 0u; k < 3u && b == 0u && sh.hit && sh.mat == 23u; k++) {
+                through *= 0.62;
+                sh = trace(sh.pos + sd * (70.0 / params.rings[sh.ring].cell), sh.ring, sd, params.lod_secondary, SHADOW_STEPS, 0.0);
+            }
+            if (b == 0u && sh.hit && sh.mat == 23u) {
+                out.vis = through * 0.5;   // deep inside: a little still filters down
+            }
             if (!sh.hit && !sh.spent) {
                 if (b == 0u) {
-                    out.vis = 1.0;
+                    out.vis = through;
                 } else {
                     out.ind += thr * s.alb * sun_c * max(dot(s.ns, sd), 0.0);
                 }
@@ -649,7 +662,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             busy = select(1.0, ACTIVE_FRAMES, h.busy >= 1.0);
         }
         L = mix(h.L, L, 1.0 / count);
-        shaft = mix(h.shaft, shaft, max(1.0 / count, 0.08));
+        shaft = mix(h.shaft, shaft, max(1.0 / count, 0.04));
         lamp = mix(h.lamp, lamp, 1.0 / count);
     }
     hist_cur[i] = L;
