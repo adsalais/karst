@@ -133,18 +133,18 @@ struct Hit {
     cell: vec3<i32>,    // world cell coordinate (in `ring` cells)
 };
 
+// Bit `b` (0..63) of a node's mask says whether child `b` exists; the
+// children that do are stored in order, so a child's place is the number of
+// bits below its own.
 fn has_bit(n: Node, b: u32) -> bool {
-    if (b < 32u) {
-        return ((n.mask_lo >> b) & 1u) != 0u;
-    }
-    return ((n.mask_hi >> (b - 32u)) & 1u) != 0u;
+    let word = select(n.mask_lo, n.mask_hi, b >= 32u);
+    return ((word >> (b & 31u)) & 1u) != 0u;
 }
 
 fn rank_below(n: Node, b: u32) -> u32 {
-    if (b < 32u) {
-        return countOneBits(n.mask_lo & ((1u << b) - 1u));
-    }
-    return countOneBits(n.mask_lo) + countOneBits(n.mask_hi & ((1u << (b - 32u)) - 1u));
+    let high = b >= 32u;
+    let word = select(n.mask_lo, n.mask_hi, high);
+    return countOneBits(word & ((1u << (b & 31u)) - 1u)) + select(0u, countOneBits(n.mask_lo), high);
 }
 
 fn mat_at(i: u32) -> u32 {
@@ -166,7 +166,8 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
     let R = params.ring_chunks;
     let R4 = R / 4u;
     let super_words = R4 * R4 * R4 / 32u;
-    let W = f32(R) * 64.0;
+    let grid_words = R * R * R;
+    let Wi = vec3<i32>(i32(R) * 64);
     let tiny = vec3<f32>(1e-7);
     let sgn = select(vec3<f32>(-1.0), vec3<f32>(1.0), rd_in >= vec3<f32>(0.0));
     let rd = select(rd_in, sgn * tiny, abs(rd_in) < tiny);
@@ -175,74 +176,86 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
     let eps = 1.0 / 256.0;
 
     var L = ring_in;
+    var ring_origin = params.rings[L].origin;
     var o = o_in;
     var t = 0.0;        // distance in cells of ring L
     var pos = o;        // lookup position: always strictly inside the cell being examined
-    var axis = 1u;
+    var entered = vec3<bool>(false, true, false); // the axis the ray crossed to enter the current cell
+    var super_base = L * super_words;
+    var grid_base = L * grid_words;
+    // The nodes the last step went through, from the chunk's root down, and
+    // the cell it looked up. The next step starts from the deepest of them
+    // that still holds its cell, instead of from the top.
+    var path: array<u32, 3>;
+    var have = 0u;
+    var last = vec3<i32>(0);
 
     for (var i = 0u; i < max_steps; i++) {
-        var up = any(pos < vec3<f32>(0.0)) || any(pos >= vec3<f32>(W));
-        var cell_min = vec3<f32>(0.0);
-        var cell_size = 0.0;
+        // All sizes are powers of two, so the cell holding `pos` at every
+        // level is a matter of shifting its whole-number coordinates.
+        let ip = vec3<i32>(floor(pos));
+        var up = any(ip < vec3<i32>(0)) || any(ip >= Wi);
+        var shift = 0u;     // the empty cell found is 2^shift cells wide
         var found = false;
         var mat = 0u;
 
         if (!up) {
-            let cc = vec3<i32>(floor(pos * (1.0 / 64.0)));
-            let wc = params.rings[L].origin + cc;
-            let sc = (wc >> vec3<u32>(2u)) & vec3<i32>(i32(R4) - 1);
-            let sbit = u32(sc.x) + R4 * (u32(sc.z) + R4 * u32(sc.y));
-            let sword = supers[L * super_words + (sbit >> 5u)];
-            if (((sword >> (sbit & 31u)) & 1u) == 0u) {
-                // 4x4x4 chunks of nothing.
-                cell_min = floor(pos * (1.0 / 256.0)) * 256.0;
-                cell_size = 256.0;
-            } else {
-                let tc = wc & vec3<i32>(i32(R) - 1);
-                let g = grid[L * R * R * R + u32(tc.x) + R * (u32(tc.z) + R * u32(tc.y))];
-                if (g == NOT_LOADED && L + 1u < params.num_rings) {
-                    up = true;
-                } else if (g >= NOT_LOADED) {
-                    cell_min = vec3<f32>(cc) * 64.0;
-                    cell_size = 64.0;
+            let moved = ip ^ last;
+            let m = u32(moved.x | moved.y | moved.z);
+            // ... and no deeper than the distance allows: a node that has
+            // shrunk to about a pixel since is drawn as one block (see below).
+            let tl = t * lod;
+            var depth = min(min(have, u32(m < 64u) + u32(m < 16u) + u32(m < 4u)),
+                            1u + u32(tl < 16.0) + u32(tl < 4.0));
+            if (depth == 0u) {
+                let wc = ring_origin + (ip >> vec3<u32>(6u));
+                let sc = (wc >> vec3<u32>(2u)) & vec3<i32>(i32(R4) - 1);
+                let sbit = u32(sc.x) + R4 * (u32(sc.z) + R4 * u32(sc.y));
+                let sword = supers[super_base + (sbit >> 5u)];
+                if (((sword >> (sbit & 31u)) & 1u) == 0u) {
+                    // 4x4x4 chunks of nothing.
+                    shift = 8u;
                 } else {
-                    var idx = g;
-                    var origin = vec3<f32>(cc) * 64.0;
-                    var size = 64.0;
-                    loop {
-                        let n = nodes[idx];
-                        let cs = size * 0.25;
-                        let c = clamp(floor((pos - origin) / cs), vec3<f32>(0.0), vec3<f32>(3.0));
-                        let cu = vec3<u32>(c);
-                        let b = cu.x + cu.z * 4u + cu.y * 16u;
-                        let corg = origin + c * cs;
-                        if (!has_bit(n, b)) {
-                            cell_min = corg;
-                            cell_size = cs;
-                            break;
-                        }
-                        let ci = n.child + rank_below(n, b);
-                        if ((n.info & LEAF) != 0u) {
-                            if (t < t_min) {
-                                cell_min = corg;
-                                cell_size = cs;
-                                break;
-                            }
-                            mat = mat_at(ci);
-                            found = true;
-                            break;
-                        }
-                        if (cs <= t * lod) {
-                            // Far enough that this node is about a pixel: draw it as one block.
-                            mat = nodes[ci].info & 0xffu;
-                            found = true;
-                            break;
-                        }
-                        idx = ci;
-                        origin = corg;
-                        size = cs;
+                    let tc = wc & vec3<i32>(i32(R) - 1);
+                    let g = grid[grid_base + u32(tc.x) + R * (u32(tc.z) + R * u32(tc.y))];
+                    if (g == NOT_LOADED && L + 1u < params.num_rings) {
+                        up = true;
+                    } else if (g >= NOT_LOADED) {
+                        shift = 6u;
+                    } else {
+                        path[0] = g;
+                        depth = 1u;
                     }
                 }
+            }
+            have = depth;
+            last = ip;
+            while (depth > 0u) {
+                let n = nodes[path[depth - 1u]];
+                let sh = 6u - 2u * depth;   // children are 2^sh cells wide
+                let c = vec3<u32>(ip >> vec3<u32>(sh)) & vec3<u32>(3u);
+                let b = c.x + c.z * 4u + c.y * 16u;
+                shift = sh;
+                if (!has_bit(n, b)) {
+                    break;
+                }
+                let ci = n.child + rank_below(n, b);
+                if ((n.info & LEAF) != 0u) {
+                    if (t >= t_min) {
+                        mat = mat_at(ci);
+                        found = true;
+                    }
+                    break;
+                }
+                if (f32(1u << sh) <= t * lod) {
+                    // Far enough that this node is about a pixel: draw it as one block.
+                    mat = nodes[ci].info & 0xffu;
+                    found = true;
+                    break;
+                }
+                path[depth] = ci;
+                depth += 1u;
+                have = depth;
             }
         }
 
@@ -254,6 +267,10 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
             o = o * 0.25 + params.rings[L].to_next;
             t = t * 0.25;
             L = L + 1u;
+            ring_origin = params.rings[L].origin;
+            super_base = L * super_words;
+            grid_base = L * grid_words;
+            have = 0u;
             pos = o + rd * (t + 0.004);
             continue;
         }
@@ -262,29 +279,27 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
             h.hit = true;
             h.dist = t * params.rings[L].cell;
             h.mat = mat;
-            var nrm = vec3<f32>(0.0);
-            nrm[axis] = -sgn[axis];
-            h.normal = nrm;
+            h.normal = select(vec3<f32>(0.0), -sgn, entered);
             h.ring = L;
             h.pos = o + rd * t;
-            h.cell = params.rings[L].origin * 64 + vec3<i32>(floor(pos));
+            h.cell = ring_origin * 64 + ip;
             return h;
         }
 
         // Jump to where the ray leaves the empty cell.
-        let cell_max = cell_min + vec3<f32>(cell_size);
+        let cell_min = vec3<f32>((ip >> vec3<u32>(shift)) << vec3<u32>(shift));
+        let cell_max = cell_min + vec3<f32>(f32(1u << shift));
         let side = select(cell_min, cell_max, pos_dir);
         let ts = (side - o) * inv;
         let tnext = min(min(ts.x, ts.y), ts.z);
-        if (tnext == ts.x) { axis = 0u; } else if (tnext == ts.y) { axis = 1u; } else { axis = 2u; }
+        let ex = tnext == ts.x;
+        let ey = !ex && tnext == ts.y;
+        entered = vec3<bool>(ex, ey, !ex && !ey);
         t = max(t, tnext);
-        var p = clamp(o + rd * t, cell_min, cell_max - vec3<f32>(eps));
-        if (pos_dir[axis]) {
-            p[axis] = cell_max[axis];
-        } else {
-            p[axis] = cell_min[axis] - eps;
-        }
-        pos = p;
+        // On the axis crossed, just past the face; on the others, kept inside.
+        let inside = clamp(o + rd * t, cell_min, cell_max - vec3<f32>(eps));
+        let beyond = select(cell_min - vec3<f32>(eps), cell_max, pos_dir);
+        pos = select(inside, beyond, entered);
     }
     h.spent = true;
     return h;
