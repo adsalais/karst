@@ -1,9 +1,19 @@
 // ---------------------------------------------------- pass 3: composite ---
 
-const TAA_NEW: f32 = 0.1;    // how much the new frame counts in the anti-aliased picture
-const TAA_NEW_STILL: f32 = 0.025;  // the same for solid things once the camera stands still
+// How much the new frame counts in the anti-aliased picture while the camera
+// moves. Lower is steadier (thin leaves crossing pixels against the sky
+// flicker less: at 0.1 twice as many pixels flipped back and forth as at
+// 0.06, measured turning slowly with `--turn`), higher is crisper in motion.
+const TAA_NEW: f32 = 0.075;
+const TAA_NEW_STILL: f32 = 0.025;  // the same for solid things just after the camera stops (then less and less: see `taa`)
+const TAA_NEW_FLOOR: f32 = 0.006;  // ...but never less than this, so that slow changes (the hour, the season) still arrive
 const TAA_NEW_WATER: f32 = 0.2;
-const TAA_PULL_STILL: f32 = 0.15; // standing still, history outside its range goes this share of the way back in per frame
+// Standing still, history outside its range goes this share of the way back
+// in per frame. Kept small on purpose: for a pixel half on a dark leaf and
+// half on bright sky, every frame whose samples all miss the sky finds the
+// (right) history "too bright" and pulls it down; at 0.15 such pixels sank
+// for a dozen frames and snapped back, over and over.
+const TAA_PULL_STILL: f32 = 0.05;
 const TAA_RANGE: f32 = 1.25; // history is kept within this many standard deviations of the pixel's surroundings
 
 // How rough each material is: 1 = chalky, 0 = mirror.
@@ -270,6 +280,13 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 } else if (mat == 15u && kind == 0u && ((info >> 13u) & 1u) != 0u) {
                     alb *= vec3<f32>(1.45, 1.30, 0.78);   // pine: a warmer green than the fir's
                 }
+                if (mat == 14u) {
+                    // The season: new leaves in spring, autumn colours, leaf by leaf.
+                    let r0 = params.rings[ring];
+                    let b0 = r0.origin * (64 * i32(r0.cell));
+                    let leafv = clamp((vnoise(b0, pos * r0.cell, 12) - 0.5) * 2.2 + 0.5, 0.0, 1.0);
+                    alb = season_leaf(alb, kind, tree_month(b0.xz, pos.xz * r0.cell), leafv);
+                }
             }
             if (foliage) {
                 // Both fade where the sprigs dissolve with distance, so a far
@@ -304,7 +321,12 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Soft, ragged borders between grass and other ground: the
                 // per-vertex grass weight blends across triangles, and noise
                 // breaks up the edge.
-                let w = smoothstep(0.30, 0.70, min(gw, 1.0) + (vnoise(wbase, wlocal, 16) - 0.5) * 0.7);
+                var w = smoothstep(0.30, 0.70, min(gw, 1.0) + (vnoise(wbase, wlocal, 16) - 0.5) * 0.7);
+                // In winter the grass has died back and the soil shows through in patches.
+                let thin = 1.0 - grass_len(params.season.x);
+                if (thin > 0.0) {
+                    w *= 1.0 - 0.75 * thin * smoothstep(0.38, 0.62, 0.6 * vnoise(wbase, wlocal, 40) + 0.4 * vnoise(wbase, wlocal, 11));
+                }
                 // Away from a border the weight is exactly 0 or 1 and the other
                 // ground's colour would not show: it is only worked out on the border.
                 if (mat == 1u || mat == 19u) {
@@ -317,9 +339,44 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 grassy = w;
             }
             if (feat(F_PARALLAX_GRASS) && grassy > 0.5 && mat != 19u && px_cm < 1.3) {
-                // Blades, fading out before they get smaller than a pixel.
+                // Blades, fading out before they get smaller than a pixel
+                // (and as the grass dies back in winter).
                 let blades = grass_blades(wbase, wlocal, n, rd);
-                alb *= mix(vec3<f32>(1.0), blades / 0.82, (1.0 - smoothstep(0.65, 1.3, px_cm)) * smoothstep(0.5, 0.8, grassy));
+                alb *= mix(vec3<f32>(1.0), blades / 0.82, (1.0 - smoothstep(0.65, 1.3, px_cm)) * smoothstep(0.5, 0.8, grassy) * smoothstep(0.1, 0.6, grass_len(params.season.x)));
+            }
+            let wcm = wbase + vec3<i32>(floor(wlocal));
+            let flowers = flower_time(params.season.x);
+            if (flowers > 0.0 && px_cm < 5.0 && (grassy > 0.5 || (mat == 10u && gw > 2.5))) {
+                // Spring: small flowers in the meadow, in drifts. One to an
+                // 8 cm square at most; on the blades, toward their tips.
+                let fh = hash_cell(vec3<i32>(wcm.x >> 3u, 3, wcm.z >> 3u));
+                let drift = smoothstep(0.40, 0.56, 0.6 * vnoise(wbase, wlocal, 500) + 0.4 * vnoise(wbase, wlocal, 130));
+                let at = (vec2<f32>(wcm.xz & vec2<i32>(7)) + fract(wlocal.xz)) / 8.0 - 0.5;
+                if (f32(fh & 255u) / 255.0 < 0.22 * drift * flowers && dot(at, at) < 0.10) {
+                    let pick = (fh >> 8u) % 4u;
+                    var fcol = vec3<f32>(0.90, 0.72, 0.08);
+                    if (pick == 1u) { fcol = vec3<f32>(0.88, 0.88, 0.82); } else if (pick == 2u) { fcol = vec3<f32>(0.42, 0.24, 0.72); } else if (pick == 3u) { fcol = vec3<f32>(0.82, 0.32, 0.52); }
+                    alb = mix(alb, fcol, 1.0 - smoothstep(2.5, 5.0, px_cm));
+                }
+            }
+            let fall = leaf_fall(params.season.x);
+            if (fall > 0.0 && n.y > 0.45 && (mat <= 3u || mat == 5u || mat == 10u || mat == 12u || mat == 20u)) {
+                // Autumn: the fallen leaves. Thick under the broadleaf crowns
+                // (the mesh says where those are: bits 14 and 15, see
+                // `mark_canopy` in chunk.rs), a scattering in the open.
+                let under = max(f32((info >> 14u) & 3u) / 3.0, select(0.0, 0.5, mat == 20u));
+                // (They lie on the grass as well: its blades are coloured like the ground under them.)
+                let density = fall * mix(0.08, 0.95, under);
+                // How much of the ground two layers of leaves that thick hide.
+                let hidden = 1.0 - (1.0 - density * 0.62) * (1.0 - density * 0.62);
+                let near = 1.0 - smoothstep(1.2, 3.5, px_cm);
+                var carpet = mix(alb, leaf_carpet_mean(), hidden);
+                if (near > 0.0) {
+                    let leaf = leaf_carpet(wcm.xz, fract(wlocal.xz), density);
+                    carpet = mix(carpet, select(alb * leaf.rgb, leaf.rgb, leaf.w > 0.5), near);
+                }
+                // Grass stands up through the leaves: its blades show them at the foot only.
+                alb = mix(alb, carpet, select(1.0, 1.0 - 0.85 * smoothstep(0.15, 0.7, clamp(gw - 2.0, 0.0, 1.0)), mat == 10u));
             }
         }
         let L = light_for(gid.xy, g1.xyz, n, g1.w, select(0.0, 12.0, mat == 10u || mat == 1u));
@@ -590,7 +647,15 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     // less of it gets through, the steadier fine detail is.
     var share = select(TAA_NEW, TAA_NEW_WATER, tw > 0.0);
     if (camera_still() && tw <= 0.0) {
-        share = TAA_NEW_STILL;
+        // And the longer it stands, the less: the picture becomes the plain
+        // average of all the frames since it stopped (1/2, 1/3, 1/4 ...).
+        // A fixed share never settles on a leaf against the sky: one frame
+        // that catches the sky lifts the pixel, the next ones let it sink,
+        // and it wanders for ever by a fifth of its brightness. (History is
+        // 32 frames long at the moment the camera stops, and grows by one a
+        // frame: see `history_cap` in main.rs. After a change of light it is
+        // short again, and so is the memory here.)
+        share = clamp(1.0 / (max(params.cam_delta.w - 32.0, 0.0) + 2.0), TAA_NEW_FLOOR, TAA_NEW_STILL);
     }
     work[o] = vec4<f32>(unsqueeze(mix(old, squeeze(now), share)), 1.0);
 }

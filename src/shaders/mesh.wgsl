@@ -19,6 +19,8 @@ struct VOut {
     @location(3) grass: f32,                      // 1 at grass vertices: blends smoothly across triangles
     @location(4) wp: vec3<f32>,                   // world-anchored position (cm, wraps every 20.48 m)
     @location(5) uv: vec2<f32>,                   // across a leaf card: (0.5, 0) is the foot of its twig
+    @location(6) tm: f32,                         // broadleaf foliage: the month as its tree lives it (see `tree_month`)
+    @location(7) canopy: f32,                     // ground: how far under a broadleaf crown it lies (0 to 1)
 };
 
 @vertex
@@ -50,7 +52,8 @@ fn vs(v: VIn) -> VOut {
         // Taller grass lasts further; all of it is gone by 24 m, where the
         // columns that carry blades end.
         let reach = clamp(height / 10.0, 1.0, 3.0);
-        rel -= v.n.xyz * height * max(smoothstep(1.6 * reach, 4.0 * reach, px_cm), smoothstep(1700.0, 2400.0, length(rel)));
+        // And with the season: in winter the grass has died back to stubble.
+        rel -= v.n.xyz * height * max(max(smoothstep(1.6 * reach, 4.0 * reach, px_cm), smoothstep(1700.0, 2400.0, length(rel))), 1.0 - grass_len(params.season.x));
     }
 
     let w = dot(params.cam_fwd.xyz, rel);
@@ -63,6 +66,11 @@ fn vs(v: VIn) -> VOut {
         dot(params.cam_up.xyz, rel) / t + params.cam_up.w * w,
         NEAR,
         w);
+    if (mat == 14u && leaf_cover(params.season.x - TREE_SPREAD) <= 0.0 && leaf_cover(params.season.x + TREE_SPREAD) <= 0.0) {
+        // Deep winter: no broadleaf tree has a leaf left. Their foliage is
+        // not drawn at all (rather than drawn and thrown away pixel by pixel).
+        o.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+    }
     o.rel = rel;
     o.n = v.n.xyz;
     o.info = v.pm.w | (fade_in << 12u) | (ring << 16u);
@@ -70,6 +78,12 @@ fn vs(v: VIn) -> VOut {
     // Grass weight for soft borders; for blades, 2 + how far up the blade (0 root, 1 tip).
     o.grass = select(select(0.0, 1.0, mat == 1u || mat == 19u), 2.0 + f32(tip), mat == 10u);
     let cell_cm = i32(r.cell);
+    o.tm = 0.0;
+    // (On ground vertices bits 14 and 15 are not the kind of leaf: see `mark_canopy` in chunk.rs.)
+    o.canopy = select(f32((v.pm.w >> 14u) & 3u) / 3.0, 0.0, mat == 14u || mat == 15u);
+    if (mat == 14u) {
+        o.tm = tree_month(v.inst.xz * (64 * cell_cm), local.xz * r.cell);
+    }
     o.wp = vec3<f32>((v.inst.xyz * (64 * cell_cm)) & vec3<i32>(2047)) + local * r.cell;
     return o;
 }
@@ -319,6 +333,18 @@ fn fs(v: VOut) -> FOut {
     let card = ((v.info >> 9u) & 1u) != 0u;
     let px_cm = max(far, 1.0) * 2.0 * params.cam_fwd.w / f32(params.height);   // size of a pixel here, roughly
     if ((mat == 14u || mat == 15u) && card) {
+        if (mat == 14u) {
+            // Autumn: the leaves fall a spray at a time, here and there on
+            // the tree, until the twigs are bare; in spring they come back
+            // the same way. (Sprays of 32 cm, not single leaves: a thin
+            // scatter of leaves one pixel wide against the sky is the worst
+            // case for the anti-aliasing, and flickers. And this test comes first:
+            // most of a half-bare tree's cards are thrown away here, cheaply.)
+            let cover = leaf_cover(v.tm);
+            if (cover <= 0.0 || clamp((wnoise(v.wp / 32.0, 63) - 0.5) * 2.4 + 0.5, 0.0, 0.999) >= cover) {
+                discard;
+            }
+        }
         // Sprigs dissolve before their leaves are pixel-sized (they would sparkle).
         let on_twig = ((v.info >> 13u) & 1u) != 0u;
         // Which tree's leaves: bits 14 and 15 (see `chunk::shade_kind`).
@@ -347,6 +373,19 @@ fn fs(v: VOut) -> FOut {
         // thin, and glows from below with the light that falls on it.)
     }
     if ((mat == 14u || mat == 15u) && !card) {
+        if (mat == 14u) {
+            // A crown losing its leaves thins out in patches the size of a
+            // spray; from far away in bigger ones, a bough at a time. The
+            // patches are fixed to the tree (noise of the world position),
+            // so they hold still as you move and from frame to frame.
+            // Do not thin it with `pattern` (the screen speckle above, which
+            // changes every frame): a crown half gone then shimmered all
+            // over, in autumn and spring, moving or not.
+            let hold = clamp((mix(wnoise(v.wp / 32.0, 63), wnoise(v.wp / 128.0, 15), smoothstep(6.0, 16.0, px_cm)) - 0.5) * 2.4 + 0.5, 0.0, 0.999);
+            if (hold >= leaf_cover(v.tm)) {
+                discard;
+            }
+        }
         // The mass of leaves round a spray of twigs is not drawn up close,
         // where its leaves are drawn instead; it fades in over the distance
         // at which they fade out, and is solid from there on.
@@ -412,7 +451,14 @@ fn fs(v: VOut) -> FOut {
         }
     }
     var o: FOut;
-    o.pos = vec4<f32>(v.rel, f32(v.info));
+    var info = v.info;
+    if (mat != 14u && mat != 15u) {
+        // How far under a crown this bit of ground is, in four steps, their
+        // borders broken up so that the triangles do not show.
+        let step = u32(clamp(v.canopy * 3.0 + wnoise(v.wp / 16.0, 127) * 1.4 - 0.2, 0.0, 3.0));
+        info = (info & 0xffff3fffu) | (step << 14u);
+    }
+    o.pos = vec4<f32>(v.rel, f32(info));
     o.nrm = vec4<f32>(n, v.grass);
     return o;
 }
