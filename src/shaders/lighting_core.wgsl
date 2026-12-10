@@ -19,10 +19,14 @@
 // stay small and exact no matter where in the world the camera is.
 //
 // Per step the tracer looks up, coarse to fine:
-//   1. a bit mask of 4x4x4-chunk groups     -> skip 256 cells of air at once
-//   2. the ring's chunk grid                 -> skip 64 cells
-//   3. the chunk's 64-tree (3 levels)        -> skip 16 / 4 / 1 cells
-// When a ray leaves a ring (or meets a chunk that is still loading) it
+//   1. the ring's chunk grid                 -> skip 64 cells, or several
+//                                               chunks where those around
+//                                               are empty too
+//   2. the chunk's 64-tree (3 levels)        -> skip 16 / 4 / 1 cells, or
+//                                               twice that where the
+//                                               neighbouring cells are empty
+// and it starts from the node the last step ended in whenever that node
+// still holds the ray. When a ray leaves a ring (or meets a chunk that is still loading) it
 // continues in the next coarser ring.
 
 struct Node {
@@ -36,7 +40,6 @@ struct Node {
 @group(0) @binding(1) var<storage, read> nodes: array<Node>;
 @group(0) @binding(2) var<storage, read> mats: array<u32>;
 @group(0) @binding(3) var<storage, read> grid: array<u32>;
-@group(0) @binding(4) var<storage, read> supers: array<u32>;
 // Scratch + output, three sections of width*height entries each:
 //   [0, n) and [n, 2n): filter ping-pong, [2n, 3n): final image for display.
 @group(0) @binding(5) var<storage, read_write> work: array<vec4<f32>>;
@@ -57,6 +60,9 @@ struct Node {
 const LEAF: u32 = 256u;
 const EMPTY: u32 = 0xffffffffu;
 const NOT_LOADED: u32 = 0xfffffffeu;
+// An empty chunk's grid word is this plus the number of layers of chunks
+// around it that are empty too (see stream.rs).
+const EMPTY_NEAR: u32 = 0xffffff00u;
 const PI: f32 = 3.14159265;
 const HS: u32 = 5u;            // history entries per pixel
 const CLOUD_H: f32 = 150000.0; // cloud layer height above the ground (cm)
@@ -164,8 +170,6 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
     h.normal = vec3<f32>(0.0);
 
     let R = params.ring_chunks;
-    let R4 = R / 4u;
-    let super_words = R4 * R4 * R4 / 32u;
     let grid_words = R * R * R;
     let Wi = vec3<i32>(i32(R) * 64);
     let tiny = vec3<f32>(1e-7);
@@ -181,7 +185,6 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
     var t = 0.0;        // distance in cells of ring L
     var pos = o;        // lookup position: always strictly inside the cell being examined
     var entered = vec3<bool>(false, true, false); // the axis the ray crossed to enter the current cell
-    var super_base = L * super_words;
     var grid_base = L * grid_words;
     // The nodes the last step went through, from the chunk's root down, and
     // the cell it looked up. The next step starts from the deepest of them
@@ -195,7 +198,8 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
         // level is a matter of shifting its whole-number coordinates.
         let ip = vec3<i32>(floor(pos));
         var up = any(ip < vec3<i32>(0)) || any(ip >= Wi);
-        var shift = 0u;     // the empty cell found is 2^shift cells wide
+        var shift = 0u;     // the empty cell found is 2^shift cells wide ...
+        var layers = 0;     // ... with this many more of them empty on every side
         var found = false;
         var mat = 0u;
 
@@ -209,23 +213,16 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
                             1u + u32(tl < 16.0) + u32(tl < 4.0));
             if (depth == 0u) {
                 let wc = ring_origin + (ip >> vec3<u32>(6u));
-                let sc = (wc >> vec3<u32>(2u)) & vec3<i32>(i32(R4) - 1);
-                let sbit = u32(sc.x) + R4 * (u32(sc.z) + R4 * u32(sc.y));
-                let sword = supers[super_base + (sbit >> 5u)];
-                if (((sword >> (sbit & 31u)) & 1u) == 0u) {
-                    // 4x4x4 chunks of nothing.
-                    shift = 8u;
+                let tc = wc & vec3<i32>(i32(R) - 1);
+                let g = grid[grid_base + u32(tc.x) + R * (u32(tc.z) + R * u32(tc.y))];
+                if (g == NOT_LOADED && L + 1u < params.num_rings) {
+                    up = true;
+                } else if (g >= EMPTY_NEAR) {
+                    shift = 6u;
+                    layers = select(i32(g & 0x3fu), 0, g == NOT_LOADED);
                 } else {
-                    let tc = wc & vec3<i32>(i32(R) - 1);
-                    let g = grid[grid_base + u32(tc.x) + R * (u32(tc.z) + R * u32(tc.y))];
-                    if (g == NOT_LOADED && L + 1u < params.num_rings) {
-                        up = true;
-                    } else if (g >= NOT_LOADED) {
-                        shift = 6u;
-                    } else {
-                        path[0] = g;
-                        depth = 1u;
-                    }
+                    path[0] = g;
+                    depth = 1u;
                 }
             }
             have = depth;
@@ -237,6 +234,11 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
                 let b = c.x + c.z * 4u + c.y * 16u;
                 shift = sh;
                 if (!has_bit(n, b)) {
+                    // If the seven children that share a 2x2x2 block with
+                    // this one are missing too, leave them all in one step.
+                    let word = select(n.mask_lo, n.mask_hi, c.y >= 2u);
+                    let block = 0x00330033u << ((c.x & 2u) + (c.z & 2u) * 4u);
+                    shift += u32((word & block) == 0u);
                     break;
                 }
                 let ci = n.child + rank_below(n, b);
@@ -268,7 +270,6 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
             t = t * 0.25;
             L = L + 1u;
             ring_origin = params.rings[L].origin;
-            super_base = L * super_words;
             grid_base = L * grid_words;
             have = 0u;
             pos = o + rd * (t + 0.004);
@@ -287,8 +288,8 @@ fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u
         }
 
         // Jump to where the ray leaves the empty cell.
-        let cell_min = vec3<f32>((ip >> vec3<u32>(shift)) << vec3<u32>(shift));
-        let cell_max = cell_min + vec3<f32>(f32(1u << shift));
+        let cell_min = vec3<f32>(((ip >> vec3<u32>(shift)) - vec3<i32>(layers)) << vec3<u32>(shift));
+        let cell_max = cell_min + vec3<f32>(f32((2 * layers + 1) << shift));
         let side = select(cell_min, cell_max, pos_dir);
         let ts = (side - o) * inv;
         let tnext = min(min(ts.x, ts.y), ts.z);

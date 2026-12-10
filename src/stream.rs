@@ -30,6 +30,13 @@ use std::time::{Duration, Instant};
 
 pub const EMPTY: u32 = 0xFFFF_FFFF;
 pub const NOT_LOADED: u32 = 0xFFFF_FFFE;
+/// What the GPU is sent for an EMPTY slot: this plus the number of layers of
+/// chunks around it that are empty too (0 to EMPTY_FAR), so a ray can leave
+/// them all in one step.
+const EMPTY_NEAR: u32 = 0xFFFF_FF00;
+const EMPTY_FAR: u8 = 63;
+/// Frames between a chunk turning out EMPTY and the layer counts taking it in.
+const NEAR_WAIT: u8 = 30;
 pub const MAX_RINGS: usize = 8;
 
 // ------------------------------------------------------------ allocator ---
@@ -227,18 +234,22 @@ pub struct Streamer {
     /// made every frame, and most slots are empty (air, or deep underground).
     meshed: Vec<u64>,
     /// Per slot: pool pointer of the chunk's tree, or EMPTY / NOT_LOADED.
-    /// Only ever changed through `set_grid`, which keeps the counters below right.
+    /// Only ever changed through `set_grid`, which keeps what follows right.
     grid: Vec<u32>,
-    /// One bit per 4x4x4 chunk group: does it hold anything a ray could hit?
-    supers: Vec<u32>,
-    /// Per group: how many of its 64 chunks are not EMPTY / are NOT_LOADED.
-    occupied: Vec<u8>,
+    /// The grid as the GPU has it: the same, but for EMPTY slots (see EMPTY_NEAR).
+    grid_gpu: Vec<u32>,
+    /// Rings where a slot stopped being EMPTY since the last flush: the
+    /// layer counts around it are wrong and must be made again at once.
+    near_dirty: Vec<bool>,
+    /// Rings where a slot became EMPTY: the counts around it are only smaller
+    /// than they could be. Frames left until they are made again (0 = none due).
+    near_wait: Vec<u8>,
+    /// Per 4x4x4 chunk group: how many of its 64 chunks are NOT_LOADED.
     not_loaded: Vec<u8>,
     /// Slots whose grid word has to be sent to the GPU, per ring.
     dirty: Vec<Vec<u32>>,
     /// Rings whose whole grid has to be sent (after a window shift).
     full: Vec<bool>,
-    supers_dirty: bool,
     /// Coarse chunks whose fade flag may have changed: (ring, chunk).
     fade_check: Vec<(usize, IVec3)>,
     /// Rings whose every fade flag has to be looked at again.
@@ -301,12 +312,12 @@ impl Streamer {
             meshed: vec![0; n.div_ceil(64)],
             // Everything starts "not loaded".
             grid: vec![NOT_LOADED; n],
-            supers: vec![!0; Self::supers_words(num_rings, r)],
-            occupied: vec![64; groups],
+            grid_gpu: vec![NOT_LOADED; n],
+            near_dirty: vec![false; num_rings],
+            near_wait: vec![0; num_rings],
             not_loaded: vec![64; groups],
             dirty: vec![Vec::new(); num_rings],
             full: vec![true; num_rings],
-            supers_dirty: true,
             fade_check: Vec::new(),
             fade_rescan: vec![false; num_rings],
             nodes: RangeAlloc::new(gpu.nodes_cap(), 16),
@@ -328,10 +339,6 @@ impl Streamer {
 
     pub fn grid_words(num_rings: usize, r: i32) -> usize {
         num_rings * (r * r * r) as usize
-    }
-    pub fn supers_words(num_rings: usize, r: i32) -> usize {
-        let r4 = (r / 4) as usize;
-        num_rings * (r4 * r4 * r4) / 32
     }
 
     /// Cell size of a ring in cm.
@@ -381,12 +388,12 @@ impl Streamer {
             self.dirty[ring].push(i as u32);
         }
         if (old == EMPTY) != (v == EMPTY) {
-            if v == EMPTY { self.occupied[g] -= 1 } else { self.occupied[g] += 1 }
-            let bit = g; // groups and mask bits are numbered alike
-            let want = self.occupied[g] > 0;
-            if (self.supers[bit >> 5] >> (bit & 31)) & 1 != want as u32 {
-                self.supers[bit >> 5] ^= 1 << (bit & 31);
-                self.supers_dirty = true;
+            if v == EMPTY {
+                if self.near_wait[ring] == 0 {
+                    self.near_wait[ring] = NEAR_WAIT;
+                }
+            } else {
+                self.near_dirty[ring] = true;
             }
         }
         if (old == NOT_LOADED) != (v == NOT_LOADED) {
@@ -745,6 +752,72 @@ impl Streamer {
         }
     }
 
+    /// Make a ring's GPU grid words: for each EMPTY slot, how many layers of
+    /// chunks around it are EMPTY as well. Beyond the ring's edge counts as
+    /// empty: a ray that gets there goes on in the next ring anyway.
+    fn fill_grid_gpu(&mut self, ring: usize) {
+        let r = self.r as usize;
+        let o = self.origins[ring];
+        // King's moves to the nearest chunk that is not EMPTY, for the window
+        // with a border of one chunk all round (so no edge tests below).
+        let p = r + 2;
+        let far = EMPTY_FAR + 1;
+        let mut steps = vec![far; p * p * p];
+        let mut slot_of = vec![0u32; r * r * r];
+        for y in 0..r {
+            for z in 0..r {
+                let row = self.slot_index(ring, o + IVec3::new(0, y as i32, z as i32)) & !(r - 1);
+                let x0 = (o.x & (self.r - 1)) as usize;
+                for x in 0..r {
+                    let i = row + ((x0 + x) & (r - 1));
+                    slot_of[x + r * (z + r * y)] = i as u32;
+                    if self.grid[i] != EMPTY {
+                        steps[(x + 1) + p * ((z + 1) + p * (y + 1))] = 0;
+                    }
+                }
+            }
+        }
+        // One sweep forward and one back, each looking at the 13 neighbours
+        // already visited.
+        let mut before = [0usize; 13];
+        let mut n = 0;
+        for d in 0..27 {
+            let off = (d % 3) + p * (d / 3 % 3) + p * p * (d / 9);
+            if off < 1 + p + p * p {
+                before[n] = 1 + p + p * p - off;
+                n += 1;
+            }
+        }
+        for back in [false, true] {
+            for y in 1..=r {
+                for z in 1..=r {
+                    for x in 1..=r {
+                        let (x, y, z) = if back { (r + 1 - x, r + 1 - y, r + 1 - z) } else { (x, y, z) };
+                        let k = x + p * (z + p * y);
+                        let mut best = steps[k];
+                        if best == 0 {
+                            continue;
+                        }
+                        for &d in &before {
+                            best = best.min(steps[if back { k + d } else { k - d }] + 1);
+                        }
+                        steps[k] = best;
+                    }
+                }
+            }
+        }
+        for y in 0..r {
+            for z in 0..r {
+                for x in 0..r {
+                    let i = slot_of[x + r * (z + r * y)] as usize;
+                    let v = self.grid[i];
+                    let layers = steps[(x + 1) + p * ((z + 1) + p * (y + 1))].saturating_sub(1).min(EMPTY_FAR);
+                    self.grid_gpu[i] = if v == EMPTY { EMPTY_NEAR | layers as u32 } else { v };
+                }
+            }
+        }
+    }
+
     /// Send what changed to the GPU: grid words, the occupancy mask, fade flags.
     fn flush(&mut self, gpu: &Renderer) -> bool {
         let per_ring = self.per_ring();
@@ -752,11 +825,26 @@ impl Streamer {
         for ring in 0..self.num_rings {
             let base = ring * per_ring;
             let mut dirty = std::mem::take(&mut self.dirty[ring]);
-            if self.full[ring] || dirty.len() > per_ring / 16 {
+            let due = self.near_wait[ring] == 1;
+            self.near_wait[ring] = self.near_wait[ring].saturating_sub(1);
+            if self.full[ring] || self.near_dirty[ring] || due {
                 self.full[ring] = false;
-                gpu.write_grid(base, &self.grid[base..base + per_ring]);
+                self.near_dirty[ring] = false;
+                self.near_wait[ring] = 0;
+                self.fill_grid_gpu(ring);
+                gpu.write_grid(base, &self.grid_gpu[base..base + per_ring]);
                 any = true;
             } else if !dirty.is_empty() {
+                // None of these stopped being EMPTY, so the layer counts
+                // around them still hold.
+                for &i in &dirty {
+                    let v = self.grid[i as usize];
+                    self.grid_gpu[i as usize] = if v == EMPTY { EMPTY_NEAR } else { v };
+                }
+                if dirty.len() > per_ring / 16 {
+                    gpu.write_grid(base, &self.grid_gpu[base..base + per_ring]);
+                    dirty.clear();
+                }
                 // Write runs of neighbouring words together.
                 dirty.sort_unstable();
                 dirty.dedup();
@@ -767,7 +855,7 @@ impl Streamer {
                         e += 1;
                     }
                     let (a, b) = (dirty[k] as usize, dirty[e - 1] as usize + 1);
-                    gpu.write_grid(a, &self.grid[a..b]);
+                    gpu.write_grid(a, &self.grid_gpu[a..b]);
                     k = e;
                 }
                 any = true;
@@ -786,10 +874,6 @@ impl Streamer {
             if self.in_window(ring, c) {
                 self.update_fade(gpu, ring, self.slot_index(ring, c));
             }
-        }
-        if std::mem::take(&mut self.supers_dirty) {
-            gpu.write_supers(&self.supers);
-            any = true;
         }
         any
     }
