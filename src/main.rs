@@ -767,6 +767,12 @@ impl ApplicationHandler for App {
                         lines.push(format!("SH{} GR{} AO{} RF{} L1/{}", f & 1, f >> 1 & 1, f >> 2 & 1, f >> 3 & 1, light_scale_for(&self.settings, r.width, r.height)));
                         let hour = self.settings.tod.map_or("BY HAND".to_string(), |h| format!("{:.1}H", h));
                         lines.push(format!("{:.0}MB {} {}", st.gpu_bytes_used() as f64 / 1e6, if self.settings.walk { "WALK" } else { "FLY" }, hour));
+                        // Where you stand and look, in the order --cam takes them:
+                        // x, height above the ground, z (metres), then yaw and pitch.
+                        let p = self.cam.pos;
+                        let ground = terrain::column_tile(0, (p.x as i32).div_euclid(64), (p.z as i32).div_euclid(64)).hmax as f64;
+                        lines.push(format!("{:.1} {:.1} {:.1}", p.x / 100.0, (p.y - ground) / 100.0, p.z / 100.0));
+                        lines.push(format!("DIR {:.2} {:.2}", self.cam.yaw, self.cam.pitch));
                         r.write_overlay(Some(&lines));
                     } else {
                         r.write_overlay(None);

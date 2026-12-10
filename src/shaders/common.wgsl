@@ -41,7 +41,7 @@ struct Params {
 // last frame's for the anti-aliasing pass to blend with. The two places swap
 // roles every frame. `which`: 0 = this frame's, 1 = last frame's.
 // Layout of the work buffer, in pixels (n = width * height): two sections of
-// filter scratch, picture A, the readout text (40), two quarter-resolution
+// filter scratch, picture A, the readout text (50), two quarter-resolution
 // bloom sections, picture B.
 fn image_base(which: u32) -> u32 {
     let n = params.width * params.height;
@@ -49,7 +49,7 @@ fn image_base(which: u32) -> u32 {
     if (((params.frame + which) & 1u) == 0u) {
         return 2u * n;
     }
-    return 3u * n + 40u + 2u * bloom_px;
+    return 3u * n + 50u + 2u * bloom_px;
 }
 
 const F_TAA: u32 = 64u; // feature switch: temporal anti-aliasing
@@ -62,7 +62,7 @@ const F_AUTO_EXPOSURE: u32 = 128u; // feature switch: exposure follows the brigh
 fn exposure_cell() -> u32 {
     let n = params.width * params.height;
     let bloom_px = ((params.width + 3u) / 4u) * ((params.height + 3u) / 4u);
-    return 4u * n + 40u + 2u * bloom_px;
+    return 4u * n + 50u + 2u * bloom_px;
 }
 
 fn pcg(v: u32) -> u32 {

@@ -8,6 +8,7 @@ struct Surf {
     alb: vec3<f32>,
     emis: vec3<f32>,
     foliage: bool,    // leaves: thin, so some sun comes through from behind
+    crown: bool,      // foliage drawn as the closed surface of a whole crown, not as single leaves
     lift: f32,        // how far (cells) secondary rays start above the surface
     t_min: f32,       // voxels to ignore near the start (cells)
 };
@@ -22,6 +23,7 @@ fn surf_from_hit(h: Hit) -> Surf {
     s.alb = albedo(h.mat, h.cell, params.rings[h.ring].cell);
     s.emis = emission(h.mat);
     s.foliage = h.mat == 14u || h.mat == 15u || is_shade(h.mat);
+    s.crown = s.foliage;
     s.lift = 0.02;
     s.t_min = 0.0;
     return s;
@@ -81,6 +83,9 @@ fn is_shade(m: u32) -> bool {
 }
 
 const SHADOW_STEPS: u32 = 256u; // step limit of sun shadow rays
+// How much of the light filtered through a crown its far surface shows:
+// about what the single leaves drawn near you add up to.
+const CROWN_BACKLIGHT: f32 = 0.5;
 
 struct Light {
     ind: vec3<f32>,
@@ -158,9 +163,29 @@ fn light_at(first: Surf) -> Light {
             // Skip past it (2.6 m) and test beyond. A negative value marks
             // light that will arrive *through* the leaves.
             let cell = params.rings[s.ring].cell;
-            let sh = trace(s.pos + sd * (260.0 / cell), s.ring, sd, params.lod_secondary, 96u, 0.0);
-            if (!sh.hit && !sh.spent) {
-                out.vis = -1.0;
+            if (s.crown) {
+                // Far trees are drawn as the surface of the whole crown, and
+                // seen against the sun all of that surface faces away from
+                // it. Near ones are drawn leaf by leaf, and the leaves turned
+                // to the sun are lit through the foliage (see above). So the
+                // crown's surface gets what those leaves get, or the tree
+                // would darken as it went from one drawing to the other.
+                var sh = trace(p, s.ring, sd, params.lod_secondary, SHADOW_STEPS, 0.0);
+                var through = 1.0;
+                for (var k = 0u; k < 2u && sh.hit && is_shade(sh.mat); k++) {
+                    through *= select(0.62, 0.80, sh.mat == 26u);
+                    sh = trace(sh.pos + sd * (70.0 / params.rings[sh.ring].cell), sh.ring, sd, params.lod_secondary, SHADOW_STEPS, 0.0);
+                }
+                if (sh.hit && is_shade(sh.mat)) {
+                    out.vis = -through * 0.5 * CROWN_BACKLIGHT;
+                } else if (!sh.hit && !sh.spent) {
+                    out.vis = -through * CROWN_BACKLIGHT;
+                }
+            } else {
+                let sh = trace(s.pos + sd * (260.0 / cell), s.ring, sd, params.lod_secondary, 96u, 0.0);
+                if (!sh.hit && !sh.spent) {
+                    out.vis = -1.0;
+                }
             }
         }
         if (b == params.max_bounces) {
@@ -458,6 +483,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             grass_w = gn.w;
             s.n = gn.xyz;
             s.foliage = (info & 0xffu) == 14u || (info & 0xffu) == 15u;
+            s.crown = s.foliage && ((info >> 9u) & 1u) == 0u;
             s.ns = bumped(info & 0xffu, ring, s.pos, s.n, length(g.xyz));
             s.lift = select(0.75, 0.05, hard);
             s.t_min = select(1.6, 0.0, hard);

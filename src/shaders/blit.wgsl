@@ -6,7 +6,7 @@
 // 3x5 pixel font: digits, A-Z, ". : space / -". 15 bits per glyph, top row first.
 const FONT: array<u32, 41> = array<u32, 41>(31599u, 11415u, 29671u, 29647u, 23497u, 31183u, 31215u, 29257u, 31727u, 31695u, 11245u, 27566u, 14627u, 27502u, 31143u, 31140u, 14699u, 23533u, 29847u, 4714u, 23469u, 18727u, 24557u, 27501u, 11114u, 27556u, 11123u, 27565u, 14478u, 29842u, 23407u, 23402u, 23549u, 23213u, 23186u, 29351u, 2u, 1040u, 0u, 4772u, 448u);
 
-// The readout in the top-left corner: 8 lines of 20 characters, stored after
+// The readout in the top-left corner: 10 lines of 20 characters, stored after
 // the image in the work buffer. Returns 1 on a glyph pixel, 0 on the panel
 // behind it, -1 outside.
 fn overlay(x: u32, y: u32) -> f32 {
@@ -22,7 +22,7 @@ fn overlay(x: u32, y: u32) -> f32 {
     }
     let col = (x - m) / (4u * sc);
     let row = (y - m) / (7u * sc);
-    if (col >= 20u || row >= 8u) {
+    if (col >= 20u || row >= 10u) {
         return -1.0;
     }
     let k = row * 20u + col;
@@ -77,7 +77,7 @@ fn raw(p: vec2<i32>) -> vec3<f32> {
 fn bloom_px(q: vec2<i32>) -> vec3<f32> {
     let bd = vec2<i32>(i32((params.width + 3u) / 4u), i32((params.height + 3u) / 4u));
     let c = clamp(q, vec2<i32>(0), bd - 1);
-    return accum[3u * params.width * params.height + 40u + u32(c.y * bd.x + c.x)].rgb;
+    return accum[3u * params.width * params.height + 50u + u32(c.y * bd.x + c.x)].rgb;
 }
 
 fn bloom(fc: vec2<f32>) -> vec3<f32> {
