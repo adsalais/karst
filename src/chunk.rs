@@ -8,7 +8,7 @@
 
 use crate::terrain::{self as t, Prim, Tile, CHUNK, PAD};
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, IVec3, Vec3};
+use glam::{DVec3, IVec3, Vec2, Vec3};
 use std::collections::HashMap;
 
 /// Node flag: children are voxels (index into the material byte array).
@@ -220,13 +220,29 @@ fn wants_caves(l: u32, cc: IVec3, tile: &Tile) -> bool {
 
 /// Padded occupancy of a chunk: terrain, minus caves, with edits applied.
 pub fn chunk_mask(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Mask {
+    mask_of(l, cc, tile, &local_prims(l, cc, tile, ops))
+}
+
+/// A mass of broadleaf foliage: it falls in autumn (see "seasons" in
+/// shaders/common.wgsl), and what it hides must then be there to see.
+fn leaf_mass(mat: u8) -> bool {
+    matches!(mat, t::SHADE | t::BIRCH_SHADE | t::CAMPHOR_SHADE)
+}
+
+/// The shapes of a chunk without its masses of broadleaf foliage: the trees
+/// as they stand in winter. `None` if there are no such masses.
+fn bare_prims(my_ops: &[Prim]) -> Option<Vec<Prim>> {
+    my_ops.iter().any(|p| leaf_mass(p.mat)).then(|| my_ops.iter().copied().filter(|p| !leaf_mass(p.mat)).collect())
+}
+
+/// `chunk_mask` for a given list of shapes (see `local_prims`).
+fn mask_of(l: u32, cc: IVec3, tile: &Tile, my_ops: &[Prim]) -> Mask {
     if cc.y < 0 {
         return Mask::Solid;
     }
     let s = t::cell_size(l);
     let sf = s as f32;
     let o = cc * CHUNK - IVec3::ONE;
-    let my_ops = local_prims(l, cc, tile, ops);
     let tuft_max = if l == 0 { 3 } else { 0 };
     let top_of = |h: f32| (h / sf - 0.5).ceil() as i32; // first cell above the terrain
 
@@ -258,7 +274,7 @@ pub fn chunk_mask(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Mask {
     }
 
     // 3. Features and edits, in order, as vertical spans per column.
-    for op in &my_ops {
+    for op in my_ops {
         let c = op.c;
         let (bc, bh) = op.bounds();
         let x0 = (((bc.x - bh.x) / sf - 0.5).ceil() as i32).max(o.x);
@@ -465,10 +481,29 @@ pub fn exposed_columns(cols: &[u128]) -> Option<Vec<u64>> {
 /// Build the chunk's 64-tree from its exposed cells.
 /// Layout: root, then the root's children (16-cell nodes), then leaf nodes
 /// (4-cell nodes pointing at voxel materials), each sibling group contiguous.
+/// The cells a chunk's tree stores: the exposed ones, and also those a mass
+/// of broadleaf foliage hides (a trunk or twig running through it), which
+/// show and cast shade once the leaves have fallen. With them come those
+/// cells on their own (empty if there are none) and the shapes without the
+/// foliage, which say what they are made of.
+pub fn stored_columns(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim]) -> Option<(Vec<u64>, Vec<u64>, Vec<Prim>)> {
+    let mut ex = exposed_columns(cols)?;
+    if let Some(bare) = bare_prims(my_ops)
+        && let Mask::Mixed(bare_cols, _) = mask_of(l, cc, tile, &bare)
+        && let Some(wood) = exposed_columns(&bare_cols) {
+            for (e, w) in ex.iter_mut().zip(&wood) {
+                *e |= w;
+            }
+            return Some((ex, wood, bare));
+        }
+    Some((ex, Vec::new(), Vec::new()))
+}
+
 pub fn tree_build(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> Option<(Vec<Node>, Vec<u8>)> {
-    let ex = exposed_columns(cols)?;
     let my_ops = local_prims(l, cc, tile, ops);
+    let (ex, wood, bare) = stored_columns(l, cc, tile, cols, &my_ops)?;
     let bins = Bins::new(l, cc * CHUNK - IVec3::ONE, &my_ops);
+    let bare_bins = Bins::new(l, cc * CHUNK - IVec3::ONE, &bare);
     let c = CHUNK as usize;
     let mut mats: Vec<u8> = Vec::new();
     let mut mids: Vec<Node> = Vec::new();
@@ -506,7 +541,14 @@ pub fn tree_build(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> 
                                             mask |= 1u64 << (vx + vz * 4 + vy * 16);
                                             let p = cc * CHUNK + IVec3::new((bx + vx) as i32, (by + vy) as i32, (bz + vz) as i32);
                                             let ci = (bx + vx + 1) + (bz + vz + 1) * PAD;
-                                            rep = material(l, p, tile, ci, &my_ops, bins.at(bx + vx + 1, by + vy + 1, bz + vz + 1));
+                                            // (What stands without the leaves is what it is without them:
+                                            // a twig inside a mass of foliage is a twig.)
+                                            let is_wood = !wood.is_empty() && (wood[bx + vx + (bz + vz) * c] >> (by + vy)) & 1 == 1;
+                                            rep = if is_wood {
+                                                material(l, p, tile, ci, &bare, bare_bins.at(bx + vx + 1, by + vy + 1, bz + vz + 1))
+                                            } else {
+                                                material(l, p, tile, ci, &my_ops, bins.at(bx + vx + 1, by + vy + 1, bz + vz + 1))
+                                            };
                                             mats.push(rep);
                                         }
                                     }
@@ -1220,7 +1262,7 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
 /// Step 6: drop the vertices that merging left unused, switch to 16-bit
 /// indices, and put the one-sided triangles first. `nv` is the number of
 /// vertices the net started with.
-fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool]) -> ChunkMesh {
+fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool], keep_border: bool) -> ChunkMesh {
     let surface_tris = inside_out.len(); // the triangles after these are skirts, blades and leaves
     let Net { verts, outer, .. } = net;
     let mut new_id = vec![u32::MAX; verts.len()];
@@ -1233,7 +1275,7 @@ fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool]) -> Chun
     };
     // Border vertices are always kept (neighbouring chunks rely on them matching).
     for v in 0..nv {
-        if outer[v] {
+        if outer[v] && keep_border {
             new_id[v] = out.len() as u32;
             out.push(verts[v]);
         }
@@ -1299,7 +1341,82 @@ fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
 
 pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, ops: &[Op], blades_wanted: u8) -> ChunkMesh {
     let my_ops = timed(3, || local_prims(l, cc, tile, ops));
-    let mut net = timed(4, || net_vertices(l, cc, tile, cols, lat, &my_ops));
+    // Where there are masses of broadleaf foliage, the mesh is made in two
+    // parts: everything without them (so that the trunk, boughs and twigs
+    // they hide have a surface of their own, to be seen when the leaves have
+    // fallen), then the masses.
+    let Some(bare) = bare_prims(&my_ops) else { return mesh_part(l, cc, tile, cols, lat, &my_ops, &my_ops, blades_wanted, false) };
+    let mut mesh = match mask_of(l, cc, tile, &bare) {
+        Mask::Mixed(bare_cols, bare_lat) => mesh_part(l, cc, tile, &bare_cols, bare_lat.as_ref(), &bare, &my_ops, blades_wanted, false),
+        _ => ChunkMesh::default(),
+    };
+    let leaves = mesh_part(l, cc, tile, cols, lat, &my_ops, &my_ops, 0, true);
+    // Indices are 16 bits: leaves that would not fit are left out.
+    let mut new_id = vec![u32::MAX; leaves.verts.len()];
+    for tri in leaves.idx.chunks_exact(3) {
+        if mesh.verts.len() + 3 > 65535 {
+            break;
+        }
+        for &v in tri {
+            if new_id[v as usize] == u32::MAX {
+                new_id[v as usize] = mesh.verts.len() as u32;
+                mesh.verts.push(leaves.verts[v as usize]);
+            }
+            mesh.idx.push(new_id[v as usize] as u16);
+        }
+    }
+    mesh
+}
+
+/// Mark the ground that lies under broadleaf crowns: bits 14 and 15 of a
+/// ground vertex say how far under (0 = in the open, 3 = well under). That
+/// is where the leaves fall in autumn (see `leaf_carpet` in materials.wgsl).
+/// `nv`: the number of surface vertices.
+fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
+    let masses: Vec<&Prim> = tile.feats.iter().filter(|p| leaf_mass(p.mat)).collect();
+    if masses.is_empty() {
+        return;
+    }
+    // How far under a crown each column of the padded chunk is.
+    let sf = t::cell_size(l) as f32;
+    let o = cc * CHUNK - IVec3::ONE;
+    let mut cover = vec![0f32; PAD * PAD];
+    for m in masses {
+        // Leaves drift: they lie somewhat beyond the crown's edge too.
+        let (c, h) = m.bounds();
+        let h = h * 1.6 + 40.0;
+        let x0 = (((c.x - h.x) / sf).floor() as i32 - o.x).max(0);
+        let x1 = (((c.x + h.x) / sf).ceil() as i32 - o.x).min(PAD as i32 - 1);
+        let z0 = (((c.z - h.z) / sf).floor() as i32 - o.z).max(0);
+        let z1 = (((c.z + h.z) / sf).ceil() as i32 - o.z).min(PAD as i32 - 1);
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let d = Vec2::new((((x + o.x) as f32 + 0.5) * sf - c.x) / h.x, (((z + o.z) as f32 + 0.5) * sf - c.z) / h.z);
+                let w = ((1.0 - d.length_squared()) * 1.8).clamp(0.0, 1.0);
+                let at = &mut cover[x as usize + z as usize * PAD];
+                *at = at.max(w);
+            }
+        }
+    }
+    let _ = nv;
+    for v in net.verts.iter_mut() {
+        // The ground, and the grass blades standing on it (leaves lie on those too).
+        let ground = matches!(v.mat as u8, t::GRASS | t::DIRT | t::STONE | t::SAND | t::PEBBLE | t::LITTER | t::BLADE);
+        if ground && v.mat >> 14 == 0 {
+            // (A vertex's place: 1/256 cells, 4 cells added; the padded chunk starts one cell before.)
+            let at = |q: u16| ((q as f32 / 256.0 - 3.0).round().max(0.0) as usize).min(PAD - 1);
+            v.mat |= ((cover[at(v.pos[0]) + at(v.pos[2]) * PAD] * 3.0).round() as u16) << 14;
+        }
+    }
+}
+
+/// The mesh of a chunk holding the shapes `my_ops`, whose solid cells are
+/// `cols`. With `leaves_only`, just the surface of its masses of broadleaf
+/// foliage. `card_ops`: the shapes that carry leaf cards (twigs, and all
+/// masses of foliage, whether `my_ops` has them or not).
+#[allow(clippy::too_many_arguments)]
+fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, my_ops: &[Prim], card_ops: &[Prim], blades_wanted: u8, leaves_only: bool) -> ChunkMesh {
+    let mut net = timed(4, || net_vertices(l, cc, tile, cols, lat, my_ops));
     if net.verts.is_empty() {
         return ChunkMesh::default();
     }
@@ -1308,7 +1425,7 @@ pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Ca
         return ChunkMesh::default();
     }
     let nv = net.verts.len();
-    let (mut tris, inside_out) = timed(6, || simplify(&mut net, &quads, &inside_out));
+    let (mut tris, mut inside_out) = timed(6, || simplify(&mut net, &quads, &inside_out));
     // The masses of leaves round twig sprays are drawn as a veil (see
     // `terrain::SHADE`): as foliage, marked.
     // (Bit 14 marks birch foliage: other leaves, another colour.)
@@ -1321,13 +1438,31 @@ pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Ca
             _ => {}
         }
     }
+    if leaves_only {
+        let leafy = |v: u32| {
+            let m = net.verts[v as usize].mat;
+            m as u8 == t::LEAVES && (m >> 13) & 1 == 1
+        };
+        let keep: Vec<bool> = tris.iter().map(|tri| tri.iter().any(|&v| leafy(v))).collect();
+        let mut k = keep.iter();
+        tris.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        inside_out.retain(|_| *k.next().unwrap());
+    }
     let surface_tris = tris.len();
     timed(7, || {
-        add_skirts(&mut net, &quads, &mut tris);
+        if !leaves_only {
+            add_skirts(&mut net, &quads, &mut tris);
+        }
         scatter(l, cc, &mut net, &mut tris, surface_tris, blades_wanted);
     });
-    timed(8, || twig_leaves(l, cc, &my_ops, &mut net, &mut tris));
-    timed(9, || compact(&net, nv, &tris, &inside_out))
+    if !leaves_only {
+        timed(8, || {
+            mark_canopy(l, cc, tile, &mut net, nv);
+            twig_leaves(l, cc, card_ops, &mut net, &mut tris)
+        });
+    }
+    timed(9, || compact(&net, nv, &tris, &inside_out, !leaves_only))
 }
 
 /// Generate one chunk. `mesh` = also build the smooth mesh.
@@ -1461,7 +1596,7 @@ mod tests {
                 let cc = base + IVec3::new(0, dy, 0);
                 let tile = t::column_tile(l, cc.x, cc.z);
                 let Mask::Mixed(cols, _) = chunk_mask(l, cc, &tile, &[]) else { continue };
-                let ex = exposed_columns(&cols);
+                let ex = stored_columns(l, cc, &tile, &cols, &local_prims(l, cc, &tile, &[])).map(|s| s.0);
                 let tree = tree_build(l, cc, &tile, &cols, &[]);
                 assert_eq!(ex.is_some(), tree.is_some());
                 let (Some(ex), Some((nodes, mats))) = (ex, tree) else { continue };

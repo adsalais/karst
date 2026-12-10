@@ -34,6 +34,7 @@ struct Params {
     cam_delta: vec4<f32>,  // camera movement since last frame (cm); w = history length cap, 0 = denoiser off
     misc: vec4<f32>,       // x = feature switches (bits), y = 1 when the light is the moon, z = sine of the sun's height, w = lighting scale (1 or 2)
     lamp: vec4<f32>,       // lamp position relative to the camera (cm); w = brightness
+    season: vec4<f32>,     // x = month (0 to 12, 0 = the start of January), y = the sun's strength, z = how wintry its course is, w = hour of the day (-1: sun placed by hand)
     rings: array<Ring, 8>,
 };
 
@@ -41,7 +42,7 @@ struct Params {
 // last frame's for the anti-aliasing pass to blend with. The two places swap
 // roles every frame. `which`: 0 = this frame's, 1 = last frame's.
 // Layout of the work buffer, in pixels (n = width * height): two sections of
-// filter scratch, picture A, the readout text (50), two quarter-resolution
+// filter scratch, picture A, the readout text (55), two quarter-resolution
 // bloom sections, picture B.
 fn image_base(which: u32) -> u32 {
     let n = params.width * params.height;
@@ -49,7 +50,7 @@ fn image_base(which: u32) -> u32 {
     if (((params.frame + which) & 1u) == 0u) {
         return 2u * n;
     }
-    return 3u * n + 50u + 2u * bloom_px;
+    return 3u * n + 55u + 2u * bloom_px;
 }
 
 const F_TAA: u32 = 64u; // feature switch: temporal anti-aliasing
@@ -62,13 +63,86 @@ const F_AUTO_EXPOSURE: u32 = 128u; // feature switch: exposure follows the brigh
 fn exposure_cell() -> u32 {
     let n = params.width * params.height;
     let bloom_px = ((params.width + 3u) / 4u) * ((params.height + 3u) / 4u);
-    return 4u * n + 50u + 2u * bloom_px;
+    return 4u * n + 55u + 2u * bloom_px;
 }
 
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
     let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
     return (w >> 22u) ^ w;
+}
+
+// ---- seasons ----------------------------------------------------------
+// The time of year is one number, the month (0 = the start of January, 5.5 =
+// mid-June), and everything that follows it is a smooth curve of that
+// number: nothing changes at a month's border. The mesh shader (which leaves
+// are drawn), the tracer (which foliage casts shade) and the shading (what
+// colour) all use these curves, which is what keeps them in step.
+
+// Trees do not all turn on the same day: each stretch of wood is up to this
+// many months ahead of the calendar, or behind it.
+const TREE_SPREAD: f32 = 0.6;
+
+// The month as the trees at a place live it. `base` + `local`: world
+// position on the ground plane, cm (whole part and rest).
+fn tree_month(base: vec2<i32>, local: vec2<f32>) -> f32 {
+    let q = (vec2<f32>(base & vec2<i32>(511)) + local) / 512.0;
+    let c = (base >> vec2<u32>(9u)) + vec2<i32>(floor(q));
+    let f0 = q - floor(q);
+    let f = f0 * f0 * (3.0 - 2.0 * f0);
+    var n = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let d = vec2<i32>(k & 1, k >> 1);
+        let w = select(1.0 - f.x, f.x, d.x == 1) * select(1.0 - f.y, f.y, d.y == 1);
+        n += w * f32(pcg(bitcast<u32>(c.x + d.x) ^ pcg(bitcast<u32>(c.y + d.y) + 0x5ea5u)) & 1023u) / 1023.0;
+    }
+    return params.season.x + clamp((n - 0.5) * 2.6, -1.0, 1.0) * TREE_SPREAD;
+}
+
+// How much of its foliage a broadleaf tree carries (pines and firs keep
+// theirs): leaves fall from October to mid-December and grow back from
+// mid-March to mid-May.
+fn leaf_cover(m: f32) -> f32 {
+    return select(smoothstep(2.4, 4.3, m), 1.0 - smoothstep(9.9, 11.4, m), m > 7.0);
+}
+
+// How far the leaves have turned to their autumn colour (September to mid-October).
+fn leaf_turn(m: f32) -> f32 {
+    return smoothstep(8.5, 10.3, m);
+}
+
+// How new the leaves are: small, pale and yellow-green in April.
+fn leaf_fresh(m: f32) -> f32 {
+    return 1.0 - smoothstep(3.2, 4.8, m);
+}
+
+// Is every broadleaf tree in full leaf (so nothing needs working out)?
+fn leaves_all_on() -> bool {
+    let m = params.season.x;
+    return leaf_cover(m - TREE_SPREAD) >= 1.0 && leaf_cover(m + TREE_SPREAD) >= 1.0;
+}
+
+// How dry the grass is: green in summer, straw by November, and green again
+// from March to mid-May.
+fn grass_dry(m: f32) -> f32 {
+    return select(1.0 - smoothstep(2.0, 4.3, m), smoothstep(8.0, 11.5, m), m > 6.0);
+}
+
+// How tall the grass stands, as a share of its summer height: it dies back
+// from mid-October and is all but gone from December to March.
+fn grass_len(m: f32) -> f32 {
+    return select(mix(0.06, 1.0, smoothstep(2.3, 4.5, m)), mix(1.0, 0.06, smoothstep(9.5, 11.8, m)), m > 6.0);
+}
+
+// Meadow flowers: from late March, at their best in April and May, over by June.
+fn flower_time(m: f32) -> f32 {
+    return smoothstep(2.8, 3.6, m) * (1.0 - smoothstep(4.6, 5.3, m));
+}
+
+// Newly fallen leaves on the ground: from late September, thickest in
+// November and December, rotting away by mid-March.
+fn leaf_fall(m: f32) -> f32 {
+    return select(1.0 - smoothstep(0.0, 2.5, m), smoothstep(9.2, 10.8, m), m > 6.0);
 }
 
 // ---- wind -------------------------------------------------------------

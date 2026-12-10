@@ -53,7 +53,7 @@ fn bloom_dims() -> vec2<u32> {
 }
 
 fn bloom_base() -> u32 {
-    return 3u * params.width * params.height + 50u;
+    return 3u * params.width * params.height + 55u;
 }
 
 @compute @workgroup_size(8, 8)

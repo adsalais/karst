@@ -164,6 +164,27 @@ fn mat_at(i: u32) -> u32 {
     return (mats[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;
 }
 
+// Has this voxel of broadleaf foliage (oak 23, birch 26, camphor 27) lost
+// its leaves? In autumn the masses of foliage thin out, block by block, and
+// in winter they are gone: rays then pass, and only twigs and boughs cast
+// shade. `cell`: world cell (of size `cell_cm`), `sh`: the block is 2^sh cells.
+// Which clumps are gone is fixed (a hash of the place), never drawn at random
+// per ray: every ray and every frame meets the same holes, so the dappled
+// shade under a half-bare tree stands still.
+// (Tried and dropped: keeping the foliage whole for lighting rays and
+// dimming the sun by the share of leaves left. It looked plausible and
+// measured worse: twice as many unsteady pixels in the November test view.)
+fn leaf_gone(mat: u32, cell: vec3<i32>, sh: u32, cell_cm: f32) -> bool {
+    if ((mat != 23u && mat != 26u && mat != 27u) || leaves_all_on()) {
+        return false;
+    }
+    let cover = leaf_cover(tree_month(cell.xz * i32(cell_cm), vec2<f32>(0.0)));
+    // Leaves go in clumps of two cells.
+    let b = cell >> vec3<u32>(max(sh, 1u));
+    let h = pcg(bitcast<u32>(b.x) ^ pcg(bitcast<u32>(b.y) ^ pcg(bitcast<u32>(b.z) + sh)));
+    return f32(h & 1023u) / 1024.0 >= cover;
+}
+
 // The ray being traced. It is kept here, between steps, and not inside one
 // function, so that a thread can take one step at a time: threads whose rays
 // end early then go on to other rays while their neighbours are still
@@ -285,14 +306,14 @@ fn ray_step() {
             if ((n.info & LEAF) != 0u) {
                 if (t >= ray_t_min) {
                     mat = mat_at(ci);
-                    found = true;
+                    found = !leaf_gone(mat, ray_ring_origin * 64 + ip, sh, params.rings[L].cell);
                 }
                 break;
             }
             if (f32(1u << sh) <= t * lod) {
                 // Far enough that this node is about a pixel: draw it as one block.
                 mat = nodes[ci].info & 0xffu;
-                found = true;
+                found = !leaf_gone(mat, ray_ring_origin * 64 + ip, sh, params.rings[L].cell);
                 break;
             }
             ray_path[depth] = ci;

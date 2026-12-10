@@ -22,7 +22,7 @@ fn overlay(x: u32, y: u32) -> f32 {
     }
     let col = (x - m) / (4u * sc);
     let row = (y - m) / (7u * sc);
-    if (col >= 20u || row >= 10u) {
+    if (col >= 20u || row >= 11u) {
         return -1.0;
     }
     let k = row * 20u + col;
@@ -31,6 +31,90 @@ fn overlay(x: u32, y: u32) -> f32 {
     let gy = ((y - m) % (7u * sc)) / sc;
     if (gx < 3u && gy < 5u && code < 41u && ((FONT[code] >> (14u - (gy * 3u + gx))) & 1u) == 1u) {
         return 1.0;
+    }
+    return 0.0;
+}
+
+// Is (x, y), counted from the top-left corner of a glyph drawn `sc` pixels
+// to the dot, on that glyph?
+fn glyph(code: u32, x: i32, y: i32, sc: i32) -> bool {
+    if (x < 0 || y < 0 || x >= 3 * sc || y >= 5 * sc || code >= 41u) {
+        return false;
+    }
+    return ((FONT[code] >> u32(14 - ((y / sc) * 3 + x / sc))) & 1u) == 1u;
+}
+
+// A line of up to six characters with its top-left corner at the origin.
+fn word(codes: array<u32, 6>, x: i32, y: i32, sc: i32) -> bool {
+    if (x < 0 || x >= 24 * sc) {
+        return false;
+    }
+    let k = x / (4 * sc);
+    var c = codes;
+    return glyph(c[k], x - k * 4 * sc, y, sc);
+}
+
+const MONTHS: array<u32, 36> = array<u32, 36>(19u, 10u, 23u, 15u, 14u, 11u, 22u, 10u, 27u, 10u, 25u, 27u, 22u, 10u, 34u, 19u, 30u, 23u,
+                                               19u, 30u, 21u, 10u, 30u, 16u, 28u, 14u, 25u, 24u, 12u, 29u, 23u, 24u, 31u, 13u, 14u, 12u);
+
+// The clock and calendar in the top-right corner, and (while the mouse is
+// free) the two sliders at the bottom: time of day, by minutes, and date,
+// by days. Returns 1 on lettering and knobs, 0.5 on a slider's track, 0 on
+// the panel behind them, -1 outside. The sliders' places are also in
+// `slider_at` in main.rs, which reads the mouse.
+fn clock(xu: u32, yu: u32) -> f32 {
+    let x = i32(xu);
+    let y = i32(yu);
+    let w = i32(params.width);
+    let h = i32(params.height);
+    let sc = max(h / 360, 1);
+    let month = params.season.x;
+    let mi = u32(month) % 12u;
+    let day = u32(fract(month) * 30.0 + 0.01) + 1u;
+    let hour = params.season.w;
+    let minutes = u32(max(hour, 0.0) * 60.0 + 0.5) % 1440u;
+    // Clock and calendar: two lines, the date under the time.
+    let s2 = 2 * sc;
+    let left = w - 6 * sc - 24 * s2;
+    let top = 6 * sc;
+    if (x >= left - 2 * sc && x < w - 4 * sc && y >= top - 2 * sc && y < top + 13 * s2) {
+        var time = array<u32, 6>(38u, minutes / 600u, (minutes / 60u) % 10u, 37u, (minutes % 60u) / 10u, minutes % 10u);
+        if (hour < 0.0) {
+            time = array<u32, 6>(38u, 38u, 38u, 38u, 38u, 38u);
+        }
+        let date = array<u32, 6>(day / 10u, day % 10u, 38u, MONTHS[mi * 3u], MONTHS[mi * 3u + 1u], MONTHS[mi * 3u + 2u]);
+        return select(0.0, 1.0, word(time, x - left, y - top, s2) || word(date, x - left, y - top - 7 * s2, s2));
+    }
+    if ((params.gamma_correct & 32u) == 0u) {
+        return -1.0;
+    }
+    let x0 = w / 5;
+    let x1 = (w * 4) / 5;
+    if (x < x0 - 26 * sc || x >= x1 + 8 * sc || y < h - 36 * sc || y >= h - 6 * sc) {
+        return -1.0;
+    }
+    for (var k = 0; k < 2; k++) {
+        let ty = h - (14 + 14 * k) * sc;
+        var name = array<u32, 6>(29u, 18u, 22u, 14u, 38u, 38u);   // TIME
+        if (k == 1) {
+            name = array<u32, 6>(13u, 10u, 29u, 14u, 38u, 38u);   // DATE
+        }
+        if (word(name, x - (x0 - 22 * sc), y - (ty - 2 * sc), sc)) {
+            return 1.0;
+        }
+        let along = select(f32(minutes) / 1440.0, month / 12.0, k == 1);
+        let knob = x0 + i32(along * f32(x1 - x0));
+        if (abs(x - knob) <= sc && abs(y - ty) <= 4 * sc && (k == 1 || hour >= 0.0)) {
+            return 1.0;
+        }
+        if (x >= x0 && x <= x1) {
+            // The track, with a tick every three hours or every month.
+            let parts = select(8, 12, k == 1);
+            let tick = (x - x0) * parts % (x1 - x0) < parts;
+            if (abs(y - ty) < max(sc / 2, 1) || (tick && abs(y - ty) <= 2 * sc)) {
+                return 0.5;
+            }
+        }
     }
     return 0.0;
 }
@@ -77,7 +161,7 @@ fn raw(p: vec2<i32>) -> vec3<f32> {
 fn bloom_px(q: vec2<i32>) -> vec3<f32> {
     let bd = vec2<i32>(i32((params.width + 3u) / 4u), i32((params.height + 3u) / 4u));
     let c = clamp(q, vec2<i32>(0), bd - 1);
-    return accum[3u * params.width * params.height + 50u + u32(c.y * bd.x + c.x)].rgb;
+    return accum[3u * params.width * params.height + 55u + u32(c.y * bd.x + c.x)].rgb;
 }
 
 fn bloom(fc: vec2<f32>) -> vec3<f32> {
@@ -141,7 +225,14 @@ fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
             let e = px(i + vec2<i32>(0, 1));
             let lo = min(c, min(min(a, b), min(d, e)));
             let hi = max(c, max(max(a, b), max(d, e)));
-            c = clamp(c + (c - (a + b + d + e) * 0.25) * SHARPEN, lo, hi);
+            // Less so where the neighbours already differ strongly (a dark
+            // twig against the sky): such an edge is crisp as it is, and
+            // sharpening it tripled every small wobble the anti-aliasing
+            // leaves there, which showed as spots flaring up and fading in
+            // thin foliage. Do not sharpen strong edges again without
+            // measuring that (`--dump`, see the README).
+            let edge = (luma(hi) - luma(lo)) / (luma(hi) + luma(lo) + 0.02);
+            c = clamp(c + (c - (a + b + d + e) * 0.25) * SHARPEN * (1.0 - smoothstep(0.25, 0.7, edge)), lo, hi);
         }
     }
     // While the world loads (see `load_flags` in main.rs): the picture so
@@ -182,6 +273,12 @@ fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let ov = overlay(x, y);
     if (ov >= 0.0) {
         c = mix(c * 0.3, vec3<f32>(1.0, 0.95, 0.8), ov);
+    }
+    if ((params.gamma_correct & 6u) == 0u) {
+        let ck = clock(x, y);
+        if (ck >= 0.0) {
+            c = mix(c * 0.3, vec3<f32>(1.0, 0.95, 0.8), ck);
+        }
     }
     if (loading) {
         c = mix(c, vec3<f32>(1.0, 0.97, 0.88), title(i32(x), i32(y)) * veil);

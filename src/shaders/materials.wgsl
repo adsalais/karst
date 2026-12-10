@@ -8,6 +8,97 @@ fn hash_cell(c: vec3<i32>) -> u32 {
     return pcg(bitcast<u32>(c.x) ^ pcg(bitcast<u32>(c.y) ^ pcg(bitcast<u32>(c.z))));
 }
 
+// A broadleaf's leaves through the year. `c`: their summer colour; `kind`:
+// 0 oak, 1 birch, 2 camphor; `tm`: the month as the tree lives it; `v`: a
+// number (0 to 1) that differs from leaf to leaf, so that a tree turns leaf
+// by leaf and not all in one tone.
+fn season_leaf(c: vec3<f32>, kind: u32, tm: f32, v: f32) -> vec3<f32> {
+    // New leaves are pale and yellow-green.
+    let o = c * mix(vec3<f32>(1.0), vec3<f32>(1.32, 1.28, 0.72), leaf_fresh(tm));
+    let turn = leaf_turn(tm + (v - 0.5) * 0.9);
+    if (turn <= 0.0) {
+        return o;
+    }
+    var a = mix(vec3<f32>(0.50, 0.25, 0.045), vec3<f32>(0.34, 0.15, 0.045), v);       // oak: orange-brown to rust
+    if (kind == 1u) {
+        a = mix(vec3<f32>(0.66, 0.50, 0.05), vec3<f32>(0.62, 0.36, 0.04), v);         // birch: yellow to gold
+    } else if (kind == 2u) {
+        a = mix(vec3<f32>(0.58, 0.11, 0.05), vec3<f32>(0.62, 0.27, 0.05), v);         // camphor: red to orange
+    }
+    // The last leaves to hang on are brown.
+    a = mix(a, vec3<f32>(0.27, 0.15, 0.07), smoothstep(10.4, 11.4, tm) * 0.7);
+    // The light and dark of the painted crown are kept.
+    let lum = dot(c, vec3<f32>(0.3, 0.6, 0.1));
+    return mix(o, a * clamp(lum / 0.14, 0.35, 2.2), turn);
+}
+
+// Grass through the year: straw-coloured from autumn, fresh green in spring.
+fn season_grass(c: vec3<f32>) -> vec3<f32> {
+    let m = params.season.x;
+    let dry = grass_dry(m);
+    let lum = dot(c, vec3<f32>(0.3, 0.6, 0.1));
+    let o = mix(c, vec3<f32>(0.37, 0.30, 0.13) * (lum / 0.17), dry * 0.9);
+    return o * mix(vec3<f32>(1.0), vec3<f32>(1.10, 1.18, 0.80), leaf_fresh(m) * (1.0 - dry));
+}
+
+// This year's fallen leaves, one by one: each an oval lying flat at its own
+// angle, with a midrib and a darker rim, over and under its neighbours, and
+// a little shadow on the ground beside it. `w` + `fr`: world position on
+// the ground plane, cm (whole part and rest); `density`: how thickly they
+// lie (0 to 1). Returns the leaf's colour and 1, or (shade for the ground,
+// 0) between leaves.
+fn leaf_carpet(w: vec2<i32>, fr: vec2<f32>, density: f32) -> vec4<f32> {
+    let m = params.season.x;
+    let age = select(0.0, smoothstep(0.0, 2.0, m), m < 6.0);
+    let cell = w >> vec2<u32>(3u);                                   // 8 cm squares
+    let p = (vec2<f32>(w & vec2<i32>(7)) + fr) / 8.0;                // place in the square
+    var best = -1.0;
+    var col = vec3<f32>(0.0);
+    var shade = 1.0;
+    for (var k = 0; k < 18; k++) {
+        let d = vec2<i32>(k % 3, (k / 3) % 3) - 1;
+        let c = cell + d;
+        let h = pcg(bitcast<u32>(c.x) ^ pcg(bitcast<u32>(c.y) ^ pcg(u32(k / 9) + 0x1eafu)));
+        let h2 = pcg(h);
+        if (f32(h & 1023u) / 1023.0 >= density) {
+            continue;
+        }
+        let centre = vec2<f32>(d) + vec2<f32>(f32((h >> 10u) & 255u), f32((h >> 18u) & 255u)) / 255.0;
+        let a = f32(h2 & 255u) / 255.0 * 6.2832;
+        let len = 0.42 + 0.30 * f32((h2 >> 8u) & 255u) / 255.0;      // half-length: 3.4 to 5.8 cm
+        let wid = len * (0.42 + 0.22 * f32((h2 >> 16u) & 15u) / 15.0);
+        let r = p - centre;
+        let q = vec2<f32>(r.x * cos(a) + r.y * sin(a), r.y * cos(a) - r.x * sin(a)) / vec2<f32>(len, wid);
+        // Pointed at the tip, round at the stalk.
+        let rim = q.x * q.x + q.y * q.y * (1.0 + 0.9 * max(q.x, 0.0));
+        let rank = f32(h2 >> 20u);
+        if (rim < 1.0 && rank > best) {
+            best = rank;
+            var leaf = vec3<f32>(0.72, 0.52, 0.06);
+            let pick = (h >> 26u) & 7u;
+            if (pick == 1u || pick == 2u) { leaf = vec3<f32>(0.68, 0.33, 0.05); } else if (pick == 3u) { leaf = vec3<f32>(0.55, 0.13, 0.05); } else if (pick >= 4u && pick <= 5u) { leaf = vec3<f32>(0.46, 0.25, 0.07); } else if (pick == 6u) { leaf = vec3<f32>(0.62, 0.44, 0.10); }
+            leaf = mix(leaf, vec3<f32>(0.24, 0.135, 0.065), age * (0.75 + 0.25 * f32((h2 >> 4u) & 15u) / 15.0));
+            // The midrib and the veins off it, lighter; the rim, darker and curled.
+            let rib = 1.0 - smoothstep(0.03, 0.10, abs(q.y));
+            let vein = (1.0 - smoothstep(0.05, 0.14, abs(fract(q.x * 3.0 + abs(q.y) * 1.5) - 0.5))) * 0.35;
+            col = leaf * (0.80 + 0.30 * f32((h2 >> 12u) & 15u) / 15.0) * (1.0 + 0.22 * max(rib, vein)) * (1.0 - 0.38 * smoothstep(0.55, 1.0, rim));
+        }
+        // Its shadow, a little to one side.
+        let s = (r - vec2<f32>(0.07, 0.05)) / vec2<f32>(len, len);
+        shade = min(shade, mix(0.62, 1.0, smoothstep(0.5, 1.15, length(vec2<f32>(s.x * cos(a) + s.y * sin(a), (s.y * cos(a) - s.x * sin(a)) * len / wid)))));
+    }
+    if (best >= 0.0) {
+        return vec4<f32>(col, 1.0);
+    }
+    return vec4<f32>(vec3<f32>(shade), 0.0);
+}
+
+// The colour of the leaf carpet as a whole, for where single leaves are too small to draw.
+fn leaf_carpet_mean() -> vec3<f32> {
+    let m = params.season.x;
+    return mix(vec3<f32>(0.60, 0.34, 0.06), vec3<f32>(0.24, 0.135, 0.065), select(0.0, smoothstep(0.0, 2.0, m), m < 6.0) * 0.85);
+}
+
 fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
     let hc = hash_cell(cell);
     let r1 = f32(hc & 255u) / 255.0;
@@ -57,10 +148,20 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
         case 16u: { c = vec3<f32>(0.70, 0.65, 0.54); }                                        // stone wall
         case 17u: { c = vec3<f32>(0.40, 0.30, 0.20); }                                        // planks
         case 18u: { c = vec3<f32>(0.56, 0.24, 0.15); }                                        // roof tiles
-        case 19u: { c = vec3<f32>(0.045, 0.15, 0.075); }                                        // distant forest
+        case 19u: {                                                                           // distant forest
+            // Too far for single trees: the wood's colour as a whole. Part of it is evergreen.
+            let mo = params.season.x;
+            c = mix(vec3<f32>(0.045, 0.15, 0.075), vec3<f32>(0.27, 0.17, 0.05), leaf_turn(mo) * 0.75);
+            c = mix(c, vec3<f32>(0.12, 0.115, 0.095), (1.0 - leaf_cover(mo)) * 0.6);
+        }
         case 20u: { c = vec3<f32>(0.33, 0.20, 0.09); }                                        // leaf litter
         case 21u: { c = vec3<f32>(1.00, 0.80, 0.50); }                                        // lamp
         default: {}
+    }
+    if (m == 23u || m == 26u || m == 27u) {
+        c = season_leaf(c, select(select(0u, 1u, m == 26u), 2u, m == 27u), tree_month(w.xz, vec2<f32>(0.0)), r2);
+    } else if (m == 1u || m == 10u) {
+        c = season_grass(c);
     }
     // Per-cell grain: strong for the voxel look, faint under the smooth mesh.
     return c * select(0.86 + 0.28 * r1, 0.96 + 0.08 * r1, params.mode == 0u);
@@ -82,8 +183,10 @@ fn sun_color() -> vec3<f32> {
     if (params.misc.y > 0.5) {
         return vec3<f32>(0.11, 0.15, 0.26) * 0.8 * smoothstep(-0.03, 0.15, s);
     }
-    let tint = mix(vec3<f32>(1.0, 0.45, 0.2), vec3<f32>(1.0, 0.91, 0.74), smoothstep(0.0, 0.45, s));
-    return tint * 3.2 * smoothstep(-0.03, 0.08, s);
+    // (In the cold half of the year the sun stays low and its light golden
+    // for longer, and it is a little weaker.)
+    let tint = mix(vec3<f32>(1.0, 0.45, 0.2), vec3<f32>(1.0, 0.91, 0.74), smoothstep(0.0, 0.45 + 0.35 * params.season.z, s));
+    return tint * 3.2 * params.season.y * smoothstep(-0.03, 0.08, s);
 }
 
 fn hash2(p: vec2<i32>) -> f32 {
@@ -267,7 +370,7 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
     let big = vnoise(base, local, 512) - 0.5;
     if (m == 1u) {
         // Grass: drift between a lush and a dry green.
-        c = mix(c, vec3<f32>(0.27, 0.32, 0.07), clamp(0.15 + big * 2.2 + mid * 0.8, 0.0, 1.0) * 0.55);
+        c = mix(c, season_grass(vec3<f32>(0.27, 0.32, 0.07)), clamp(0.15 + big * 2.2 + mid * 0.8, 0.0, 1.0) * 0.55);
     } else if (m == 3u || m == 4u) {
         // Rock: smooth layered bands, dark cracks, lichen in broad patches.
         if (m == 3u) {

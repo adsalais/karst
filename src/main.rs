@@ -25,11 +25,16 @@
 //!   --cam x,y,z,yaw,pitch   start position in metres (y = height above ground)
 //!   --sun azimuth,elevation
 //!   --tod H             time of day in hours (e.g. 22 for night); overrides --sun
+//!   --month M           time of year: 0 = the start of January, 5.5 = mid-June (default)
 //!
 //! Headless screenshot:
 //!   voxel_terrain --screenshot out.png [--width 1280 --height 720 --spp 64]
 //!                 [--dig N --radius cm --build] [--fly metres] [--voxel-view]
 //!                 [--moving N] [--no-denoise]   (N frames with a moving camera; saves the last one)
+//!                 [--settle M]                  (the camera stands still for the last M of them)
+//!                 [--strafe CM | --turn RAD]    (per frame: step sideways only, or look around on the spot)
+//!                 [--dump DIR --dump-last K]    (also save the last K frames, 24 if not said, as DIR/f0000.png ...:
+//!                                                for measuring what flickers from frame to frame)
 
 mod chunk;
 mod detail;
@@ -100,6 +105,10 @@ struct Settings {
     tod: Option<f32>,
     /// Let the time of day run (a full day takes 8 minutes).
     cycle: bool,
+    /// Time of year in months: 0 = the start of January. It runs on past 12
+    /// (see `season`), and eases toward `month_target` when a key moves that.
+    month: f32,
+    month_target: f32,
     /// Walk with gravity and collision (otherwise fly).
     walk: bool,
     overlay: bool,
@@ -121,13 +130,35 @@ impl Settings {
         let dir = |az: f32, el: f32| Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos());
         let Some(h) = self.tod else { return (dir(self.sun_az, self.sun_el), false, self.sun_el.sin()) };
         let pi = std::f32::consts::PI;
-        let sun_el = 1.05 * ((h - 6.0) / 12.0 * pi).sin();
+        // The sun's course follows the time of year: at midsummer it rises at
+        // 6, sets at 18 and climbs to 60 degrees; at midwinter it is up from
+        // 7:30 to 16:30 and no higher than 24 degrees.
+        let summer = self.summer();
+        let (peak, rise, len) = (0.735 + 0.315 * summer, 6.75 - 0.75 * summer, 10.5 + 1.5 * summer);
+        let since = (h - rise).rem_euclid(24.0);
+        let sun_el = if since < len { peak * (since / len * pi).sin() } else { -1.05 * ((since - len) / (24.0 - len) * pi).sin() };
         let sun_az = 1.3 + (h - 17.2) / 12.0 * pi;
         if sun_el > -0.04 {
             (dir(sun_az, sun_el), false, sun_el.sin())
         } else {
             (dir(sun_az + 2.8, 0.75 * ((h - 18.0) / 12.0 * pi).sin().abs()), true, sun_el.sin())
         }
+    }
+}
+
+impl Settings {
+    /// 1 at midsummer (mid-June), -1 at midwinter.
+    fn summer(&self) -> f32 {
+        ((self.month - 5.5) / 12.0 * std::f32::consts::TAU).cos()
+    }
+
+    /// What the shaders are told of the time of year: the month (0 to 12),
+    /// the sun's strength (a little less in winter), how much longer its
+    /// light stays golden (the lower the sun's course, the more), and, for
+    /// the clock, the hour (-1 when the sun is placed by hand).
+    fn season(&self) -> [f32; 4] {
+        let winter = 0.5 - 0.5 * self.summer();
+        [self.month.rem_euclid(12.0), 1.0 - 0.18 * winter, winter, self.tod.unwrap_or(-1.0)]
     }
 }
 
@@ -157,6 +188,19 @@ fn camera_still(cam: &Camera, prev: &Camera) -> bool {
 /// at half: the number of rays, and their cost, grows with the pixels, and
 /// on a big screen a third is still as many lighting pixels as a small
 /// window has at half.
+/// "MID JUN" for 5.5, "JUL" for 6.0.
+fn month_name(month: f32) -> String {
+    const NAMES: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+    let m = month.rem_euclid(12.0);
+    let part = match m.fract() {
+        f if f < 0.17 => "",
+        f if f < 0.5 => "EARLY ",
+        f if f < 0.83 => "MID ",
+        _ => "LATE ",
+    };
+    format!("{part}{}", NAMES[m as usize % 12])
+}
+
 fn light_scale_for(s: &Settings, w: u32, h: u32) -> u32 {
     match s.light_scale {
         0 if s.auto_scale != 0 => s.auto_scale,
@@ -200,7 +244,8 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
         frame,
         samples,
         // bit 0: target needs gamma applied by the shader, bit 1: hide the crosshair,
-        // bit 2: loading screen, with its progress in bits 8-15 and its strength in bits 16-23
+        // bit 2: loading screen, with its progress in bits 8-15 and its strength in bits 16-23,
+        // bit 5: the mouse is free, so show the time and date sliders
         gamma_correct: display_flags,
         exposure: s.exposure,
         num_rings: st.num_rings as u32,
@@ -222,6 +267,7 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
         // The pure voxel view traces its camera rays in the same pass, so it stays at full resolution.
         misc: [s.features as f32, moon as u32 as f32, sun_h, if s.voxel_view || !s.mesh { 1.0 } else { light_scale_for(s, w, h) as f32 }],
         lamp: [lamp.x, lamp.y, lamp.z, flame],
+        season: s.season(),
         rings: st.ring_uniforms(cam.pos),
     }
 }
@@ -367,6 +413,8 @@ struct App {
     /// Raw mouse motion has been received at least once (preferred over cursor positions).
     raw_motion: bool,
     last_cursor: Option<(f64, f64)>,
+    /// The slider the mouse is dragging (0 = time of day, 1 = date).
+    drag: Option<usize>,
     brush: f32,
     frame: u32,
     samples: u32,
@@ -375,7 +423,42 @@ struct App {
     frames_since_title: u32,
 }
 
+/// The two sliders at the bottom of the screen (drawn by blit.wgsl, which
+/// uses the same numbers): which one is at this point of a `w` x `h`
+/// picture (0 = time of day, 1 = date), if `only` allows it, and how far
+/// along it (0 to 1).
+fn slider_at(w: u32, h: u32, x: f64, y: f64, only: Option<usize>) -> Option<(usize, f32)> {
+    let sc = (h / 360).max(1) as f64;
+    let (x0, x1) = ((w / 5) as f64, (w * 4 / 5) as f64);
+    let along = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0) as f32;
+    if let Some(k) = only {
+        return Some((k, along));
+    }
+    if x < x0 - 4.0 * sc || x > x1 + 4.0 * sc {
+        return None;
+    }
+    [h as f64 - 14.0 * sc, h as f64 - 28.0 * sc].iter().position(|ty| (y - ty).abs() <= 6.0 * sc).map(|k| (k, along))
+}
+
 impl App {
+    /// The mouse is on a slider (or dragging one): set what it stands for.
+    /// Time of day goes by minutes, the date by days (30 to a month).
+    fn slide(&mut self, press: bool) -> bool {
+        let (Some(w), Some((x, y))) = (&self.window, self.last_cursor) else { return false };
+        let size = w.inner_size();
+        let Some((k, along)) = slider_at(size.width, size.height, x, y, if press { None } else { self.drag }) else { return false };
+        if k == 0 {
+            self.settings.tod = Some((along * 1440.0).round().min(1439.0) / 60.0);
+        } else {
+            self.settings.month = (along * 360.0).round().min(359.0) / 30.0;
+            self.settings.month_target = self.settings.month;
+        }
+        self.drag = Some(k);
+        self.light_changed = true;
+        self.samples = 0;
+        true
+    }
+
     fn set_grab(&mut self, grab: bool) {
         let Some(w) = &self.window else { return };
         if grab {
@@ -449,7 +532,22 @@ impl App {
         }
         if self.settings.cycle {
             let h = self.settings.tod.unwrap_or(17.2);
-            self.settings.tod = Some((h + dt * 24.0 / 480.0) % 24.0);
+            let next = h + dt * 24.0 / 480.0;
+            if next >= 24.0 {
+                // Midnight: the calendar moves on a day (a month has 30).
+                self.settings.month += 1.0 / 30.0;
+                self.settings.month_target += 1.0 / 30.0;
+            }
+            self.settings.tod = Some(next % 24.0);
+        }
+        if self.settings.month != self.settings.month_target {
+            // The year moves on smoothly: a month in about four seconds, faster
+            // when several are asked for.
+            let left = self.settings.month_target - self.settings.month;
+            let step = dt * left.abs().max(1.0) / 4.0;
+            self.settings.month = if left.abs() <= step { self.settings.month_target } else { self.settings.month + step * left.signum() };
+            self.light_changed = true;
+            changed = true;
         }
         let sun_speed = 0.6 * dt;
         if k(KeyCode::ArrowLeft) { self.settings.sun_az -= sun_speed; changed = true; }
@@ -493,6 +591,11 @@ impl App {
                 self.settings.tod = Some(h % 24.0);
                 self.light_changed = true;
                 println!("time of day: {:.1} h", h % 24.0);
+            }
+            KeyCode::KeyM | KeyCode::KeyL => {
+                // A month on, or back. The world follows over a few seconds.
+                self.settings.month_target += if code == KeyCode::KeyM { 1.0 } else { -1.0 };
+                println!("time of year: {}", month_name(self.settings.month_target));
             }
             KeyCode::F1 => self.settings.overlay = !self.settings.overlay,
             KeyCode::F7 => {
@@ -623,11 +726,14 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => match button {
                 // The first click only turns mouse look on.
                 _ if !self.entered => {}
+                // With the mouse free, the sliders can be dragged.
+                _ if !self.grabbed && button == MouseButton::Left && self.slide(true) => {}
                 _ if !self.grabbed => self.set_grab(true),
                 MouseButton::Left => self.edit(false),
                 MouseButton::Right => self.edit(true),
                 _ => {}
             },
+            WindowEvent::MouseInput { state: ElementState::Released, .. } => self.drag = None,
             WindowEvent::CursorMoved { position, .. } => {
                 // Fallback for systems that don't deliver raw mouse motion.
                 if self.grabbed && !self.raw_motion
@@ -635,6 +741,9 @@ impl ApplicationHandler for App {
                         self.look((position.x - lx) as f32, (position.y - ly) as f32);
                     }
                 self.last_cursor = Some((position.x, position.y));
+                if self.drag.is_some() && !self.grabbed {
+                    self.slide(false);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let d = match delta {
@@ -695,7 +804,7 @@ impl ApplicationHandler for App {
                 if !camera_still(&self.cam, &self.prev_cam) {
                     self.motion = self.motion.wrapping_add(1);
                 }
-                let p = make_params(&self.cam, &self.prev_cam, history, self.time as f32, &self.settings, st, r.width, r.height, self.frame, self.motion, out_samples, r.gamma_correct() as u32 | load_flags);
+                let p = make_params(&self.cam, &self.prev_cam, history, self.time as f32, &self.settings, st, r.width, r.height, self.frame, self.motion, out_samples, r.gamma_correct() as u32 | load_flags | if self.entered && !self.grabbed { 32 } else { 0 });
                 if self.loading {
                     // Only the sky, behind the loading screen: drawing and
                     // lighting a half-built world took time from building it.
@@ -773,6 +882,7 @@ impl ApplicationHandler for App {
                         let ground = terrain::column_tile(0, (p.x as i32).div_euclid(64), (p.z as i32).div_euclid(64)).hmax as f64;
                         lines.push(format!("{:.1} {:.1} {:.1}", p.x / 100.0, (p.y - ground) / 100.0, p.z / 100.0));
                         lines.push(format!("DIR {:.2} {:.2}", self.cam.yaw, self.cam.pitch));
+                        lines.push(month_name(self.settings.month));
                         r.write_overlay(Some(&lines));
                     } else {
                         r.write_overlay(None);
@@ -857,9 +967,14 @@ fn main() {
         mesh: !args.iter().any(|a| a == "--voxels"),
         voxel_view: args.iter().any(|a| a == "--voxel-view"),
         denoise: !args.iter().any(|a| a == "--no-denoise"),
-        features: arg(&args, "--features").unwrap_or(2015),
+        // All on but the diagnostic view (32) and the wind (1024, key G):
+        // with few leaves left on a tree, in autumn and spring, leaves
+        // swaying a pixel or two read as flicker, not as wind.
+        features: arg(&args, "--features").unwrap_or(991),
         tod: arg(&args, "--tod"),
         cycle: false,
+        month: arg(&args, "--month").unwrap_or(5.5),
+        month_target: arg(&args, "--month").unwrap_or(5.5),
         walk: !args.iter().any(|a| a == "--fly-mode"),
         overlay: true,
         light_scale: arg(&args, "--light-scale").unwrap_or(0),
@@ -918,6 +1033,7 @@ fn main() {
         grabbed: false,
         raw_motion: false,
         last_cursor: None,
+        drag: None,
         brush: 20.0,
         frame: 0,
         samples: 0,
@@ -1067,6 +1183,11 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
         // `--freeze`: the clock stands still (no wind, ripples or drifting
         // clouds), to tell animation apart from rendering noise.
         let freeze = args.iter().any(|a| a == "--freeze");
+        let dump: Option<String> = arg(args, "--dump");
+        let dump_last: u32 = arg(args, "--dump-last").unwrap_or(24);
+        if let Some(dir) = &dump {
+            std::fs::create_dir_all(dir).expect("create the --dump folder");
+        }
         for i in 0..moving {
             let (fwd, right, _) = cam.basis();
             // With --hold the camera stays put and only time advances: what
@@ -1077,7 +1198,10 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
             let settle: u32 = arg(args, "--settle").unwrap_or(0);
             let hold = args.iter().any(|a| a == "--hold") || i + settle >= moving;
             if !hold {
-                if let Some(cm) = arg::<f32>(args, "--strafe") {
+                if let Some(rad) = arg::<f32>(args, "--turn") {
+                    // Look around only, `rad` per frame, standing on the spot.
+                    cam.yaw += rad;
+                } else if let Some(cm) = arg::<f32>(args, "--strafe") {
                     // Step sideways only, `cm` per frame, looking the same way.
                     cam.pos += (right * cm * Vec3::new(1.0, 0.0, 1.0)).as_dvec3();
                 } else {
@@ -1091,6 +1215,14 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
             let p = make_params(&cam, &prev, history_cap(&settings, if hold { i.saturating_sub(moving - settle.min(moving)) } else { 0 }, false), time + if freeze { 0.0 } else { i as f32 / 60.0 }, &settings, &st, w, h, i, if hold { moving - settle.min(moving) } else { i }, 0, 2);
             r.trace_only(&p, &draws);
             r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            if let Some(dir) = &dump
+                && i + dump_last >= moving {
+                    let file = std::fs::File::create(format!("{dir}/f{i:04}.png")).expect("create the frame's png");
+                    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+                    enc.set_color(png::ColorType::Rgb);
+                    enc.set_depth(png::BitDepth::Eight);
+                    enc.write_header().unwrap().write_image_data(&r.read_image()).unwrap();
+                }
             if let Some(ms) = r.gpu_ms() {
                 for (a, b) in pass_ms.iter_mut().zip(ms) {
                     *a += b as f64 / moving as f64;

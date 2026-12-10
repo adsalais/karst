@@ -34,7 +34,10 @@ cargo test --release
 | Mouse wheel | brush size (3 cm – 4 m) |
 | K | run the day and night cycle (a day takes 8 minutes) |
 | H / J | one hour forward / back |
+| M / L | one month forward / back: the seasons (the world follows over a few seconds) |
+| Tab, then drag | with the mouse free, two sliders at the bottom set the time of day (by minutes) and the date (by days) |
 | Arrow keys | place the sun by hand |
+| G | wind on / off (off to start with: with few leaves on the trees it reads as flicker) |
 | T | pause time (water, clouds, wind). Paused and standing still, the image refines into a clean still |
 | F1 | readout: frame time, GPU time per pass, triangles drawn, GPU memory |
 | F3 / F4 / F6 | switch parallax grass / contact shadows / glossy reflections, to see their cost |
@@ -641,6 +644,93 @@ photograph: few, strong colours, and distance shown by colour.
   differ in colour (warm against blue) and not only in brightness.
 - **Grade** (`SATURATION`, `CONTRAST` in `shaders/blit.wgsl`): a little more
   saturation and an S-shaped curve for firmer darks.
+
+## Seasons
+
+The time of year is one number, the month (`--month`, 0 = the start of
+January, default 5.5 = mid-June; keys M and L move it a month at a time and
+the world eases there over about four seconds per month). Everything that
+follows it is a smooth curve of that number (`shaders/common.wgsl`, "seasons"),
+so nothing jumps at a month's border. The world's data does not change with
+the season: the shaders decide what is drawn, what casts shade and in what
+colour.
+
+- **Each stretch of wood has its own calendar**, up to `TREE_SPREAD` (0.6)
+  months ahead or behind (`tree_month`: a noise over the ground, about 5 m
+  across), and within a tree the leaves differ again.
+- **Autumn colours** (`season_leaf` in `materials.wgsl`): from September
+  birches go yellow, oaks orange-brown to rust, camphors red; the last
+  leaves are brown. Pines and firs stay green. New leaves in April are pale
+  yellow-green.
+- **Leaves fall** from October to mid-December and grow back from mid-March
+  to mid-May (`leaf_cover`). Near you a leaf card is simply no longer drawn
+  once its turn has come (`mesh.wgsl`); far crowns thin out, first in
+  patches, then evenly. In deep winter broadleaf foliage is not drawn at all.
+- **Bare trees cast bare shadows.** The voxel masses of foliage that give
+  the shade thin out in the same way (`leaf_gone` in `lighting_core.wgsl`):
+  a ray passes a block whose leaves have fallen, and in winter only twigs,
+  boughs and trunks stop it. The pure voxel view shows the same.
+- **Grass** dries to straw from autumn and greens again from March
+  (`grass_dry`); its blades die back to stubble from mid-October to March
+  (`grass_len`), and the soil shows through in patches.
+- **Fallen leaves** (`leaf_carpet` in `materials.wgsl`): from late
+  September this year's leaves lie on the ground, thick under the broadleaf
+  crowns and a scattering in the open; they brown and rot away by mid-March.
+  Up close each is drawn: an oval at its own angle with a midrib, veins and
+  a darker rim, over and under its neighbours, with a little shadow beside
+  it. Further off they merge into the carpet's colour. The mesher marks the
+  ground (and the grass on it) that lies under a crown (`mark_canopy` in
+  `chunk.rs`, two bits per vertex), so the leaves lie where they fell. Grass
+  stands up through them. The litter's own old leaves stay all year.
+- **Spring flowers** in the meadow, in drifts, from late March to the end
+  of May (`flower_time`).
+- **The sun** rises at 6, sets at 18 and climbs to 60 degrees at midsummer;
+  at midwinter it is up from 7:30 to 16:30 and no higher than 24 degrees
+  (`sky_light` in `main.rs`). It is up to 18% weaker in winter, and the lower
+  its course, the longer its light stays golden (`sun_color`).
+- **Clock, calendar and sliders.** The time and date show in the top-right
+  corner. With the mouse free (Tab or Escape) two sliders appear at the
+  bottom: time of day in steps of a minute, date in steps of a day (a month
+  has 30). The time slider's knob moves on its own while the day runs (K),
+  and the calendar moves on a day at midnight. They are drawn by
+  `blit.wgsl` (`clock`); `slider_at` in `main.rs` reads the mouse.
+- **Bare trees are whole.** The mesh used to have one surface round a tree
+  and its masses of foliage together, so the stretch of trunk or twig inside
+  a mass had none of its own and vanished with the leaves. Chunks with such
+  masses are now meshed in two parts, the world without them and the masses
+  (`mesh_chunk` in `chunk.rs`), and the ray-tracing tree also stores the
+  cells a mass hides (`stored_columns`), so they cast shade in winter.
+- **Thin foliage holds still.** A leaf or a bare twig is narrower than a
+  lighting pixel, and what lies under such a pixel changes with every
+  sub-pixel shift of the picture; held to "the same surface", its light
+  started over most frames and boiled, most of all in spring and autumn.
+  Leaves now take up the lighting history of leaves nearby that are turned
+  the same way to the sun, and thin wood that of wood close by
+  (`reuse_history` in `light_pass.wgsl`). Leaves also come and go a spray
+  at a time, not one by one.
+- **Leaves against the sky hold still too.** That part was not the lighting
+  (its history is steady there, read back from the GPU) but the picture's
+  anti-aliasing: a pixel half on a dark leaf and half on bright sky is
+  caught differently by each frame's sub-pixel shift. Three things calm it
+  (`taa` in `composite.wgsl`, the sharpening in `blit.wgsl`): standing
+  still, the picture becomes the plain average of all frames since the
+  camera stopped; history that looks too bright or too dark for one frame's
+  samples is only pulled in gently; and strong edges are no longer
+  sharpened, which had tripled every wobble left. Moving, a new frame
+  counts for a little less than before (0.075, was 0.1). Unsteady pixels in
+  the November test view, standing still: 1.38 % before, 0.08 % after;
+  flipping back and forth while turning slowly: 0.29 % before, 0.13 % after.
+- **Measuring flicker.** `--moving N --settle M --dump DIR` saves the last
+  frames of a headless run; the spread of each pixel over those frames is
+  the flicker (`--turn RAD` looks around instead of walking, `--freeze`
+  stops clouds and ripples). Two traps met on the way: with anti-aliasing
+  switched off the display falls back on an edge filter (FXAA) that flips
+  single pixels on its own, so "it is worse with TAA off" proves nothing
+  about the lighting; and a debug colour written into the picture still
+  goes through exposure, tone curve and sharpening, so it shows what the
+  display does to it, not the number itself.
+- Not done: leaves drifting down through the air, and snow, ice and fog
+  (those belong to the weather).
 
 ## Trees
 

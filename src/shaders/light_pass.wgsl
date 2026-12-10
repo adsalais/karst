@@ -180,7 +180,22 @@ struct Reuse {
 // Find where the point was on screen last frame and read what was stored
 // there, if it really is the same surface (same plane, same facing).
 // `rel`: position relative to the camera (cm), `n`: surface normal.
-fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_slack: f32) -> Reuse {
+// `leafy`: the point is on a leaf. Leaves are small and thin, and what is
+// under a lighting pixel changes with every sub-pixel shift of the picture:
+// this leaf, the next one, the sky between them. Held to "the same surface",
+// a leaf's light would start over most frames and never settle: it boiled,
+// most of all in thin spring and autumn foliage. So a leaf takes up the
+// history of any leaf nearby that is turned the same way to the sun.
+// `woody` (bare twigs and thin stems, which are no wider): likewise, from
+// wood close by.
+// Measured standing still in thin March foliage: 1.36 % of the picture's
+// pixels unsteady without this, 0.63 % with (June: 0.5 %). The borrowed taps
+// weigh little (0.02 each against 1 for the point's own history), so a leaf
+// that does have a history keeps it; raising that weight blurs light across
+// a crown. What was left after this was not the lighting at all, but the
+// anti-aliasing and the sharpening: see `taa` in composite.wgsl and the
+// sharpening in blit.wgsl.
+fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_slack: f32, leafy_in: bool, woody: bool) -> Reuse {
     var out: Reuse;
     out.ok = false;
     out.count = 0.0;
@@ -207,9 +222,16 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
     var ssum = 0.0;
     var lsum = 0.0;
     var wsum = 0.0;
-    for (var k = 0u; k < 4u; k++) {
-        let o = vec2<u32>(k & 1u, k >> 1u);
-        let pc = vec2<i32>(base) + vec2<i32>(o);
+    let leafy = leafy_in || woody;   // (below: either of the two)
+    let sunward = dot(n, params.sun_dir.xyz) > 0.0;
+    // Leaves look one pixel further round (the pixel itself may have been sky).
+    let taps = select(4u, 16u, leafy);
+    for (var k = 0u; k < taps; k++) {
+        var o = vec2<i32>(i32(k & 1u), i32(k >> 1u));
+        if (leafy) {
+            o = vec2<i32>(i32(k & 3u), i32(k >> 2u)) - 1;
+        }
+        let pc = vec2<i32>(base) + o;
         if (pc.x < 0 || pc.y < 0 || pc.x >= i32(ld.x) || pc.y >= i32(ld.y)) {
             continue;
         }
@@ -217,8 +239,19 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
         let g1 = hist_prev[j + 1u];
         let g2 = hist_prev[j + 2u];
         // Grass blades stand up to 13 cm off the ground they are lit with.
-        if (g1.w > 0.0 && dot(g2.xyz, n) > 0.85 && abs(dot(n, g1.xyz - q)) < 0.01 * dist + 1.5 + blade_slack) {
-            let bw = select(1.0 - f.x, f.x, o.x == 1u) * select(1.0 - f.y, f.y, o.y == 1u) + 1e-4;
+        var same = g1.w > 0.0 && dot(g2.xyz, n) > 0.85 && abs(dot(n, g1.xyz - q)) < 0.01 * dist + 1.5 + blade_slack;
+        if (leafy && !same && g1.w > 0.0) {
+            let m = u32(g2.w) & 0xffu;
+            let leaf = m == 14u || m == 15u;
+            let wood = m == 13u || m == 22u || m == 24u || m == 25u || m == 30u;
+            same = ((leafy_in && leaf) || (woody && wood)) && (dot(g2.xyz, params.sun_dir.xyz) > 0.0) == sunward
+                && length(g1.xyz - q) < select(0.03 * dist + 40.0, 0.02 * dist + 12.0, woody);
+        }
+        if (same) {
+            // The four pixels round the point count by how near they are; the outer ones hardly.
+            let fo = vec2<f32>(o);
+            let near4 = all(o >= vec2<i32>(0)) && all(o <= vec2<i32>(1));
+            let bw = select(0.0, (1.0 - abs(fo.x - f.x)) * (1.0 - abs(fo.y - f.y)), near4) + select(1e-4, 0.02, leafy);
             sum += hist_prev[j] * bw;
             csum += hist_prev[j + 3u].x * bw;
             ssum += hist_prev[j + 4u].x * bw;
@@ -745,7 +778,8 @@ fn pixel_history(lp: vec2<u32>) -> bool {
     var h: Reuse;
     h.ok = false;
     if (s.ok && max_history > 0.0) {
-        h = reuse_history(lp, rel, s.n, dist, blade_slack);
+        let m = info & 0xffu;
+        h = reuse_history(lp, rel, s.n, dist, blade_slack, s.foliage, m == 13u || m == 22u || m == 24u || m == 25u || m == 30u);
     }
 
     // Settled pixels take turns. Where the light has been steady for a while

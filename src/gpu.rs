@@ -60,6 +60,8 @@ pub struct Params {
     pub misc: [f32; 4],
     /// Lamp position relative to the camera (cm); w = brightness.
     pub lamp: [f32; 4],
+    /// x = month (0 to 12, 0 = the start of January), y = the sun's strength, z = how wintry its course is (0 to 1), w = hour of the day (-1 = sun placed by hand).
+    pub season: [f32; 4],
     pub rings: [RingU; MAX_RINGS],
 }
 
@@ -98,7 +100,7 @@ pub struct Draw {
 }
 
 /// The on-screen readout: 8 lines of 20 characters, stored after the image.
-pub const OVERLAY_CHARS: usize = 200;
+pub const OVERLAY_CHARS: usize = 220;
 
 const GPOS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const GNRM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
