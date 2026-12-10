@@ -98,7 +98,7 @@ pub struct Draw {
 }
 
 /// The on-screen readout: 8 lines of 20 characters, stored after the image.
-pub const OVERLAY_CHARS: usize = 160;
+pub const OVERLAY_CHARS: usize = 200;
 
 const GPOS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const GNRM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -731,7 +731,7 @@ impl Renderer {
         match lines {
             None => codes[0] = -1.0,
             Some(lines) => {
-                for (row, line) in lines.iter().take(8).enumerate() {
+                for (row, line) in lines.iter().take(OVERLAY_CHARS / 20).enumerate() {
                     for (col, ch) in line.chars().take(20).enumerate() {
                         codes[row * 20 + col] = match ch {
                             '0'..='9' => ch as u32 - '0' as u32,

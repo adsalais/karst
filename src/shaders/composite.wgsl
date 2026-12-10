@@ -3,6 +3,7 @@
 const TAA_NEW: f32 = 0.1;    // how much the new frame counts in the anti-aliased picture
 const TAA_NEW_STILL: f32 = 0.025;  // the same for solid things once the camera stands still
 const TAA_NEW_WATER: f32 = 0.2;
+const TAA_PULL_STILL: f32 = 0.15; // standing still, history outside its range goes this share of the way back in per frame
 const TAA_RANGE: f32 = 1.25; // history is kept within this many standard deviations of the pixel's surroundings
 
 // How rough each material is: 1 = chalky, 0 = mirror.
@@ -573,7 +574,17 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
         low = max(lo, mean - dev);
         high = min(hi, mean + dev);
     }
-    let old = clamp(last_at(fp), low, high);
+    // Even that range fails for leaves against the sky: in a frame whose
+    // nine samples all miss the leaf, a history that was right is thrown out
+    // at once and the pixel jumps. So standing still, history outside the
+    // range is only pulled part of the way in each frame. One odd frame then
+    // changes little, while colour that really is stale (a leaf the wind
+    // moved, a hole just dug) is still gone within a quarter of a second.
+    let kept = last_at(fp);
+    var old = clamp(kept, low, high);
+    if (camera_still() && tw <= 0.0) {
+        old = mix(kept, old, TAA_PULL_STILL);
+    }
     // Standing still, each new frame also counts for less: what differs
     // from frame to frame is then mostly the sub-pixel shift itself, and the
     // less of it gets through, the steadier fine detail is.

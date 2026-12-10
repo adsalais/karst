@@ -520,6 +520,12 @@ it crosses a pixel boundary, and FXAA only smooths one frame at a time.
   shows as flicker: two seconds after stopping, a distant forest flickered at
   1.45 (0.38 with anti-aliasing off); now 0.60. `--freeze` stops the clock in
   headless runs, which showed the wind was not the cause.
+- **Standing still, history is eased back into range, not cut.** Leaves
+  against the sky still jumped: in a frame whose nine samples all missed a
+  leaf, its remembered colour was replaced at once. History outside the range
+  now moves 15 % of the way in per frame (`TAA_PULL_STILL`). Pixels jumping by
+  more than 20 levels in one frame, standing among birches with the wind on:
+  0.81 % before, 0.03 % after; on a far shore, 0.18 % to 0.03 %.
 - Water keeps a shorter memory (its ripples move), which also keeps the lake
   looking the same walking and standing.
 - F11, or `--features 927`, switches it off and FXAA back on. `--strafe CM`
