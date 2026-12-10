@@ -142,7 +142,6 @@ pub struct Renderer {
     nodes_buf: wgpu::Buffer,
     mats_buf: wgpu::Buffer,
     grid_buf: wgpu::Buffer,
-    supers_buf: wgpu::Buffer,
     accum_buf: wgpu::Buffer,
     verts_buf: wgpu::Buffer,
     idx_buf: wgpu::Buffer,
@@ -242,7 +241,6 @@ impl Renderer {
         width: u32,
         height: u32,
         grid_words: usize,
-        supers_words: usize,
     ) -> Self {
         let slots = grid_words;
         let surface = window.map(|w| instance.create_surface(w).expect("create surface"));
@@ -279,7 +277,6 @@ impl Renderer {
                 storage_entry(1, cs, true),
                 storage_entry(2, cs, true),
                 storage_entry(3, cs, true),
-                storage_entry(4, cs, true),
                 storage_entry(5, cs, false),
                 texture_entry(6),
                 texture_entry(7),
@@ -354,7 +351,6 @@ impl Renderer {
         let nodes_buf = buffer("nodes", (16u64 << 20).min(max_pool_bytes), POOL_USAGE);
         let mats_buf = buffer("mats", (32u64 << 20).min(max_pool_bytes), POOL_USAGE);
         let grid_buf = buffer("grid", grid_words as u64 * 4, wgpu::BufferUsages::STORAGE | dst);
-        let supers_buf = buffer("supers", supers_words as u64 * 4, wgpu::BufferUsages::STORAGE | dst);
         let accum_buf = Self::make_accum(&device, width, height);
         let verts_buf = buffer("mesh vertices", (32u64 << 20).min(max_mesh_bytes), VERT_USAGE);
         let idx_buf = buffer("mesh indices", (16u64 << 20).min(max_mesh_bytes), IDX_USAGE);
@@ -368,7 +364,7 @@ impl Renderer {
         let hist = [Self::make_hist(&device, width, height), Self::make_hist(&device, width, height)];
         let detail = Self::make_detail(&device, &queue);
         let compute_bg = Self::make_compute_bgs(
-            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &supers_buf, &accum_buf, &gbuffer, &hist, &detail,
+            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &accum_buf, &gbuffer, &hist, &detail,
         );
 
         // Mesh -> G-buffer pipeline.
@@ -490,7 +486,6 @@ impl Renderer {
             nodes_buf,
             mats_buf,
             grid_buf,
-            supers_buf,
             accum_buf,
             verts_buf,
             idx_buf,
@@ -601,7 +596,6 @@ impl Renderer {
         nodes: &wgpu::Buffer,
         mats: &wgpu::Buffer,
         grid: &wgpu::Buffer,
-        supers: &wgpu::Buffer,
         work: &wgpu::Buffer,
         g: &GBuffer,
         hist: &[wgpu::Buffer; 2],
@@ -619,7 +613,6 @@ impl Renderer {
                     e(1, nodes),
                     e(2, mats),
                     e(3, grid),
-                    e(4, supers),
                     e(5, work),
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&g.pos) },
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&g.nrm) },
@@ -699,7 +692,6 @@ impl Renderer {
             &self.nodes_buf,
             &self.mats_buf,
             &self.grid_buf,
-            &self.supers_buf,
             &self.accum_buf,
             &self.gbuffer,
             &self.hist,
@@ -757,10 +749,6 @@ impl Renderer {
         }
         let offset = self.width as u64 * self.height as u64 * 48;
         self.queue.write_buffer(&self.accum_buf, offset, bytemuck::cast_slice(&codes));
-    }
-
-    pub fn write_supers(&self, words: &[u32]) {
-        self.queue.write_buffer(&self.supers_buf, 0, bytemuck::cast_slice(words));
     }
 
     /// Mesh pool capacities, in vertices and in 16-bit indices.

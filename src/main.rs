@@ -581,7 +581,6 @@ impl ApplicationHandler for App {
             size.width.max(1),
             size.height.max(1),
             Streamer::grid_words(n, r),
-            Streamer::supers_words(n, r),
         ));
         start_gpu_gen(&renderer);
         let streamer = Streamer::new(n, r, self.settings.base, self.settings.mesh, &renderer);
@@ -967,7 +966,7 @@ fn screenshot(mut cam: Camera, settings: Settings, args: &[String], out: &str) {
     let (n, rc) = (settings.rings, settings.ring_chunks);
 
     let instance = make_instance(wgpu::InstanceDescriptor::new_without_display_handle_from_env);
-    let mut r = pollster::block_on(Renderer::new(instance, None, w, h, Streamer::grid_words(n, rc), Streamer::supers_words(n, rc)));
+    let mut r = pollster::block_on(Renderer::new(instance, None, w, h, Streamer::grid_words(n, rc)));
     start_gpu_gen(&r);
     let mut st = Streamer::new(n, rc, settings.base, settings.mesh, &r);
 
