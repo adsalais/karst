@@ -68,7 +68,7 @@ pub struct Params {
 const LIGHTING_PARTS: &[&str] = &[
     include_str!("shaders/lighting_core.wgsl"), // data, random numbers, the voxel ray tracer
     include_str!("shaders/materials.wgsl"),     // colours, sky and clouds, surface detail
-    include_str!("shaders/light_pass.wgsl"),    // sun, lamp, bounce light, water mirror (entry point `main`)
+    include_str!("shaders/light_pass.wgsl"),    // sun, lamp, bounce light, water mirror (`voxel_rays`, `light_find`, `light_rays`, `light_store`)
     include_str!("shaders/denoise.wgsl"),       // edge-aware blur (`atrous0..3`)
     include_str!("shaders/composite.wgsl"),     // final shading at full resolution (`composite`)
     include_str!("shaders/bloom.wgsl"),         // glow around bright things
@@ -129,7 +129,7 @@ struct GBuffer {
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    /// main, atrous0..3 (lighting resolution), composite and taa (full), exposure meter and bloom passes (quarter)
+    /// voxel_rays, light_find, light_rays, light_store, atrous0..3 (lighting resolution), composite and taa (full), exposure meter and bloom passes (quarter)
     compute_pipelines: Vec<wgpu::ComputePipeline>,
     compute_bgl: wgpu::BindGroupLayout,
     /// The repeating 3D texture of fine rock detail, and how it is sampled.
@@ -138,6 +138,7 @@ pub struct Renderer {
     compute_bg: [wgpu::BindGroup; 2],
     parity: std::cell::Cell<usize>,
     hist: [wgpu::Buffer; 2],
+    pixel_queue: [wgpu::Buffer; 2],
     params_buf: wgpu::Buffer,
     nodes_buf: wgpu::Buffer,
     mats_buf: wgpu::Buffer,
@@ -277,11 +278,13 @@ impl Renderer {
                 storage_entry(1, cs, true),
                 storage_entry(2, cs, true),
                 storage_entry(3, cs, true),
+                storage_entry(4, cs, false),
                 storage_entry(5, cs, false),
                 texture_entry(6),
                 texture_entry(7),
                 storage_entry(8, cs, true),
                 storage_entry(9, cs, false),
+                storage_entry(14, cs, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 10,
                     visibility: cs,
@@ -329,7 +332,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&compute_bgl)],
             immediate_size: 0,
         });
-        let compute_pipelines = ["main", "atrous0", "atrous1", "atrous2", "atrous3", "composite", "taa", "meter", "bloom_down", "bloom_h", "bloom_v", "bloom_h", "bloom_v"]
+        let compute_pipelines = ["voxel_rays", "light_find", "light_rays", "light_store", "atrous0", "atrous1", "atrous2", "atrous3", "composite", "taa", "meter", "bloom_down", "bloom_h", "bloom_v", "bloom_h", "bloom_v"]
             .into_iter()
             .map(|entry| {
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -362,9 +365,10 @@ impl Renderer {
         let gbuffer = Self::make_gbuffer(&device, width, height);
         let occl = DepthReduce::new(&device, &gbuffer.pos, width, height);
         let hist = [Self::make_hist(&device, width, height), Self::make_hist(&device, width, height)];
+        let pixel_queue = Self::make_queue(&device, width, height);
         let detail = Self::make_detail(&device, &queue);
         let compute_bg = Self::make_compute_bgs(
-            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &accum_buf, &gbuffer, &hist, &detail,
+            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &accum_buf, &gbuffer, &hist, &pixel_queue, &detail,
         );
 
         // Mesh -> G-buffer pipeline.
@@ -482,6 +486,7 @@ impl Renderer {
             compute_bg,
             parity: std::cell::Cell::new(0),
             hist,
+            pixel_queue,
             params_buf,
             nodes_buf,
             mats_buf,
@@ -516,6 +521,22 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         })
+    }
+
+    /// The queue of lighting pixels to trace this frame (four counters, then
+    /// one pixel number each), and what their rays found (three vec4 each).
+    fn make_queue(device: &wgpu::Device, w: u32, h: u32) -> [wgpu::Buffer; 2] {
+        let pixels = (w as u64 * h as u64).max(1);
+        [("pixel queue", 16 + pixels * 4, wgpu::BufferUsages::COPY_DST), ("ray results", pixels * 48, wgpu::BufferUsages::empty())].map(
+            |(label, size, usage)| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | usage,
+                    mapped_at_creation: false,
+                })
+            },
+        )
     }
 
     /// Filter scratch (2 sections) + final image (third section), one vec4 per pixel each.
@@ -599,6 +620,7 @@ impl Renderer {
         work: &wgpu::Buffer,
         g: &GBuffer,
         hist: &[wgpu::Buffer; 2],
+        queue: &[wgpu::Buffer; 2],
         detail: &([wgpu::TextureView; 3], wgpu::Sampler),
     ) -> [wgpu::BindGroup; 2] {
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -613,6 +635,8 @@ impl Renderer {
                     e(1, nodes),
                     e(2, mats),
                     e(3, grid),
+                    e(4, &queue[0]),
+                    e(14, &queue[1]),
                     e(5, work),
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&g.pos) },
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&g.nrm) },
@@ -695,6 +719,7 @@ impl Renderer {
             &self.accum_buf,
             &self.gbuffer,
             &self.hist,
+            &self.pixel_queue,
             &self.detail,
         );
         if let Some(s) = &mut self.surface {
@@ -832,6 +857,7 @@ impl Renderer {
         self.occl = DepthReduce::new(&self.device, &self.gbuffer.pos, w, h);
         self.occluders = None;
         self.hist = [Self::make_hist(&self.device, w, h), Self::make_hist(&self.device, w, h)];
+        self.pixel_queue = Self::make_queue(&self.device, w, h);
         if let Some(s) = &mut self.surface {
             s.config.width = w;
             s.config.height = h;
@@ -925,11 +951,14 @@ impl Renderer {
         self.parity.set(1 - parity);
         // One compute pass per stage, so each can be timed on its own.
         let scale = (params.misc[3] as u32).max(1);
+        enc.clear_buffer(&self.pixel_queue[0], 0, Some(16)); // the pixel queue's counters
+        // The pure voxel view starts with a pass of camera rays.
+        let first = if params.mode == 1 { 0 } else { 1 };
         let stages: [(&str, std::ops::Range<usize>, u32); 4] = [
-            ("trace", 0..1, scale),   // rays + history, at lighting resolution
-            ("denoise", 1..5, scale), // four blur iterations
-            ("shade", 5..7, 1),       // final shading and anti-aliasing at full resolution
-            ("bloom", 7..self.compute_pipelines.len(), 4),
+            ("trace", first..4, scale), // rays + history, at lighting resolution
+            ("denoise", 4..8, scale),   // four blur iterations
+            ("shade", 8..10, 1),        // final shading and anti-aliasing at full resolution
+            ("bloom", 10..self.compute_pipelines.len(), 4),
         ];
         for (k, (label, pipelines, div)) in stages.into_iter().enumerate() {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {

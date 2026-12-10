@@ -29,43 +29,12 @@ fn surf_from_hit(h: Hit) -> Surf {
     return s;
 }
 
-// Direct light from the lamp at a surface point: one shadow ray toward a
-// random point on the lamp. Falls off with the square of the distance.
-fn lamp_light(p: vec3<f32>, ring: u32, n: vec3<f32>, t_min: f32) -> vec3<f32> {
-    let v = lamp_vis(p, ring, n, t_min);
-    if (v <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let cell = params.rings[ring].cell;
-    return lamp_radiance((params.rings[ring].cam - p) * cell + params.lamp.xyz, n);
-}
-
 // What the lamp sends to a surface facing `n`, if nothing is in the way.
 // `to_lamp`: from the surface point to the lamp, cm.
 fn lamp_radiance(to_lamp: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let dist = length(to_lamp);
     let ndl = max(dot(n, to_lamp / max(dist, 1e-3)), 0.0);
     return LAMP_COLOR * params.lamp.w * ndl / (dist * dist / 10000.0 + 0.06) * (1.0 - smoothstep(1200.0, 1800.0, dist));
-}
-
-// Does the lamp reach this point? One shadow ray toward a random point of
-// the flame (so the shadow edge is soft). 1 or 0.
-fn lamp_vis(p: vec3<f32>, ring: u32, n: vec3<f32>, t_min: f32) -> f32 {
-    if (params.lamp.w <= 0.0) {
-        return 0.0;
-    }
-    let cell = params.rings[ring].cell;
-    let d = params.rings[ring].cam + (params.lamp.xyz + random_unit() * 5.0) / cell - p;
-    let dist = length(d) * cell;
-    if (dist > 1800.0 || dot(n, d) <= 0.0) {
-        return 0.0;
-    }
-    let h = trace(p, ring, normalize(d), 0.0, 128u, t_min);
-    // Blocked, unless the first thing in the way is the lamp itself.
-    if (h.hit && h.mat != 21u && h.dist < dist - 8.0) {
-        return 0.0;
-    }
-    return 1.0;
 }
 
 // Light arriving at surface `first`, split in two so each part can be handled
@@ -86,135 +55,22 @@ const SHADOW_STEPS: u32 = 256u; // step limit of sun shadow rays
 // How much of the light filtered through a crown its far surface shows:
 // about what the single leaves drawn near you add up to.
 const CROWN_BACKLIGHT: f32 = 0.5;
+// A sun ray deep in foliage looks on for the hill that may hide the sun:
+// up to this many times, each from this far (cm) beyond the foliage it met.
+const FOLIAGE_LOOKS: u32 = 4u;
+const FOLIAGE_SKIP: f32 = 400.0;
+// Each further stretch of foliage such a look meets lets this share of the
+// light through: a deep line of trees is dark, but not black. (1 = foliage
+// beyond costs nothing, which was too bright; 0 = it blocks like a wall,
+// which was too dark.)
+const FOLIAGE_DEEPER: f32 = 0.25;
+
 
 struct Light {
     ind: vec3<f32>,
     vis: f32,
     lamp: f32,
 };
-
-fn light_at(first: Surf) -> Light {
-    var s = first;
-    var rd = vec3<f32>(0.0, 1.0, 0.0);
-    var thr = vec3<f32>(1.0);
-    var out: Light;
-    out.ind = vec3<f32>(0.0);
-    out.vis = 0.0;
-    out.lamp = 0.0;
-    let sun = params.sun_dir.xyz;
-    let sun_c = sun_color();
-
-    for (var b = 0u; b <= params.max_bounces; b++) {
-        if (!s.ok) {
-            out.ind += thr * sky(rd, false);
-            break;
-        }
-        // (Not the lamp's own glow: `lamp_light` below already brings the
-        // lamp's light to every bounce point. Counted here as well, the one
-        // ray in thousands that happens to hit the small flame left a bright
-        // spot that came and went: very visible at night.)
-        if (b > 0u && s.emis.r <= s.emis.b) {
-            out.ind += thr * s.emis;
-        }
-        // Secondary rays start in the ring the surface was found in.
-        let p = s.pos + s.n * s.lift;
-        let sd = normalize(sun + random_unit() * 0.009);
-        let gndl = dot(s.n, sd);
-        if (gndl > 0.0 && sun_c.x > 0.0) {
-            // Ignore voxels until the ray is `t_min` cells above the surface plane,
-            // so the voxel staircase under a smooth slope doesn't shadow it.
-            // A ray that runs out of steps counts as blocked. Such rays are
-            // the long ones skimming the ground toward a low sun, and most of
-            // them are on their way into a hillside: counting them as clear
-            // let dawn light through the mountain the sun was still behind.
-            var sh = trace(p, s.ring, sd, params.lod_secondary, SHADOW_STEPS, min(s.t_min / max(gndl, 0.15), 10.0));
-            // A mass of leaves round a spray of twigs (material 23) is not a
-            // wall: the sun gets through, losing part of its light for
-            // every 70 cm of foliage. So the leaves drawn inside such a
-            // mass are lit, less and less with depth, and the shade under
-            // the tree is soft.
-            var through = 1.0;
-            // (A birch's foliage, material 26, is thinner: more gets through.)
-            for (var k = 0u; k < 2u && b == 0u && sh.hit && is_shade(sh.mat); k++) {
-                through *= select(0.62, 0.80, sh.mat == 26u);
-                sh = trace(sh.pos + sd * (70.0 / params.rings[sh.ring].cell), sh.ring, sd, params.lod_secondary, SHADOW_STEPS, 0.0);
-            }
-            if (b == 0u && sh.hit && is_shade(sh.mat)) {
-                out.vis = through * 0.5;   // deep inside: a little still filters down
-            }
-            if (!sh.hit && !sh.spent) {
-                if (b == 0u) {
-                    out.vis = through;
-                } else {
-                    out.ind += thr * s.alb * sun_c * max(dot(s.ns, sd), 0.0);
-                }
-            }
-        }
-        if (b == 0u) {
-            out.lamp = lamp_vis(p, s.ring, s.n, s.t_min);
-        } else {
-            // (Capped at what the lamp gives from 3 m: a bounce that lands
-            // right beside the flame is a hundred times brighter, and the rare
-            // ray from a leaf outside that does so left a bright spot on it.)
-            out.ind += thr * s.alb * min(lamp_light(p, s.ring, s.ns, s.t_min), LAMP_COLOR * params.lamp.w / 9.0);
-        }
-        if (gndl <= 0.0 && b == 0u && s.foliage && sun_c.x > 0.0) {
-            // The shaded side of a tree crown: is the crown itself in the sun?
-            // Skip past it (2.6 m) and test beyond. A negative value marks
-            // light that will arrive *through* the leaves.
-            let cell = params.rings[s.ring].cell;
-            if (s.crown) {
-                // Far trees are drawn as the surface of the whole crown, and
-                // seen against the sun all of that surface faces away from
-                // it. Near ones are drawn leaf by leaf, and the leaves turned
-                // to the sun are lit through the foliage (see above). So the
-                // crown's surface gets what those leaves get, or the tree
-                // would darken as it went from one drawing to the other.
-                var sh = trace(p, s.ring, sd, params.lod_secondary, SHADOW_STEPS, 0.0);
-                var through = 1.0;
-                for (var k = 0u; k < 2u && sh.hit && is_shade(sh.mat); k++) {
-                    through *= select(0.62, 0.80, sh.mat == 26u);
-                    sh = trace(sh.pos + sd * (70.0 / params.rings[sh.ring].cell), sh.ring, sd, params.lod_secondary, SHADOW_STEPS, 0.0);
-                }
-                if (sh.hit && is_shade(sh.mat)) {
-                    out.vis = -through * 0.5 * CROWN_BACKLIGHT;
-                } else if (!sh.hit && !sh.spent) {
-                    out.vis = -through * CROWN_BACKLIGHT;
-                }
-            } else {
-                let sh = trace(s.pos + sd * (260.0 / cell), s.ring, sd, params.lod_secondary, 96u, 0.0);
-                if (!sh.hit && !sh.spent) {
-                    out.vis = -1.0;
-                }
-            }
-        }
-        if (b == params.max_bounces) {
-            break;
-        }
-        if (b > 0u) {
-            thr *= s.alb;
-            // Later bounces carry little light (most surfaces reflect a
-            // third or less). Follow only a share of those paths, the share
-            // being how much light is left, and count each followed path for
-            // all of them: the same light on average, for far fewer rays.
-            let keep = clamp(max(thr.x, max(thr.y, thr.z)), 0.1, 1.0);
-            if (rand() >= keep) {
-                break;
-            }
-            thr /= keep;
-        }
-        rd = cosine_dir(s.ns);
-        if (dot(rd, s.n) < 0.02) {
-            rd = normalize(rd + s.n * (0.04 - dot(rd, s.n)));
-        }
-        let bounce = trace(p, s.ring, rd, params.lod_secondary, 160u, min(s.t_min / max(dot(s.n, rd), 0.15), 10.0));
-        if (bounce.spent) {
-            break;   // unknown, so no light from there (not the open sky's)
-        }
-        s = surf_from_hit(bounce);
-    }
-    return out;
-}
 
 // The air between the eye and far things, as a landscape painter does it:
 // distance turns everything toward blue, first keeping its lights and darks
@@ -293,40 +149,10 @@ fn water_normal(p: vec3<f32>, t: f32) -> vec3<f32> {
     return normalize(vec3<f32>(-g.x, 0.0, -g.y) * 0.22 / (1.0 + t / 2500.0) + vec3<f32>(0.0, 1.0, 0.0));
 }
 
-// What a mirror at `p` (cells of `ring`) shows along `rr`: one ray through
-// the voxels, lit simply (sun + sky), or the sky itself.
-// How far behind the mirror the mirrored thing is, cm (set by `mirror`).
-var<private> mirror_depth: f32;
-
-fn mirror(p: vec3<f32>, ring: u32, rr: vec3<f32>, t_min: f32, sky_detail: bool) -> vec3<f32> {
-    // Mirror images need much finer geometry than soft bounce light does.
-    let h = trace(p, ring, rr, max(params.lod_primary * 3.0, 0.004), 320u, t_min);
-    if (!h.hit) {
-        mirror_depth = 4.0e6; // the sky: as good as infinitely far
-        return sky(rr, sky_detail);
-    }
-    mirror_depth = h.dist;
-    let s = surf_from_hit(h);
-    let lit = s.alb * (sun_color() * max(dot(s.n, params.sun_dir.xyz), 0.0) * 0.7 + sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.45) + s.emis;
-    return fogged(lit, rr, h.dist);
-}
-
 // How far (in lighting pixels) the water's mirror rays are spread around
 // their pixel: a soft-edged spot about three pixels across.
 const MIRROR_SPREAD: f32 = 1.5;
 const MIRROR_SPREAD_STILL: f32 = 2.5;
-
-// What the water mirrors along camera ray `rd` at distance `t`.
-fn water_reflection(rd: vec3<f32>, t: f32) -> vec3<f32> {
-    let r = params.rings[0];
-    let p = r.cam + rd * (t / r.cell);
-    // The image of a *flat* mirror is traced and kept: it is smooth, so it
-    // can be reused from frame to frame without blurring. The ripples are
-    // put on afterwards, at full resolution, by the shading pass.
-    var rr = reflect(rd, vec3<f32>(0.0, 1.0, 0.0));
-    rr.y = max(rr.y, 0.02);
-    return mirror(p + vec3<f32>(0.0, 0.5 / r.cell, 0.0), 0u, normalize(rr), 0.0, true);
-}
 
 // Is this surface glossy enough to mirror its surroundings? Wet ground by the
 // water, polished planks, crystal.
@@ -334,7 +160,7 @@ fn is_glossy(mat: u32, above_water: f32) -> bool {
     return mat == 17u || mat == 7u || (above_water > -1.0 && above_water < 24.0 && mat != 10u && mat != 14u && mat != 15u);
 }
 
-// ------------------------------------------------- pass 1: trace + reuse ---
+// -------------------------------------------------- history of a pixel ---
 
 const SKIP_PERIOD: u32 = 4u;     // a settled pixel is traced once in this many frames
 const SETTLED: f32 = 6.0;        // samples a pixel needs before it may take turns
@@ -430,27 +256,388 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
     return out;
 }
 
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+// ----------------------------------------------- the rays of one pixel ---
+//
+// What a lighting pixel traces: the mirror ray of water or a glossy surface,
+// then the light at its surface (sun, lamp, one path of bounce light). It is
+// written as a list of stages, `job_state`, each of which ends by starting a
+// ray (`ray_begin`) or by moving on. `job_advance` runs stages until a ray
+// is under way or the pixel is done (the stages are in the order they follow
+// one another, so one pass through them does it); the caller then steps that ray
+// (`ray_step`) and calls again. So one thread can work through a pixel's
+// rays a step at a time, and take up another pixel the moment it is done.
+
+const J_DONE: u32 = 0u;
+const J_MIRROR: u32 = 1u;       // start the mirror ray, if the pixel has a mirror
+const J_MIRROR_HIT: u32 = 2u;
+const J_LIGHT: u32 = 3u;        // start on the light at the surface
+const J_SURFACE: u32 = 4u;      // at a surface (the pixel's, then each bounce's): sun ray
+const J_SUN_RAY: u32 = 5u;      // a sun ray came back: follow it through foliage
+const J_SUN: u32 = 6u;          // the sun's share is known: lamp ray
+const J_LAMP_RAY: u32 = 7u;
+const J_LAMP: u32 = 8u;         // the lamp's share is known: the back of a crown
+const J_CROWN: u32 = 9u;
+const J_LEAF_BACK: u32 = 10u;
+const J_BOUNCE: u32 = 11u;      // send the bounce ray
+const J_BOUNCE_HIT: u32 = 12u;
+
+var<private> job_state: u32;
+var<private> job_s: Surf;            // the surface being lit
+var<private> job_cam_rd: vec3<f32>;  // the camera ray of the pixel
+var<private> job_tw: f32;            // distance to the water along it, or <= 0
+var<private> job_lp: vec2<u32>;
+var<private> job_info: u32;
+var<private> job_rel_y: f32;
+// Outcome.
+var<private> job_light: Light;
+var<private> job_refl: vec3<f32>;
+// How far behind the mirror the mirrored thing is, cm.
+var<private> mirror_depth: f32;
+// Under way.
+var<private> job_mirror_rd: vec3<f32>;
+var<private> job_mirror_sky: bool;
+var<private> job_sun_c: vec3<f32>;
+var<private> job_dir: vec3<f32>;     // the direction the path arrived from
+var<private> job_thr: vec3<f32>;     // how much of the light found from here on reaches the pixel
+var<private> job_b: u32;             // bounces so far
+var<private> job_p: vec3<f32>;       // where this surface's rays start
+var<private> job_sd: vec3<f32>;      // toward a point of the sun's disc
+var<private> job_gndl: f32;
+var<private> sun_then: u32;          // the stage to go to when the sun ray is settled
+var<private> sun_soft: bool;
+var<private> sun_through: f32;
+var<private> sun_k: u32;
+var<private> sun_looking: bool;
+var<private> sun_share: f32;         // the answer
+var<private> lamp_dist: f32;
+var<private> lamp_share: f32;        // the answer
+
+fn job_begin(s: Surf, cam_rd: vec3<f32>, tw: f32, lp: vec2<u32>, info: u32, rel_y: f32) {
+    job_s = s;
+    job_cam_rd = cam_rd;
+    job_tw = tw;
+    job_lp = lp;
+    job_info = info;
+    job_rel_y = rel_y;
+    job_light.ind = vec3<f32>(0.0);
+    job_light.vis = 0.0;
+    job_light.lamp = 0.0;
+    job_refl = vec3<f32>(0.0);
+    mirror_depth = 0.0;
+    ray_on = false;
+    job_state = J_MIRROR;
+}
+
+// What a mirror at `p` (cells of `ring`) shows along `rr`: one ray through
+// the voxels, lit simply (sun + sky), or the sky itself.
+fn mirror_begin(p: vec3<f32>, ring: u32, rr: vec3<f32>, t_min: f32, sky_detail: bool) {
+    job_mirror_rd = rr;
+    job_mirror_sky = sky_detail;
+    // Mirror images need much finer geometry than soft bounce light does.
+    ray_begin(p, ring, rr, max(params.lod_primary * 3.0, 0.004), 320u, t_min);
+    job_state = J_MIRROR_HIT;
+}
+
+// How much of the sun's light reaches `p` along `job_sd`: 0 behind anything
+// solid, 1 in the open. The answer is in `sun_share` at stage `then`.
+// With `soft`, a mass of leaves round a spray of twigs is not a wall: the
+// sun gets through, losing part of its light for each of the first two
+// 70 cm of foliage. So the leaves drawn inside such a mass are lit, less and
+// less with depth, and the shade under the tree is soft. Deeper than that a
+// little still filters down (half of what was left).
+// But only if the sun reaches the tree at all: a ray still in foliage after
+// that is followed on (see FOLIAGE_LOOKS), and gets nothing if it meets
+// something solid. (A birch in the shadow of a hill used to be lit as soon
+// as its ray met another tree further up the slope.)
+// A ray that runs out of steps counts as blocked. Such rays are the long
+// ones skimming the ground toward a low sun, and most of them are on their
+// way into a hillside: counting them as clear let dawn light through the
+// mountain the sun was still behind.
+fn sun_begin(p: vec3<f32>, ring: u32, t_min: f32, soft: bool, then: u32) {
+    sun_then = then;
+    sun_soft = soft;
+    sun_through = 1.0;
+    sun_k = 0u;
+    sun_looking = false;
+    ray_begin(p, ring, job_sd, params.lod_secondary, SHADOW_STEPS, t_min);
+    job_state = J_SUN_RAY;
+}
+
+fn job_advance() {
+    if (job_state == J_MIRROR) {
+        job_state = J_LIGHT;
+        if (job_tw > 0.0) {
+            // Water in front of the surface: trace what it mirrors.
+            // The mirror ray goes through a random point of the patch of screen
+            // this lighting pixel stands for, a new one every frame, moving or
+            // not. The mirrored voxels are full of detail smaller than a pixel;
+            // a ray through the same point every frame (as it was while standing
+            // still) picks out a speckle of it, which the ripples then make
+            // sparkle. Averaged over frames, random points give the smooth image
+            // that used to appear only while walking.
+            let lsf = f32(light_scale());
+            let spread = (vec2<f32>(rand(), rand()) + vec2<f32>(rand(), rand()) - 1.0) * select(MIRROR_SPREAD, MIRROR_SPREAD_STILL, camera_still());
+            var rdw = pixel_dir(job_lp * light_scale(), (vec2<f32>(0.5) + spread) * lsf);
+            var twj = water_t(rdw, -1.0);
+            if (params.mode == 1u || twj <= 0.0) {
+                rdw = job_cam_rd;
+                twj = job_tw;
+            }
+            let r = params.rings[0];
+            let p = r.cam + rdw * (twj / r.cell);
+            // The image of a *flat* mirror is traced and kept: it is smooth, so it
+            // can be reused from frame to frame without blurring. The ripples are
+            // put on afterwards, at full resolution, by the shading pass.
+            var rr = reflect(rdw, vec3<f32>(0.0, 1.0, 0.0));
+            rr.y = max(rr.y, 0.02);
+            mirror_begin(p + vec3<f32>(0.0, 0.5 / r.cell, 0.0), 0u, normalize(rr), 0.0, true);
+        } else if (job_s.ok && feat(F_REFLECT) && is_glossy(job_info & 0xffu, job_rel_y - params.sun_dir.w)) {
+            // Glossy surface: trace what it mirrors.
+            let rr = reflect(job_cam_rd, job_s.n);
+            if (dot(rr, job_s.n) > 0.03) {
+                mirror_begin(job_s.pos + job_s.n * job_s.lift, job_s.ring, rr, job_s.t_min * 2.0, false);
+            }
+        }
+    }
+    if (job_state == J_MIRROR_HIT && !ray_on) {
+        let h = ray_hit;
+        var c: vec3<f32>;
+        if (!h.hit) {
+            mirror_depth = 4.0e6; // the sky: as good as infinitely far
+            c = sky(job_mirror_rd, job_mirror_sky);
+        } else {
+            mirror_depth = h.dist;
+            let s = surf_from_hit(h);
+            let lit = s.alb * (sun_color() * max(dot(s.n, params.sun_dir.xyz), 0.0) * 0.7 + sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.45) + s.emis;
+            c = fogged(lit, job_mirror_rd, h.dist);
+        }
+        job_refl = min(c, vec3<f32>(60.0));
+        job_state = J_LIGHT;
+    }
+    if (job_state == J_LIGHT && !ray_on) {
+        if (job_s.ok) {
+            job_sun_c = sun_color();
+            job_dir = vec3<f32>(0.0, 1.0, 0.0);
+            job_thr = vec3<f32>(1.0);
+            job_b = 0u;
+            job_state = J_SURFACE;
+        } else {
+            job_state = J_DONE;   // the sky: nothing to light
+        }
+    }
+    if (job_state == J_BOUNCE_HIT && !ray_on) {
+        if (ray_hit.spent) {
+            job_state = J_DONE;   // unknown, so no light from there (not the open sky's)
+        } else {
+            job_s = surf_from_hit(ray_hit);
+            job_b += 1u;
+            job_state = J_SURFACE;
+        }
+    }
+    if (job_state == J_SURFACE && !ray_on) {
+        if (!job_s.ok) {
+            job_light.ind += job_thr * sky(job_dir, false);
+            job_state = J_DONE;
+        } else {
+            // (Not the lamp's own glow: the lamp ray below already brings the
+            // lamp's light to every bounce point. Counted here as well, the one
+            // ray in thousands that happens to hit the small flame left a bright
+            // spot that came and went: very visible at night.)
+            if (job_b > 0u && job_s.emis.r <= job_s.emis.b) {
+                job_light.ind += job_thr * job_s.emis;
+            }
+            // Secondary rays start in the ring the surface was found in.
+            job_p = job_s.pos + job_s.n * job_s.lift;
+            job_sd = normalize(params.sun_dir.xyz + random_unit() * 0.009);
+            job_gndl = dot(job_s.n, job_sd);
+            if (job_gndl > 0.0 && job_sun_c.x > 0.0) {
+                // Ignore voxels until the ray is `t_min` cells above the surface plane,
+                // so the voxel staircase under a smooth slope doesn't shadow it.
+                sun_begin(job_p, job_s.ring, min(job_s.t_min / max(job_gndl, 0.15), 10.0), job_b == 0u, J_SUN);
+            } else {
+                sun_share = 0.0;
+                job_state = J_SUN;
+            }
+        }
+    }
+    if (job_state == J_SUN_RAY && !ray_on) {
+        let sh = ray_hit;
+        let shade = sun_soft && sh.hit && is_shade(sh.mat);
+        if (!sun_looking && shade && sun_k < 2u) {
+            // (A birch's foliage, material 26, is thinner: more gets through.)
+            sun_through *= select(0.62, 0.80, sh.mat == 26u);
+            sun_k += 1u;
+            ray_begin(sh.pos + job_sd * (70.0 / params.rings[sh.ring].cell), sh.ring, job_sd, params.lod_secondary, SHADOW_STEPS, 0.0);
+        } else if (!sun_looking && shade) {
+            // Deep in foliage: half of what is left still filters down, however
+            // much foliage follows, unless something solid stands behind it. So
+            // look on, coarsely, from beyond each stretch of foliage in turn.
+            sun_looking = true;
+            sun_k = 1u;
+            ray_begin(sh.pos + job_sd * (FOLIAGE_SKIP / params.rings[sh.ring].cell), sh.ring, job_sd, params.lod_secondary * 4.0, 128u, 0.0);
+        } else if (!sun_looking) {
+            sun_share = select(0.0, sun_through, !sh.hit && !sh.spent);
+            job_state = sun_then;
+        } else if (shade && sun_k < FOLIAGE_LOOKS) {
+            sun_through *= FOLIAGE_DEEPER;
+            sun_k += 1u;
+            ray_begin(sh.pos + job_sd * (FOLIAGE_SKIP / params.rings[sh.ring].cell), sh.ring, job_sd, params.lod_secondary * 4.0, 128u, 0.0);
+        } else {
+            sun_share = select(sun_through * 0.5, 0.0, sh.spent || (sh.hit && !is_shade(sh.mat)));
+            job_state = sun_then;
+        }
+    }
+    if (job_state == J_SUN && !ray_on) {
+        if (job_gndl > 0.0 && job_sun_c.x > 0.0) {
+            if (job_b == 0u) {
+                job_light.vis = sun_share;
+            } else {
+                job_light.ind += job_thr * job_s.alb * job_sun_c * max(dot(job_s.ns, job_sd), 0.0) * sun_share;
+            }
+        }
+        // Does the lamp reach this point? One shadow ray toward a random point
+        // of the flame (so the shadow edge is soft).
+        lamp_share = 0.0;
+        job_state = J_LAMP;
+        if (params.lamp.w > 0.0) {
+            let n = select(job_s.ns, job_s.n, job_b == 0u);
+            let cell = params.rings[job_s.ring].cell;
+            let d = params.rings[job_s.ring].cam + (params.lamp.xyz + random_unit() * 5.0) / cell - job_p;
+            lamp_dist = length(d) * cell;
+            if (lamp_dist <= 1800.0 && dot(n, d) > 0.0) {
+                ray_begin(job_p, job_s.ring, normalize(d), 0.0, 128u, job_s.t_min);
+                job_state = J_LAMP_RAY;
+            }
+        }
+    }
+    if (job_state == J_LAMP_RAY && !ray_on) {
+        // Blocked, unless the first thing in the way is the lamp itself.
+        let h = ray_hit;
+        lamp_share = select(1.0, 0.0, h.hit && h.mat != 21u && h.dist < lamp_dist - 8.0);
+        job_state = J_LAMP;
+    }
+    if (job_state == J_LAMP && !ray_on) {
+        let cell = params.rings[job_s.ring].cell;
+        if (job_b == 0u) {
+            // Like the sun's, the lamp's light on the pixel itself is worked
+            // out later at full resolution; here only whether it arrives.
+            job_light.lamp = lamp_share;
+        } else {
+            var from_lamp = vec3<f32>(0.0);
+            if (lamp_share > 0.0) {
+                from_lamp = lamp_radiance((params.rings[job_s.ring].cam - job_p) * cell + params.lamp.xyz, job_s.ns);
+            }
+            // (Capped at what the lamp gives from 3 m: a bounce that lands
+            // right beside the flame is a hundred times brighter, and the rare
+            // ray from a leaf outside that does so left a bright spot on it.)
+            job_light.ind += job_thr * job_s.alb * min(from_lamp, LAMP_COLOR * params.lamp.w / 9.0);
+        }
+        job_state = J_BOUNCE;
+        if (job_gndl <= 0.0 && job_b == 0u && job_s.foliage && job_sun_c.x > 0.0) {
+            // The shaded side of a tree crown: is the crown itself in the sun?
+            // A negative value marks light that will arrive *through* the leaves.
+            if (job_s.crown) {
+                // Far trees are drawn as the surface of the whole crown, and
+                // seen against the sun all of that surface faces away from
+                // it. Near ones are drawn leaf by leaf, and the leaves turned
+                // to the sun are lit through the foliage (see `sun_begin`). So
+                // the crown's surface gets what those leaves get, or the tree
+                // would darken as it went from one drawing to the other.
+                sun_begin(job_p, job_s.ring, 0.0, true, J_CROWN);
+            } else {
+                // A single leaf: skip past the crown (2.6 m) and test beyond.
+                ray_begin(job_s.pos + job_sd * (260.0 / cell), job_s.ring, job_sd, params.lod_secondary, 96u, 0.0);
+                job_state = J_LEAF_BACK;
+            }
+        }
+    }
+    if (job_state == J_CROWN && !ray_on) {
+        job_light.vis = -CROWN_BACKLIGHT * sun_share;
+        job_state = J_BOUNCE;
+    }
+    if (job_state == J_LEAF_BACK && !ray_on) {
+        if (!ray_hit.hit && !ray_hit.spent) {
+            job_light.vis = -1.0;
+        }
+        job_state = J_BOUNCE;
+    }
+    if (job_state == J_BOUNCE && !ray_on) {
+        var go = job_b != params.max_bounces;
+        if (go && job_b > 0u) {
+            job_thr *= job_s.alb;
+            // Later bounces carry little light (most surfaces reflect a
+            // third or less). Follow only a share of those paths, the share
+            // being how much light is left, and count each followed path for
+            // all of them: the same light on average, for far fewer rays.
+            let keep = clamp(max(job_thr.x, max(job_thr.y, job_thr.z)), 0.1, 1.0);
+            if (rand() >= keep) {
+                go = false;
+            } else {
+                job_thr /= keep;
+            }
+        }
+        if (go) {
+            var rd = cosine_dir(job_s.ns);
+            if (dot(rd, job_s.n) < 0.02) {
+                rd = normalize(rd + job_s.n * (0.04 - dot(rd, job_s.n)));
+            }
+            job_dir = rd;
+            ray_begin(job_p, job_s.ring, rd, params.lod_secondary, 160u, min(job_s.t_min / max(dot(job_s.n, rd), 0.15), 10.0));
+            job_state = J_BOUNCE_HIT;
+        } else {
+            job_state = J_DONE;
+        }
+    }
+}
+
+// ------------------------------------------------------ the pixel passes ---
+//
+// The lighting of a frame is made in three passes over the lighting pixels:
+//   light_find   look up each pixel's surface and what history holds for it;
+//                settle the pixels that trace nothing this frame, and put
+//                the others in a queue
+//   light_rays   trace the queued pixels' rays. A thread does not belong to
+//                a pixel: it takes the next pixel off the queue whenever its
+//                own is done. (The GPU runs threads in lockstep, 32 at a
+//                time. Rays differ wildly in length, so when each thread kept
+//                to its own pixel, well over half of all steps were threads
+//                waiting for the longest ray among their neighbours.)
+//   light_store  blend each traced pixel with its history
+// In the pure voxel view a pass comes first, `voxel_rays`, which finds each
+// pixel's surface with a camera ray instead of taking it from the mesh.
+
+const RAY_BURST: u32 = 16u;  // steps a thread takes before it may turn to its next ray
+
+// The pixel a thread works on in the per-pixel passes; z = 0 if it has none.
+// Threads are not laid out like the picture: the pixels that share a turn
+// (see "settled pixels" below) are put side by side, in four vertical bands.
+// The GPU runs neighbouring threads in lockstep, so a thread that skips its
+// pixel only saves time if its neighbours skip theirs too. With turns
+// scattered pixel by pixel, skipping three pixels in four saved almost
+// nothing.
+fn thread_pixel(gid: vec3<u32>) -> vec3<u32> {
     let ld = light_dims();
-    // Which lighting pixel this thread works on. Threads are not laid out
-    // like the picture: the pixels that share a turn (see "settled pixels"
-    // below) are put side by side, in four vertical bands. The GPU runs
-    // neighbouring threads in lockstep, so a thread that skips its pixel only
-    // saves time if its neighbours skip theirs too. With turns scattered
-    // pixel by pixel, skipping three pixels in four saved almost nothing.
     let band_w = (ld.x + 3u) / 4u;
     let turn = gid.x / band_w;
     let lp = vec2<u32>((gid.x % band_w) * 4u + ((turn + 2u * gid.y) & 3u), gid.y);
-    if (turn > 3u || lp.x >= ld.x || lp.y >= ld.y) {
-        return;
-    }
-    rng = pcg(lp.x + pcg(lp.y + pcg(params.frame)));
-    let i = (lp.y * ld.x + lp.x) * HS;
-    let fpx = light_sample_px(lp);      // the screen pixel this lighting pixel samples this frame
-    let lsf = f32(light_scale());
+    return vec3<u32>(lp, u32(turn <= 3u && lp.x < ld.x && lp.y < ld.y));
+}
 
-    // The visible surface: from the rasterized mesh, or from a voxel camera ray.
+// A pixel between the passes.
+var<private> px_s: Surf;            // the visible surface
+var<private> px_rel: vec3<f32>;     // its position relative to the camera, cm
+var<private> px_dist: f32;          // -1 for the sky
+var<private> px_info: u32;
+var<private> px_grass: f32;
+var<private> px_rd: vec3<f32>;      // the camera ray
+var<private> px_tw: f32;            // distance to the water along it, or <= 0
+var<private> px_h: Reuse;           // what history holds for the surface point
+var<private> px_settled: bool;
+
+// The visible surface at lighting pixel `lp`: from the rasterized mesh, or
+// (the pure voxel view) from what the pixel's camera ray found.
+fn pixel_surface(lp: vec2<u32>) {
+    let fpx = light_sample_px(lp);      // the screen pixel this lighting pixel samples this frame
     var s: Surf;
     s.ok = false;
     var rel = vec3<f32>(0.0);
@@ -459,10 +646,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var grass_w = 0.0;
     var rd = pixel_dir(fpx, vec2<f32>(0.5));
     if (params.mode == 1u) {
-        let jitter = select(vec2<f32>(0.5), vec2<f32>(rand(), rand()), params.samples > 0u);
-        rd = pixel_dir(fpx, jitter);
-        let h = trace(params.rings[0].cam, 0u, rd, params.lod_primary, 768u, 0.0);
-        if (h.hit) {
+        let at = (lp.y * light_dims().x + lp.x) * 3u;
+        let a = job_out[at];
+        let b = job_out[at + 1u];
+        let c = job_out[at + 2u];
+        rd = b.xyz;
+        if (a.w >= 0.0) {
+            var h: Hit;
+            h.hit = true;
+            h.spent = false;
+            h.pos = a.xyz;
+            h.dist = a.w;
+            // The face that was hit: 1 + its axis, plus 3 if it faces the positive way.
+            let code = u32(b.w);
+            let face = (code >> 8u) - 1u;
+            h.normal = select(vec3<f32>(0.0), vec3<f32>(select(-1.0, 1.0, face >= 3u)), vec3<u32>(face % 3u) == vec3<u32>(0u, 1u, 2u));
+            if (code < 256u) {
+                h.normal = vec3<f32>(0.0);
+            }
+            h.mat = code & 0xffu;
+            h.ring = u32(c.w);
+            h.cell = params.rings[h.ring].origin * 64 + vec3<i32>(c.xyz);
             s = surf_from_hit(h);
             rel = rd * h.dist;
             dist = h.dist;
@@ -515,7 +719,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             rd = rel / dist;
         }
     }
+    px_s = s;
+    px_rel = rel;
+    px_dist = dist;
+    px_info = info;
+    px_grass = grass_w;
+    px_rd = rd;
+    px_tw = water_t(rd, dist);
+}
 
+// Look up what history holds for the pixel's surface point, and decide
+// whether the pixel sits this frame out (true: it has been stored already).
+fn pixel_history(lp: vec2<u32>) -> bool {
+    let ld = light_dims();
+    let i = (lp.y * ld.x + lp.x) * HS;
+    let s = px_s;
+    let rel = px_rel;
+    let dist = px_dist;
+    let info = px_info;
+    let grass_w = px_grass;
+    let tw = px_tw;
     // What history holds for this surface point.
     let max_history = params.cam_delta.w;
     let blade_slack = select(0.0, 14.0, (info & 0xffu) == 10u || (info & 0xffu) == 1u);
@@ -524,7 +747,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (s.ok && max_history > 0.0) {
         h = reuse_history(lp, rel, s.n, dist, blade_slack);
     }
-    let tw = water_t(rd, dist);
 
     // Settled pixels take turns. Where the light has been steady for a while
     // (enough samples, no recent change here or nearby), only one pixel of
@@ -536,43 +758,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ones and keep every sample they can get.
     let clear_cut = abs(abs(h.L.w) - 0.5) > 0.4 && abs(h.lamp - 0.5) > 0.4;
     let settled = feat(F_SKIP) && h.ok && !mirrors && max_history > 8.0 && h.count >= SETTLED && h.busy <= 0.0 && h.near <= 0.0 && clear_cut;
+    px_h = h;
+    px_settled = settled;
     if (settled && ((lp.x + lp.y * 2u + params.frame) % SKIP_PERIOD) != 0u) {
         hist_cur[i] = h.L;
         hist_cur[i + 1u] = vec4<f32>(rel, dist);
         hist_cur[i + 2u] = vec4<f32>(s.n, f32(info));
         hist_cur[i + 3u] = vec4<f32>(h.count, 0.0, 0.0, 0.0);
         hist_cur[i + 4u] = vec4<f32>(h.shaft, grass_w, -1.0, h.lamp); // z = -1: skipped this frame
-        return;
+        return true;
     }
+    return false;
+}
 
-    // Water in front of the surface: trace what it mirrors.
-    var refl = vec3<f32>(0.0);
-    mirror_depth = 0.0;
-    if (tw > 0.0) {
-        // The mirror ray goes through a random point of the patch of screen
-        // this lighting pixel stands for, a new one every frame, moving or
-        // not. The mirrored voxels are full of detail smaller than a pixel;
-        // a ray through the same point every frame (as it was while standing
-        // still) picks out a speckle of it, which the ripples then make
-        // sparkle. Averaged over frames, random points give the smooth image
-        // that used to appear only while walking.
-        let spread = (vec2<f32>(rand(), rand()) + vec2<f32>(rand(), rand()) - 1.0) * select(MIRROR_SPREAD, MIRROR_SPREAD_STILL, camera_still());
-        var rdw = pixel_dir(lp * light_scale(), (vec2<f32>(0.5) + spread) * lsf);
-        var twj = water_t(rdw, -1.0);
-        if (params.mode == 1u || twj <= 0.0) {
-            rdw = rd;
-            twj = tw;
-        }
-        refl = min(water_reflection(rdw, twj), vec3<f32>(60.0));
-    }
-
-    else if (s.ok && feat(F_REFLECT) && is_glossy(info & 0xffu, rel.y - params.sun_dir.w)) {
-        // Glossy surface: trace what it mirrors.
-        let rr = reflect(rd, s.n);
-        if (dot(rr, s.n) > 0.03) {
-            refl = min(mirror(s.pos + s.n * s.lift, s.ring, rr, s.t_min * 2.0, false), vec3<f32>(60.0));
-        }
-    }
+// Blend what the pixel's rays found with its history, and store it.
+fn pixel_store(lp: vec2<u32>, light: Light, refl_in: vec3<f32>) {
+    let ld = light_dims();
+    let lsf = f32(light_scale());
+    let i = (lp.y * ld.x + lp.x) * HS;
+    let s = px_s;
+    let rel = px_rel;
+    let dist = px_dist;
+    let info = px_info;
+    let grass_w = px_grass;
+    let rd = px_rd;
+    let tw = px_tw;
+    let h = px_h;
+    let settled = px_settled;
+    let max_history = params.cam_delta.w;
+    var refl = refl_in;
 
     // Mirror images are reused across frames like the rest of the lighting:
     // find where the reflecting point was on screen last frame and blend with
@@ -647,7 +861,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let n = s.n;
 
-    let light = light_at(s);
     // Firefly clamp: no single sample may be absurdly bright for the hour
     // (by night the picture is so dark that far less shows as a spot).
     let ceiling = mix(0.6, 20.0, smoothstep(-0.15, 0.35, params.misc.z));
@@ -690,4 +903,178 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     hist_cur[i + 2u] = vec4<f32>(n, f32(info));
     hist_cur[i + 3u] = vec4<f32>(count, refl);
     hist_cur[i + 4u] = vec4<f32>(shaft, grass_w, busy, lamp);
+}
+
+// Between `light_find` and `light_store`, a queued pixel's history entry
+// holds what `pixel_store` will need: (history's light), (position), (normal,
+// material), (history's count, has history, settled, 1 = queued), (history's
+// shaft, grass, busy, lamp). Its rays' findings go to `job_out`, three
+// entries per pixel: (bounce light, sun), (mirror image, lamp), (mirror depth).
+
+// Queue the pixel for `light_rays`, and keep what `light_store` will need.
+fn pixel_enqueue(pixel: u32) {
+    let k = atomicAdd(&jobs[0], 1u);
+    atomicStore(&jobs[2u + k], pixel);
+}
+
+fn pixel_keep(pixel: u32) {
+    let i = pixel * HS;
+    hist_cur[i] = px_h.L;
+    hist_cur[i + 1u] = vec4<f32>(px_rel, px_dist);
+    hist_cur[i + 2u] = vec4<f32>(px_s.n, f32(px_info));
+    hist_cur[i + 3u] = vec4<f32>(px_h.count, f32(px_h.ok), f32(px_settled), 1.0);
+    hist_cur[i + 4u] = vec4<f32>(px_h.shaft, px_grass, px_h.busy, px_h.lamp);
+}
+
+// The pure voxel view: each pixel's camera ray. What it finds is left in
+// `job_out` for `pixel_surface`: (position, distance or -1), (direction,
+// material and face), (cell, ring). Camera rays are the longest rays there are and
+// the most unequal, so here too threads take pixels as they come free.
+@compute @workgroup_size(8, 8)
+fn voxel_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ld = light_dims();
+    let pixels = ld.x * ld.y;
+    var pixel = 0u;
+    ray_on = false;
+    loop {
+        let k = atomicAdd(&jobs[2], 1u);
+        if (k >= pixels) {
+            break;
+        }
+        pixel = k;
+        let lp = vec2<u32>(pixel % ld.x, pixel / ld.x);
+        rng = pcg(lp.x + pcg(lp.y + pcg(params.frame)));
+        let jitter = select(vec2<f32>(0.5), vec2<f32>(rand(), rand()), params.samples > 0u);
+        let rd = pixel_dir(light_sample_px(lp), jitter);
+        ray_begin(params.rings[0].cam, 0u, rd, params.lod_primary, 768u, 0.0);
+        while (ray_on) {
+            ray_step();
+        }
+        let h = ray_hit;
+        let n = h.normal;
+        let face = select(0u, 1u + u32(abs(n.y) > 0.5) + 2u * u32(abs(n.z) > 0.5) + 3u * u32(n.x + n.y + n.z > 0.0), dot(n, n) > 0.5);
+        job_out[pixel * 3u] = vec4<f32>(h.pos, select(-1.0, h.dist, h.hit));
+        job_out[pixel * 3u + 1u] = vec4<f32>(rd, f32(h.mat + face * 256u));
+        // (The cell within its ring: world cell numbers are too large to keep as floats.)
+        job_out[pixel * 3u + 2u] = vec4<f32>(vec3<f32>(h.cell - params.rings[h.ring].origin * 64), f32(h.ring));
+    }
+}
+
+@compute @workgroup_size(8, 8)
+fn light_find(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let at = thread_pixel(gid);
+    if (at.z == 0u) {
+        return;
+    }
+    let lp = at.xy;
+    let pixel = lp.y * light_dims().x + lp.x;
+    pixel_surface(lp);
+    if (pixel_history(lp)) {
+        return;
+    }
+    if (!px_s.ok && px_tw <= 0.0) {
+        // Open sky: no rays.
+        var none: Light;
+        mirror_depth = 0.0;
+        pixel_store(lp, none, vec3<f32>(0.0));
+        return;
+    }
+    let i = pixel * HS;
+    hist_cur[i] = px_h.L;
+    hist_cur[i + 1u] = vec4<f32>(px_rel, px_dist);
+    hist_cur[i + 2u] = vec4<f32>(px_s.n, f32(px_info));
+    hist_cur[i + 3u] = vec4<f32>(px_h.count, f32(px_h.ok), f32(px_settled), 1.0);
+    hist_cur[i + 4u] = vec4<f32>(px_h.shaft, px_grass, px_h.busy, px_h.lamp);
+    let k = atomicAdd(&jobs[0], 1u);
+    atomicStore(&jobs[4u + k], pixel);
+}
+
+@compute @workgroup_size(8, 8)
+fn light_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ld = light_dims();
+    let queued = atomicLoad(&jobs[0]);
+    var pixel = 0u;
+    job_state = J_DONE;
+    ray_on = false;
+    loop {
+        if (job_state == J_DONE) {
+            // Take the next pixel off the queue.
+            let k = atomicAdd(&jobs[1], 1u);
+            if (k >= queued) {
+                break;
+            }
+            pixel = atomicLoad(&jobs[4u + k]);
+            let lp = vec2<u32>(pixel % ld.x, pixel / ld.x);
+            rng = pcg(lp.x + pcg(lp.y + pcg(params.frame)));
+            if (params.mode == 1u) {
+                // Not the numbers the camera ray was aimed with.
+                rand();
+                rand();
+            }
+            pixel_surface(lp);
+            job_begin(px_s, px_rd, px_tw, lp, px_info, px_rel.y);
+        }
+        if (!ray_on) {
+            job_advance();
+            if (job_state == J_DONE) {
+                job_out[pixel * 3u] = vec4<f32>(job_light.ind, job_light.vis);
+                job_out[pixel * 3u + 1u] = vec4<f32>(job_refl, job_light.lamp);
+                job_out[pixel * 3u + 2u] = vec4<f32>(mirror_depth, 0.0, 0.0, 0.0);
+            }
+        }
+        // Deciding what to trace next costs many times what a step does, and
+        // the threads of a group all wait while one of them does it. So the
+        // group steps a while between two such stops.
+        for (var k = 0u; k < RAY_BURST && ray_on; k++) {
+            ray_step();
+        }
+    }
+}
+
+@compute @workgroup_size(8, 8)
+fn light_store(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let at = thread_pixel(gid);
+    if (at.z == 0u) {
+        return;
+    }
+    let lp = at.xy;
+    let pixel = lp.y * light_dims().x + lp.x;
+    let i = pixel * HS;
+    let e3 = hist_cur[i + 3u];
+    if (e3.w != 1.0) {
+        return;   // not queued, or sitting this frame out: it has been stored
+    }
+    let e1 = hist_cur[i + 1u];
+    let e2 = hist_cur[i + 2u];
+    let e4 = hist_cur[i + 4u];
+    var s: Surf;
+    s.ok = e1.w >= 0.0;
+    s.n = e2.xyz;
+    px_s = s;
+    px_rel = e1.xyz;
+    px_dist = e1.w;
+    px_info = u32(e2.w);
+    px_grass = e4.y;
+    px_rd = pixel_dir(light_sample_px(lp), vec2<f32>(0.5));
+    if (s.ok) {
+        px_rd = px_rel / px_dist;
+    }
+    px_tw = water_t(px_rd, px_dist);
+    var h: Reuse;
+    h.ok = e3.y > 0.5;
+    h.L = hist_cur[i];
+    h.count = e3.x;
+    h.shaft = e4.x;
+    h.busy = e4.z;
+    h.lamp = e4.w;
+    px_h = h;
+    px_settled = e3.z > 0.5;
+    let o0 = job_out[pixel * 3u];
+    let o1 = job_out[pixel * 3u + 1u];
+    mirror_depth = job_out[pixel * 3u + 2u].x;
+    var light: Light;
+    light.ind = o0.xyz;
+    light.vis = o0.w;
+    light.lamp = o1.w;
+    pixel_store(lp, light, o1.xyz);
 }

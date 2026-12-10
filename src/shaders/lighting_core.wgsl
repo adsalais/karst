@@ -1,7 +1,8 @@
 // Lighting: voxel ray tracer + small path tracer + denoiser.
 //
 // Passes (entry points), run in this order every frame:
-//   main       trace 1 sample per pixel of sun visibility and bounce light (no
+//   light_find, light_rays, light_store (light_pass.wgsl)
+//              trace 1 sample per pixel of sun visibility and bounce light (no
 //              surface colour), blend with last frame's result for the same
 //              surface point; trace the mirror ray for water pixels
 //   atrous0-3  edge-aware blur, strong where a pixel has little history
@@ -52,6 +53,12 @@ struct Node {
 @group(0) @binding(8) var<storage, read> hist_prev: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read_write> hist_cur: array<vec4<f32>>;
 // Fine surface detail (see detail.rs): rgb = slope, a = height, repeating.
+// The lighting pixels to trace this frame: [0] how many are queued, [1] how
+// many have been taken, ([2] how many `voxel_rays` has taken, [3] unused,)
+// then the pixels' numbers. And what their rays found
+// (see `light_rays` in light_pass.wgsl).
+@group(0) @binding(4) var<storage, read_write> jobs: array<atomic<u32>>;
+@group(0) @binding(14) var<storage, read_write> job_out: array<vec4<f32>>;
 @group(0) @binding(10) var detail_tex: texture_3d<f32>;
 @group(0) @binding(11) var detail_samp: sampler;
 @group(0) @binding(12) var grain_tex: texture_3d<f32>;
@@ -157,151 +164,185 @@ fn mat_at(i: u32) -> u32 {
     return (mats[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;
 }
 
-// `o_in` is the ray origin in ring `ring_in` cell coordinates.
+// The ray being traced. It is kept here, between steps, and not inside one
+// function, so that a thread can take one step at a time: threads whose rays
+// end early then go on to other rays while their neighbours are still
+// stepping (see the ray pass in light_pass.wgsl).
+var<private> ray_on: bool;                 // still under way; when false, `ray_hit` holds the outcome
+var<private> ray_hit: Hit;
+var<private> ray_o: vec3<f32>;             // origin, in cells of ring `ray_ring`
+var<private> ray_rd: vec3<f32>;
+var<private> ray_inv: vec3<f32>;
+var<private> ray_sgn: vec3<f32>;
+var<private> ray_ring: u32;
+var<private> ray_ring_origin: vec3<i32>;
+var<private> ray_grid_base: u32;
+var<private> ray_t: f32;                   // distance in cells of ring `ray_ring`
+var<private> ray_pos: vec3<f32>;           // lookup position: always strictly inside the cell being examined
+var<private> ray_entered: vec3<bool>;      // the axis the ray crossed to enter the current cell
+// The nodes the last step went through, from the chunk's root down, and
+// the cell it looked up. The next step starts from the deepest of them
+// that still holds its cell, instead of from the top.
+var<private> ray_path: array<u32, 3>;
+var<private> ray_have: u32;
+var<private> ray_last: vec3<i32>;
+var<private> ray_steps: u32;               // steps left
+var<private> ray_lod: f32;
+var<private> ray_t_min: f32;
+
+// Start a ray. `o` is its origin in ring `ring` cell coordinates.
 // Voxels closer than `t_min` cells are ignored: a ray leaving the smooth mesh
 // starts very near (sometimes just inside) the blocky voxel version of the
 // same surface, and must not be shadowed by it.
-fn trace(o_in: vec3<f32>, ring_in: u32, rd_in: vec3<f32>, lod: f32, max_steps: u32, t_min: f32) -> Hit {
-    var h: Hit;
-    h.hit = false;
-    h.spent = false;
-    h.dist = 1e30;
-    h.mat = 0u;
-    h.normal = vec3<f32>(0.0);
+fn ray_begin(o: vec3<f32>, ring: u32, rd_in: vec3<f32>, lod: f32, max_steps: u32, t_min: f32) {
+    ray_hit.hit = false;
+    ray_hit.spent = false;
+    ray_hit.dist = 1e30;
+    ray_hit.mat = 0u;
+    ray_hit.normal = vec3<f32>(0.0);
 
-    let R = params.ring_chunks;
-    let grid_words = R * R * R;
-    let Wi = vec3<i32>(i32(R) * 64);
     let tiny = vec3<f32>(1e-7);
-    let sgn = select(vec3<f32>(-1.0), vec3<f32>(1.0), rd_in >= vec3<f32>(0.0));
-    let rd = select(rd_in, sgn * tiny, abs(rd_in) < tiny);
-    let inv = 1.0 / rd;
-    let pos_dir = rd > vec3<f32>(0.0);
-    let eps = 1.0 / 256.0;
+    ray_sgn = select(vec3<f32>(-1.0), vec3<f32>(1.0), rd_in >= vec3<f32>(0.0));
+    ray_rd = select(rd_in, ray_sgn * tiny, abs(rd_in) < tiny);
+    ray_inv = 1.0 / ray_rd;
+    ray_ring = ring;
+    ray_ring_origin = params.rings[ring].origin;
+    ray_grid_base = ring * params.ring_chunks * params.ring_chunks * params.ring_chunks;
+    ray_o = o;
+    ray_t = 0.0;
+    ray_pos = o;
+    ray_entered = vec3<bool>(false, true, false);
+    ray_have = 0u;
+    ray_last = vec3<i32>(0);
+    ray_steps = max_steps;
+    ray_lod = lod;
+    ray_t_min = t_min;
+    ray_on = true;
+}
 
-    var L = ring_in;
-    var ring_origin = params.rings[L].origin;
-    var o = o_in;
-    var t = 0.0;        // distance in cells of ring L
-    var pos = o;        // lookup position: always strictly inside the cell being examined
-    var entered = vec3<bool>(false, true, false); // the axis the ray crossed to enter the current cell
-    var grid_base = L * grid_words;
-    // The nodes the last step went through, from the chunk's root down, and
-    // the cell it looked up. The next step starts from the deepest of them
-    // that still holds its cell, instead of from the top.
-    var path: array<u32, 3>;
-    var have = 0u;
-    var last = vec3<i32>(0);
-
-    for (var i = 0u; i < max_steps; i++) {
-        // All sizes are powers of two, so the cell holding `pos` at every
-        // level is a matter of shifting its whole-number coordinates.
-        let ip = vec3<i32>(floor(pos));
-        var up = any(ip < vec3<i32>(0)) || any(ip >= Wi);
-        var shift = 0u;     // the empty cell found is 2^shift cells wide ...
-        var layers = 0;     // ... with this many more of them empty on every side
-        var found = false;
-        var mat = 0u;
-
-        if (!up) {
-            let moved = ip ^ last;
-            let m = u32(moved.x | moved.y | moved.z);
-            // ... and no deeper than the distance allows: a node that has
-            // shrunk to about a pixel since is drawn as one block (see below).
-            let tl = t * lod;
-            var depth = min(min(have, u32(m < 64u) + u32(m < 16u) + u32(m < 4u)),
-                            1u + u32(tl < 16.0) + u32(tl < 4.0));
-            if (depth == 0u) {
-                let wc = ring_origin + (ip >> vec3<u32>(6u));
-                let tc = wc & vec3<i32>(i32(R) - 1);
-                let g = grid[grid_base + u32(tc.x) + R * (u32(tc.z) + R * u32(tc.y))];
-                if (g == NOT_LOADED && L + 1u < params.num_rings) {
-                    up = true;
-                } else if (g >= EMPTY_NEAR) {
-                    shift = 6u;
-                    layers = select(i32(g & 0x3fu), 0, g == NOT_LOADED);
-                } else {
-                    path[0] = g;
-                    depth = 1u;
-                }
-            }
-            have = depth;
-            last = ip;
-            while (depth > 0u) {
-                let n = nodes[path[depth - 1u]];
-                let sh = 6u - 2u * depth;   // children are 2^sh cells wide
-                let c = vec3<u32>(ip >> vec3<u32>(sh)) & vec3<u32>(3u);
-                let b = c.x + c.z * 4u + c.y * 16u;
-                shift = sh;
-                if (!has_bit(n, b)) {
-                    // If the seven children that share a 2x2x2 block with
-                    // this one are missing too, leave them all in one step.
-                    let word = select(n.mask_lo, n.mask_hi, c.y >= 2u);
-                    let block = 0x00330033u << ((c.x & 2u) + (c.z & 2u) * 4u);
-                    shift += u32((word & block) == 0u);
-                    break;
-                }
-                let ci = n.child + rank_below(n, b);
-                if ((n.info & LEAF) != 0u) {
-                    if (t >= t_min) {
-                        mat = mat_at(ci);
-                        found = true;
-                    }
-                    break;
-                }
-                if (f32(1u << sh) <= t * lod) {
-                    // Far enough that this node is about a pixel: draw it as one block.
-                    mat = nodes[ci].info & 0xffu;
-                    found = true;
-                    break;
-                }
-                path[depth] = ci;
-                depth += 1u;
-                have = depth;
-            }
-        }
-
-        if (up) {
-            // Continue in the next coarser ring.
-            if (L + 1u >= params.num_rings) {
-                return h;
-            }
-            o = o * 0.25 + params.rings[L].to_next;
-            t = t * 0.25;
-            L = L + 1u;
-            ring_origin = params.rings[L].origin;
-            grid_base = L * grid_words;
-            have = 0u;
-            pos = o + rd * (t + 0.004);
-            continue;
-        }
-
-        if (found) {
-            h.hit = true;
-            h.dist = t * params.rings[L].cell;
-            h.mat = mat;
-            h.normal = select(vec3<f32>(0.0), -sgn, entered);
-            h.ring = L;
-            h.pos = o + rd * t;
-            h.cell = ring_origin * 64 + ip;
-            return h;
-        }
-
-        // Jump to where the ray leaves the empty cell.
-        let cell_min = vec3<f32>(((ip >> vec3<u32>(shift)) - vec3<i32>(layers)) << vec3<u32>(shift));
-        let cell_max = cell_min + vec3<f32>(f32((2 * layers + 1) << shift));
-        let side = select(cell_min, cell_max, pos_dir);
-        let ts = (side - o) * inv;
-        let tnext = min(min(ts.x, ts.y), ts.z);
-        let ex = tnext == ts.x;
-        let ey = !ex && tnext == ts.y;
-        entered = vec3<bool>(ex, ey, !ex && !ey);
-        t = max(t, tnext);
-        // On the axis crossed, just past the face; on the others, kept inside.
-        let inside = clamp(o + rd * t, cell_min, cell_max - vec3<f32>(eps));
-        let beyond = select(cell_min - vec3<f32>(eps), cell_max, pos_dir);
-        pos = select(inside, beyond, entered);
+// Take the ray one step further: look up the cell it is in, and either end
+// there (a hit, or out of the world) or jump to where it leaves that cell.
+fn ray_step() {
+    if (ray_steps == 0u) {
+        // Out of steps: what lies beyond is unknown.
+        ray_hit.spent = true;
+        ray_on = false;
+        return;
     }
-    h.spent = true;
-    return h;
+    ray_steps -= 1u;
+    let R = params.ring_chunks;
+    let L = ray_ring;
+    let t = ray_t;
+    let lod = ray_lod;
+    // All sizes are powers of two, so the cell holding `pos` at every
+    // level is a matter of shifting its whole-number coordinates.
+    let ip = vec3<i32>(floor(ray_pos));
+    var up = any(ip < vec3<i32>(0)) || any(ip >= vec3<i32>(i32(R) * 64));
+    var shift = 0u;     // the empty cell found is 2^shift cells wide ...
+    var layers = 0;     // ... with this many more of them empty on every side
+    var found = false;
+    var mat = 0u;
+
+    if (!up) {
+        let moved = ip ^ ray_last;
+        let m = u32(moved.x | moved.y | moved.z);
+        // ... and no deeper than the distance allows: a node that has
+        // shrunk to about a pixel since is drawn as one block (see below).
+        let tl = t * lod;
+        var depth = min(min(ray_have, u32(m < 64u) + u32(m < 16u) + u32(m < 4u)),
+                        1u + u32(tl < 16.0) + u32(tl < 4.0));
+        if (depth == 0u) {
+            let wc = ray_ring_origin + (ip >> vec3<u32>(6u));
+            let tc = wc & vec3<i32>(i32(R) - 1);
+            let g = grid[ray_grid_base + u32(tc.x) + R * (u32(tc.z) + R * u32(tc.y))];
+            if (g == NOT_LOADED && L + 1u < params.num_rings) {
+                up = true;
+            } else if (g >= EMPTY_NEAR) {
+                shift = 6u;
+                layers = select(i32(g & 0x3fu), 0, g == NOT_LOADED);
+            } else {
+                ray_path[0] = g;
+                depth = 1u;
+            }
+        }
+        ray_have = depth;
+        ray_last = ip;
+        while (depth > 0u) {
+            let n = nodes[ray_path[depth - 1u]];
+            let sh = 6u - 2u * depth;   // children are 2^sh cells wide
+            let c = vec3<u32>(ip >> vec3<u32>(sh)) & vec3<u32>(3u);
+            let b = c.x + c.z * 4u + c.y * 16u;
+            shift = sh;
+            if (!has_bit(n, b)) {
+                // If the seven children that share a 2x2x2 block with
+                // this one are missing too, leave them all in one step.
+                let word = select(n.mask_lo, n.mask_hi, c.y >= 2u);
+                let block = 0x00330033u << ((c.x & 2u) + (c.z & 2u) * 4u);
+                shift += u32((word & block) == 0u);
+                break;
+            }
+            let ci = n.child + rank_below(n, b);
+            if ((n.info & LEAF) != 0u) {
+                if (t >= ray_t_min) {
+                    mat = mat_at(ci);
+                    found = true;
+                }
+                break;
+            }
+            if (f32(1u << sh) <= t * lod) {
+                // Far enough that this node is about a pixel: draw it as one block.
+                mat = nodes[ci].info & 0xffu;
+                found = true;
+                break;
+            }
+            ray_path[depth] = ci;
+            depth += 1u;
+            ray_have = depth;
+        }
+    }
+
+    if (up) {
+        // Continue in the next coarser ring.
+        if (L + 1u >= params.num_rings) {
+            ray_on = false;
+            return;
+        }
+        ray_o = ray_o * 0.25 + params.rings[L].to_next;
+        ray_t = t * 0.25;
+        ray_ring = L + 1u;
+        ray_ring_origin = params.rings[L + 1u].origin;
+        ray_grid_base = (L + 1u) * R * R * R;
+        ray_have = 0u;
+        ray_pos = ray_o + ray_rd * (ray_t + 0.004);
+        return;
+    }
+
+    if (found) {
+        ray_hit.hit = true;
+        ray_hit.dist = t * params.rings[L].cell;
+        ray_hit.mat = mat;
+        ray_hit.normal = select(vec3<f32>(0.0), -ray_sgn, ray_entered);
+        ray_hit.ring = L;
+        ray_hit.pos = ray_o + ray_rd * t;
+        ray_hit.cell = ray_ring_origin * 64 + ip;
+        ray_on = false;
+        return;
+    }
+
+    // Jump to where the ray leaves the empty cell.
+    let eps = 1.0 / 256.0;
+    let pos_dir = ray_rd > vec3<f32>(0.0);
+    let cell_min = vec3<f32>(((ip >> vec3<u32>(shift)) - vec3<i32>(layers)) << vec3<u32>(shift));
+    let cell_max = cell_min + vec3<f32>(f32((2 * layers + 1) << shift));
+    let side = select(cell_min, cell_max, pos_dir);
+    let ts = (side - ray_o) * ray_inv;
+    let tnext = min(min(ts.x, ts.y), ts.z);
+    let ex = tnext == ts.x;
+    let ey = !ex && tnext == ts.y;
+    ray_entered = vec3<bool>(ex, ey, !ex && !ey);
+    ray_t = max(t, tnext);
+    // On the axis crossed, just past the face; on the others, kept inside.
+    let inside = clamp(ray_o + ray_rd * ray_t, cell_min, cell_max - vec3<f32>(eps));
+    let beyond = select(cell_min - vec3<f32>(eps), cell_max, pos_dir);
+    ray_pos = select(inside, beyond, ray_entered);
 }
