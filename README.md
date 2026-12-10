@@ -155,6 +155,17 @@ path as digging and building.
   made of many small facets.
 - *Light through leaves.* On a crown's shaded side, a ray checks whether the
   crown itself is in the sun; if so the leaves glow yellow-green from behind.
+- *Sun through foliage.* A sun ray is not stopped by a mass of leaves: it
+  loses part of its light in each of the first two 70 cm of foliage, and
+  half of what is left filters further down. But only if the sun reaches
+  the tree at all: the ray then looks on, up to `FOLIAGE_LOOKS` (4) times
+  from `FOLIAGE_SKIP` (4 m) beyond the foliage it met, and gets nothing if
+  it meets something solid, such as the hill the sun is behind. Each further
+  stretch of foliage on the way lets `FOLIAGE_DEEPER` (0.25) of the light
+  through, so a dense wood is dark without being black. Raise it for
+  brighter woods (1 = foliage beyond costs nothing), lower it for darker
+  ones (0 = it blocks like a wall). All three are constants in
+  `shaders/light_pass.wgsl`.
 - Crowns sway in the wind.
 
 **Rock**
@@ -200,7 +211,8 @@ Each frame:
 1. **G-buffer** (`shaders/mesh.wgsl`): the visible chunk meshes are rasterized into
    position, normal and material textures. Reversed infinite depth keeps
    precision from 5 cm to the horizon.
-2. **Lighting** (`shaders/light_pass.wgsl`, entry `main`): one sample per pixel of sun
+2. **Lighting** (`shaders/light_pass.wgsl`, entries `light_find`, `light_rays`,
+   `light_store`): one sample per pixel of sun
    visibility and bounce light, traced through the voxel rings; plus one
    mirror ray for water pixels.
 3. **Denoising** (`shaders/denoise.wgsl`): see below.
@@ -465,6 +477,17 @@ to 8.3 ms among trees (`--ring 16`); at the default ring size 300 frames took
 - **Settled pixels that skip a frame sit together on the GPU.** The GPU runs
   neighbouring threads in lockstep, so one skipped pixel between traced ones
   saved nothing. Threads are now laid out in four bands by whose turn it is.
+- **Threads take pixels off a queue.** Rays differ wildly in length, and with
+  one thread per pixel well over half of all steps were threads waiting for
+  the longest ray among their neighbours. Now a first pass (`light_find`)
+  queues the pixels that need rays, and in the ray pass (`light_rays`) a
+  thread takes the next pixel as soon as its own is done; a third
+  (`light_store`) blends with history. For that the tracer takes one step at
+  a time (`ray_begin`, `ray_step`) and a pixel's rays are a list of stages
+  (`job_advance`). Threads step `RAY_BURST` (16) times between two looks at
+  what to trace next: that look costs many steps' worth, and the whole group
+  waits for it. Trace pass about 18% shorter (4.6 to 3.8 ms on an RTX 3060
+  laptop at 1280x720); pictures unchanged.
 - **Terrain triangles facing away are dropped.** The mesher winds solid
   ground, rock and walls counter-clockwise seen from outside (it knows the
   outside from the voxels), and puts them first in each chunk's index list.
