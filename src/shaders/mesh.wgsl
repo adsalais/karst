@@ -53,7 +53,19 @@ fn vs(v: VIn) -> VOut {
         // columns that carry blades end.
         let reach = clamp(height / 10.0, 1.0, 3.0);
         // And with the season: in winter the grass has died back to stubble.
-        rel -= v.n.xyz * height * max(max(smoothstep(1.6 * reach, 4.0 * reach, px_cm), smoothstep(1700.0, 2400.0, length(rel))), 1.0 - grass_len(params.season.x));
+        // And snow buries it: a dusting leaves the tips standing out, a
+        // hand's depth covers a lawn, and tall grass takes more.
+        let buried = clamp((snow_depth(rel.y - params.sun_dir.w) - 1.5) / (height * 0.9 + 1.0), 0.0, 1.0);
+        rel -= v.n.xyz * height * max(max(max(smoothstep(1.6 * reach, 4.0 * reach, px_cm), smoothstep(1700.0, 2400.0, length(rel))), 1.0 - grass_len(params.season.x)), buried);
+    }
+    // Snow has depth: ground that faces up rises by what lies on it, six
+    // tenths of the fallen depth (it packs down), so boulders, trunks and
+    // the foot of a wall sink into it. Not what is built, nor trees, nor
+    // the lake's bed. By the height band alone, so every ring agrees.
+    if ((mat <= 6u || mat == 12u || mat == 18u || mat == 19u || mat == 20u) && mat != 0u) {
+        let alt = rel.y - params.sun_dir.w;
+        let lying = max(snow_depth(alt) - 4.0, 0.0) * 0.6;
+        rel.y += lying * smoothstep(0.45, 0.9, v.n.y) * smoothstep(0.0, 40.0, alt);
     }
 
     let w = dot(params.cam_fwd.xyz, rel);
@@ -76,7 +88,12 @@ fn vs(v: VIn) -> VOut {
     o.info = v.pm.w | (fade_in << 12u) | (ring << 16u);
     o.uv = vec2<f32>(f32((v.pm.w >> 10u) & 1u), f32((v.pm.w >> 11u) & 1u));
     // Grass weight for soft borders; for blades, 2 + how far up the blade (0 root, 1 tip).
-    o.grass = select(select(0.0, 1.0, mat == 1u || mat == 19u), 2.0 + f32(tip), mat == 10u);
+    // (Ground under grass carries how well it grows there, 0 at the edge of
+    // bare soil: see `mark_cover` in chunk.rs. Even at 0 it is still grass,
+    // thin, hence the 0.25.)
+    // Bare soil carries a little too (0.12): on a rock triangle that is what
+    // tells soil from rock, and composite.wgsl counts grass from there up.
+    o.grass = select(select(select(0.0, 0.12, mat == 2u), select(1.0, 0.25 + 0.75 * v.n.w, mat == 1u), mat == 1u || mat == 19u), 2.0 + f32(tip), mat == 10u);
     let cell_cm = i32(r.cell);
     o.tm = 0.0;
     // (On ground vertices bits 14 and 15 are not the kind of leaf: see `mark_canopy` in chunk.rs.)
@@ -340,12 +357,21 @@ fn fs(v: VOut) -> FOut {
             // scatter of leaves one pixel wide against the sky is the worst
             // case for the anti-aliasing, and flickers. And this test comes first:
             // most of a half-bare tree's cards are thrown away here, cheaply.)
+            // (In full leaf nothing falls: the noise is not even worked out.
+            // In summer that is every pixel of every card.)
             let cover = leaf_cover(v.tm);
-            if (cover <= 0.0 || clamp((wnoise(v.wp / 32.0, 63) - 0.5) * 2.4 + 0.5, 0.0, 0.999) >= cover) {
+            if (cover <= 0.0) {
+                discard;
+            }
+            if (cover < 1.0 && clamp((wnoise(v.wp / 32.0, 63) - 0.5) * 2.4 + 0.5, 0.0, 0.999) >= cover) {
                 discard;
             }
         }
-        // Sprigs dissolve before their leaves are pixel-sized (they would sparkle).
+        // Sprigs dissolve before their leaves are pixel-sized (they would
+        // sparkle). Tested before the leaves are drawn, which costs far more.
+        if (pattern < smoothstep(3.0, 7.0, px_cm)) {
+            discard;
+        }
         let on_twig = ((v.info >> 13u) & 1u) != 0u;
         // Which tree's leaves: bits 14 and 15 (see `chunk::shade_kind`).
         let kind = (v.info >> 14u) & 3u;
@@ -366,14 +392,21 @@ fn fs(v: VOut) -> FOut {
         } else {
             drawn = shoot(v.uv);
         }
-        if (pattern < smoothstep(3.0, 7.0, px_cm) || !drawn) {
+        if (!drawn) {
             discard;
         }
         // (The normal is kept as it is, even seen from behind: a leaf is
         // thin, and glows from below with the light that falls on it.)
     }
     if ((mat == 14u || mat == 15u) && !card) {
-        if (mat == 14u) {
+        // The mass of leaves round a spray of twigs is not drawn up close,
+        // where its leaves are drawn instead; it fades in over the distance
+        // at which they fade out, and is solid from there on. (The cheapest
+        // test, so it comes first: up close it throws every pixel away.)
+        if (((v.info >> 13u) & 1u) != 0u && pattern >= smoothstep(2.5, 5.5, px_cm)) {
+            discard;
+        }
+        if (mat == 14u && leaf_cover(v.tm) < 1.0) {
             // A crown losing its leaves thins out in patches the size of a
             // spray; from far away in bigger ones, a bough at a time. The
             // patches are fixed to the tree (noise of the world position),
@@ -381,16 +414,11 @@ fn fs(v: VOut) -> FOut {
             // Do not thin it with `pattern` (the screen speckle above, which
             // changes every frame): a crown half gone then shimmered all
             // over, in autumn and spring, moving or not.
+            // (In full leaf nothing is thinned, and the noise is skipped.)
             let hold = clamp((mix(wnoise(v.wp / 32.0, 63), wnoise(v.wp / 128.0, 15), smoothstep(6.0, 16.0, px_cm)) - 0.5) * 2.4 + 0.5, 0.0, 0.999);
             if (hold >= leaf_cover(v.tm)) {
                 discard;
             }
-        }
-        // The mass of leaves round a spray of twigs is not drawn up close,
-        // where its leaves are drawn instead; it fades in over the distance
-        // at which they fade out, and is solid from there on.
-        if (((v.info >> 13u) & 1u) != 0u && pattern >= smoothstep(2.5, 5.5, px_cm)) {
-            discard;
         }
         // Foliage: cut gaps out of the solid crown so it reads as leaves, not
         // a balloon. More gaps toward the outline, where a real crown thins out.

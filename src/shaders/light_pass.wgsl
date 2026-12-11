@@ -21,6 +21,11 @@ fn surf_from_hit(h: Hit) -> Surf {
     s.n = h.normal;
     s.ns = h.normal;
     s.alb = albedo(h.mat, h.cell, params.rings[h.ring].cell);
+    // Snow lying on it: light that bounces off the ground is then white.
+    // (Roughly: wherever a surface faces up and a hand's depth lies at that height.)
+    let hr = params.rings[h.ring];
+    let lying = smoothstep(2.0, 6.0, snow_depth((h.pos.y - hr.cam.y) * hr.cell - params.sun_dir.w)) * smoothstep(0.4, 0.8, h.normal.y);
+    s.alb = mix(s.alb, vec3<f32>(0.88, 0.91, 0.96), lying * 0.85);
     s.emis = emission(h.mat);
     s.foliage = h.mat == 14u || h.mat == 15u || is_shade(h.mat);
     s.crown = s.foliage;
@@ -87,7 +92,42 @@ fn fogged(L: vec3<f32>, rd: vec3<f32>, dist_cm: f32) -> vec3<f32> {
     let flat = normalize(vec3<f32>(rd.x, 0.0, rd.z) + vec3<f32>(1e-5, 0.0, 0.0));
     let blue = sky(normalize(flat + vec3<f32>(0.0, 0.45, 0.0)), false) * vec3<f32>(0.55, 0.66, 1.0);
     let air = mix(blue, sky(rd, false), 1.0 - exp(-depth * 0.22));
-    return mix(air, L, exp(-depth));
+    return hazed(mix(air, L, exp(-depth)), rd, dist_cm);
+}
+
+// How much of a medium that thins out with height (by e every `h` cm) a ray
+// passes through: from height `a0`, climbing `dy` per cm, over `dist` cm.
+fn through_layer(a0: f32, dy: f32, dist: f32, h: f32) -> f32 {
+    let k = dy * dist / h;
+    // (1 - exp(-k)) / k, also right for a level ray (k near 0) and bounded for a steeply falling one.
+    let part = select((1.0 - exp(-k)) / k, 1.0 - 0.5 * k, abs(k) < 1e-3);
+    return exp(-max(a0, 0.0) / h) * dist * min(part, 60.0);
+}
+
+// Fog, the haze of falling rain, and mist over the low ground, between the
+// eye and something `dist_cm` away (the sky: a large number). All three
+// lie low and thin out with height: fog and rain haze over 300 m, mist
+// over 25 m. So a mountain top stands clear of the mist, a view down into
+// the valley shows it as a white floor, and the sky straight up is hidden
+// by thick fog only.
+const FOG_TOP: f32 = 30000.0;
+const MIST_TOP: f32 = 2500.0;
+fn hazed(L: vec3<f32>, rd: vec3<f32>, dist_cm: f32) -> vec3<f32> {
+    let fog = params.wx0.z;
+    let mist = params.wx0.w;
+    if (fog + mist <= 0.001) {
+        return L;
+    }
+    let a0 = cam_alt();
+    let dist = min(dist_cm, 6.0e6);
+    let od = fog * fog * 5.0e-4 * through_layer(a0, rd.y, dist, FOG_TOP) + mist * 2.2e-4 * through_layer(a0, rd.y, dist, MIST_TOP);
+    // Lit by the whole sky, and by the sun as far as the clouds let it
+    // through; brighter toward the sun.
+    let toward = max(dot(rd, params.sun_dir.xyz), 0.0);
+    // (Half way from the zenith's colour to grey: droplets scatter all colours alike, and blue sky alone made it violet at dawn.)
+    let zenith = sky(vec3<f32>(0.0, 1.0, 0.0), false) * 1.15;
+    let c = mix(zenith, vec3<f32>(dot(zenith, vec3<f32>(0.25, 0.6, 0.15))), 0.5) + sun_color() * params.wx3.w * (0.10 + 0.35 * toward * toward);
+    return mix(c, L, exp(-od));
 }
 
 // Direction through point `at` of screen pixel `px` (0.5, 0.5 = its centre),
@@ -145,6 +185,22 @@ fn water_normal(p: vec3<f32>, t: f32) -> vec3<f32> {
         g += vec2<f32>(vnoise(base, local + vec3<f32>(e, 0.0, 0.0), sc) - v0, vnoise(base, local + vec3<f32>(0.0, 0.0, e), sc) - v0)
             * select(1.0, 1.6, o == 1);
     }
+    let rain = params.wx0.y * smoothstep(-0.5, 1.5, params.wx1.x);
+    if (rain > 0.0 && t < 3000.0) {
+        // Rain: every drop sends out a ring. One drop at a time in each
+        // 36 cm square, at its own moment and its own spot.
+        let w = vec2<f32>(base.xz) + local.xz;
+        let cell = floor(w / 36.0);
+        let h = hash_cell(vec3<i32>(vec2<i32>(cell), 7).xzy);
+        let age = fract(params.prev_right.w * 1.7 + f32(h & 255u) / 255.0);
+        let centre = (cell + 0.5 + (vec2<f32>(f32((h >> 8u) & 255u), f32((h >> 16u) & 255u)) / 255.0 - 0.5) * 0.4) * 36.0;
+        let off = w - centre;
+        let dist = length(off) + 1e-3;
+        // (Fewer squares have a drop in light rain; a ring fades as it widens.)
+        let on = step(f32((h >> 24u) & 255u) / 255.0, 0.25 + 0.75 * rain);
+        let ring = exp(-pow((dist - age * 11.0) / 1.3, 2.0)) * (1.0 - age) * on;
+        g += off / dist * ring * 1.6 * (1.0 - t / 3000.0);
+    }
     // Ripples flatten with distance (they would only flicker there).
     return normalize(vec3<f32>(-g.x, 0.0, -g.y) * 0.22 / (1.0 + t / 2500.0) + vec3<f32>(0.0, 1.0, 0.0));
 }
@@ -155,9 +211,9 @@ const MIRROR_SPREAD: f32 = 1.5;
 const MIRROR_SPREAD_STILL: f32 = 2.5;
 
 // Is this surface glossy enough to mirror its surroundings? Wet ground by the
-// water, polished planks, crystal.
+// water, polished planks.
 fn is_glossy(mat: u32, above_water: f32) -> bool {
-    return mat == 17u || mat == 7u || (above_water > -1.0 && above_water < 24.0 && mat != 10u && mat != 14u && mat != 15u);
+    return mat == 17u || (above_water > -1.0 && above_water < 24.0 && mat != 10u && mat != 14u && mat != 15u);
 }
 
 // -------------------------------------------------- history of a pixel ---
@@ -175,6 +231,8 @@ struct Reuse {
     lamp: f32,      // lamp visibility
     busy: f32,      // this pixel: 1 = a sample disagreed with history, 2+ = the light changed here
     near: f32,      // 2+ = the light changed within two pixels of here
+    open: f32,      // how much of what falls from the sky gets here (see J_OPEN)
+    open_n: f32,    // rays behind that
 };
 
 // Find where the point was on screen last frame and read what was stored
@@ -201,6 +259,8 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
     out.count = 0.0;
     out.busy = 0.0;
     out.near = 0.0;
+    out.open = 1.0;
+    out.open_n = 0.0;
     let ld = light_dims();
     let lsf = f32(light_scale());
     let res = vec2<f32>(f32(params.width), f32(params.height));
@@ -221,6 +281,7 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
     var csum = 0.0;
     var ssum = 0.0;
     var lsum = 0.0;
+    var osum = vec2<f32>(0.0);
     var wsum = 0.0;
     let leafy = leafy_in || woody;   // (below: either of the two)
     let sunward = dot(n, params.sun_dir.xyz) > 0.0;
@@ -256,6 +317,7 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
             csum += hist_prev[j + 3u].x * bw;
             ssum += hist_prev[j + 4u].x * bw;
             lsum += hist_prev[j + 4u].w * bw;
+            osum += hist_prev[j + 5u].xy * bw;
             wsum += bw;
         }
     }
@@ -267,6 +329,8 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
     out.count = csum / wsum;
     out.shaft = ssum / wsum;
     out.lamp = lsum / wsum;
+    out.open = osum.x / wsum;
+    out.open_n = osum.y / wsum;
     // A confirmed change (2 or more) anywhere within two pixels counts; a
     // mere suspicion (1) only counts for the pixel itself.
     let c = vec2<i32>(round(fp));
@@ -313,6 +377,7 @@ const J_CROWN: u32 = 9u;
 const J_LEAF_BACK: u32 = 10u;
 const J_BOUNCE: u32 = 11u;      // send the bounce ray
 const J_BOUNCE_HIT: u32 = 12u;
+const J_OPEN: u32 = 13u;        // the ray toward where the rain and snow come from is back
 
 var<private> job_state: u32;
 var<private> job_s: Surf;            // the surface being lit
@@ -344,6 +409,8 @@ var<private> sun_looking: bool;
 var<private> sun_share: f32;         // the answer
 var<private> lamp_dist: f32;
 var<private> lamp_share: f32;        // the answer
+var<private> job_open_ask: bool;     // send the ray up into the weather for this pixel
+var<private> job_open: f32;          // what it found: 0 under cover, 1 under the sky; -1 not asked
 
 fn job_begin(s: Surf, cam_rd: vec3<f32>, tw: f32, lp: vec2<u32>, info: u32, rel_y: f32) {
     job_s = s;
@@ -357,6 +424,7 @@ fn job_begin(s: Surf, cam_rd: vec3<f32>, tw: f32, lp: vec2<u32>, info: u32, rel_
     job_light.lamp = 0.0;
     job_refl = vec3<f32>(0.0);
     mirror_depth = 0.0;
+    job_open = -1.0;
     ray_on = false;
     job_state = J_MIRROR;
 }
@@ -438,10 +506,16 @@ fn job_advance() {
         if (!h.hit) {
             mirror_depth = 4.0e6; // the sky: as good as infinitely far
             c = sky(job_mirror_rd, job_mirror_sky);
+            if (job_mirror_sky) {
+                // The clouds in the mirror: walked more coarsely than the
+                // sky's own (the water's ripples blur them anyway).
+                let cl = clouds(cam_xz(), max(cam_alt(), 0.0), job_mirror_rd, 1.0e9, 10, 0.5);
+                c = hazed(c * cl.a + cl.rgb, job_mirror_rd, 1.0e9);
+            }
         } else {
             mirror_depth = h.dist;
             let s = surf_from_hit(h);
-            let lit = s.alb * (sun_color() * max(dot(s.n, params.sun_dir.xyz), 0.0) * 0.7 + sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.45) + s.emis;
+            let lit = s.alb * (sun_color() * params.wx3.w * max(dot(s.n, params.sun_dir.xyz), 0.0) * 0.7 + sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.45) + s.emis;
             c = fogged(lit, job_mirror_rd, h.dist);
         }
         job_refl = min(c, vec3<f32>(60.0));
@@ -449,7 +523,9 @@ fn job_advance() {
     }
     if (job_state == J_LIGHT && !ray_on) {
         if (job_s.ok) {
-            job_sun_c = sun_color();
+            // (Light that has bounced: the sun as the clouds dim it on average,
+            // not point by point. Smooth, and the same from frame to frame.)
+            job_sun_c = sun_color() * params.wx3.w;
             job_dir = vec3<f32>(0.0, 1.0, 0.0);
             job_thr = vec3<f32>(1.0);
             job_b = 0u;
@@ -594,6 +670,37 @@ fn job_advance() {
         }
         job_state = J_BOUNCE;
     }
+    // Can rain and snow get here? One ray from the surface up toward where
+    // they come from: straight up in calm air, leaning a little into the
+    // wind when it blows. So floors under a roof,
+    // caves and the lee of a wall stay dry and bare at any distance, and
+    // a little less lies in the lee of things. The ray is aimed
+    // anywhere within some 20 degrees of that: what falls does not come
+    // down in one line, and where a roof ends the snow thins out over a
+    // hand's breadth instead of stopping at a ruled line.
+    // Leaves let half of it through; a bare bough stops the rays that meet
+    // it, so that less lies under a tree, by how much wood is overhead.
+    // (Before this the snow went by height alone and lay on the floor of
+    // any cave or shed; only floorboards were left out, by name.)
+    if (job_state == J_BOUNCE && !ray_on && job_open_ask) {
+        job_open_ask = false;
+        let alt = job_rel_y - params.sun_dir.w;
+        // (Only half as far as the rain leans. Snow that lies came down in
+        // all winds: leaning as far as a blizzard's flakes do, the ray left
+        // a whole hillside bare the moment the blizzard began.)
+        let lean = 0.5;
+        var rd = normalize(vec3<f32>(-params.wx5.x * lean, 1.0, -params.wx5.y * lean) + random_unit() * 0.36);
+        if (dot(rd, job_s.n) < 0.02) {
+            rd = normalize(rd + job_s.n * (0.04 - dot(rd, job_s.n)));
+        }
+        ray_begin(job_p, job_s.ring, rd, params.lod_secondary * 4.0, 64u, min(job_s.t_min / max(dot(job_s.n, rd), 0.15), 10.0));
+        job_state = J_OPEN;
+    }
+    if (job_state == J_OPEN && !ray_on) {
+        // (A ray that ran out of steps was still in the open air after 64 of them: open.)
+        job_open = select(1.0, select(0.0, 0.5, is_shade(ray_hit.mat)), ray_hit.hit);
+        job_state = J_BOUNCE;
+    }
     if (job_state == J_BOUNCE && !ray_on) {
         var go = job_b != params.max_bounces;
         if (go && job_b > 0u) {
@@ -666,6 +773,7 @@ var<private> px_rd: vec3<f32>;      // the camera ray
 var<private> px_tw: f32;            // distance to the water along it, or <= 0
 var<private> px_h: Reuse;           // what history holds for the surface point
 var<private> px_settled: bool;
+var<private> px_open: f32;          // this frame's answer of the ray up into the weather, or -1
 
 // The visible surface at lighting pixel `lp`: from the rasterized mesh, or
 // (the pure voxel view) from what the pixel's camera ray found.
@@ -800,6 +908,7 @@ fn pixel_history(lp: vec2<u32>) -> bool {
         hist_cur[i + 2u] = vec4<f32>(s.n, f32(info));
         hist_cur[i + 3u] = vec4<f32>(h.count, 0.0, 0.0, 0.0);
         hist_cur[i + 4u] = vec4<f32>(h.shaft, grass_w, -1.0, h.lamp); // z = -1: skipped this frame
+        hist_cur[i + 5u] = vec4<f32>(h.open, h.open_n, 0.0, 0.0);
         return true;
     }
     return false;
@@ -891,6 +1000,7 @@ fn pixel_store(lp: vec2<u32>, light: Light, refl_in: vec3<f32>) {
         hist_cur[i + 2u] = vec4<f32>(0.0);
         hist_cur[i + 3u] = vec4<f32>(0.0, refl);
         hist_cur[i + 4u] = vec4<f32>(shaft, 0.0, 0.0, 0.0);
+        hist_cur[i + 5u] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
         return;
     }
     let n = s.n;
@@ -936,7 +1046,26 @@ fn pixel_store(lp: vec2<u32>, light: Light, refl_in: vec3<f32>) {
     hist_cur[i + 1u] = vec4<f32>(rel, dist);
     hist_cur[i + 2u] = vec4<f32>(n, f32(info));
     hist_cur[i + 3u] = vec4<f32>(count, refl);
+    // Whether rain and snow reach the point (see J_OPEN). It hardly ever
+    // changes, so a quarter of the pixels ask each frame and the answers of
+    // the last 64 that did are averaged. Fewer, and the edge of the snow
+    // under a bough crept back and forth as single rays came and went:
+    // each answer is all or nothing, and the snow's edge is where their
+    // average crosses a line. (Measured under bare trees with snow lying,
+    // camera still: frame-to-frame change 0.778 of 255 with the ray and
+    // without it.)
+    var open = 1.0;
+    var open_n = 0.0;
+    if (h.ok) {
+        open = h.open;
+        open_n = h.open_n;
+    }
+    if (px_open >= 0.0) {
+        open_n = min(open_n, 63.0) + 1.0;
+        open = mix(open, px_open, 1.0 / open_n);
+    }
     hist_cur[i + 4u] = vec4<f32>(shaft, grass_w, busy, lamp);
+    hist_cur[i + 5u] = vec4<f32>(open, open_n, 0.0, 0.0);
 }
 
 // Between `light_find` and `light_store`, a queued pixel's history entry
@@ -958,6 +1087,7 @@ fn pixel_keep(pixel: u32) {
     hist_cur[i + 2u] = vec4<f32>(px_s.n, f32(px_info));
     hist_cur[i + 3u] = vec4<f32>(px_h.count, f32(px_h.ok), f32(px_settled), 1.0);
     hist_cur[i + 4u] = vec4<f32>(px_h.shaft, px_grass, px_h.busy, px_h.lamp);
+    hist_cur[i + 5u] = vec4<f32>(px_h.open, px_h.open_n, 0.0, 0.0);
 }
 
 // The pure voxel view: each pixel's camera ray. What it finds is left in
@@ -1010,6 +1140,7 @@ fn light_find(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Open sky: no rays.
         var none: Light;
         mirror_depth = 0.0;
+        px_open = -1.0;
         pixel_store(lp, none, vec3<f32>(0.0));
         return;
     }
@@ -1019,6 +1150,7 @@ fn light_find(@builtin(global_invocation_id) gid: vec3<u32>) {
     hist_cur[i + 2u] = vec4<f32>(px_s.n, f32(px_info));
     hist_cur[i + 3u] = vec4<f32>(px_h.count, f32(px_h.ok), f32(px_settled), 1.0);
     hist_cur[i + 4u] = vec4<f32>(px_h.shaft, px_grass, px_h.busy, px_h.lamp);
+    hist_cur[i + 5u] = vec4<f32>(px_h.open, px_h.open_n, 0.0, 0.0);
     let k = atomicAdd(&jobs[0], 1u);
     atomicStore(&jobs[4u + k], pixel);
 }
@@ -1047,13 +1179,27 @@ fn light_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             pixel_surface(lp);
             job_begin(px_s, px_rd, px_tw, lp, px_info, px_rel.y);
+            // Is anything falling, or lying, or wet, that a roof would have
+            // kept off? Then ask whether this point is under one: every
+            // frame until eight rays have answered, one frame in four after.
+            // (No random number is drawn for it in dry weather: the picture
+            // is then exactly what it was before there was any weather.)
+            job_open_ask = false;
+            // (Not for twigs and boughs: a pixel on one seldom finds its
+            // history, would ask every frame, and a wood full of them cost
+            // 0.8 ms. They count as under the open sky, as crowns do.)
+            let pm = px_info & 0xffu;
+            let thin = px_s.foliage || pm == 13u || pm == 22u || pm == 24u || pm == 25u || pm == 30u;
+            if (px_s.ok && !thin && (params.wx0.y > 0.0 || params.wx1.y > 0.0 || snow_depth(px_rel.y - params.sun_dir.w) > 0.0)) {
+                job_open_ask = hist_cur[pixel * HS + 5u].y < 4.0 || rand() < 0.125;
+            }
         }
         if (!ray_on) {
             job_advance();
             if (job_state == J_DONE) {
                 job_out[pixel * 3u] = vec4<f32>(job_light.ind, job_light.vis);
                 job_out[pixel * 3u + 1u] = vec4<f32>(job_refl, job_light.lamp);
-                job_out[pixel * 3u + 2u] = vec4<f32>(mirror_depth, 0.0, 0.0, 0.0);
+                job_out[pixel * 3u + 2u] = vec4<f32>(mirror_depth, job_open, 0.0, 0.0);
             }
         }
         // Deciding what to trace next costs many times what a step does, and
@@ -1101,11 +1247,15 @@ fn light_store(@builtin(global_invocation_id) gid: vec3<u32>) {
     h.shaft = e4.x;
     h.busy = e4.z;
     h.lamp = e4.w;
+    let e5 = hist_cur[i + 5u];
+    h.open = e5.x;
+    h.open_n = e5.y;
     px_h = h;
     px_settled = e3.z > 0.5;
     let o0 = job_out[pixel * 3u];
     let o1 = job_out[pixel * 3u + 1u];
     mirror_depth = job_out[pixel * 3u + 2u].x;
+    px_open = job_out[pixel * 3u + 2u].y;
     var light: Light;
     light.ind = o0.xyz;
     light.vis = o0.w;

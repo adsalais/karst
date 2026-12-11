@@ -751,7 +751,7 @@ fn limb(sink: &mut Sink, rng: &mut Rng, from: Vec3, r: f32, ends: &mut [Vec3], h
 }
 
 /// Farthest a tree's shapes can lie from its foot, sideways (cm).
-fn spread(sp: Species) -> f32 {
+pub fn spread(sp: Species) -> f32 {
     let f = form(sp);
     if sp == Species::Bush {
         return f.height.1 * 1.7 * 0.9;

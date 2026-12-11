@@ -1,5 +1,5 @@
 // --------------------------------------------------------------- bloom ---
-// Glow around very bright light (the sun, the lamp, crystals, glints), as in
+// Glow around very bright light (the sun, the lamp, glints), as in
 // a real lens. Done properly so the glow is smooth and round:
 //   bloom_down  keep only the light above a threshold, at quarter resolution
 //   bloom_h/v   blur it with a wide bell-shaped (Gaussian) kernel, twice
@@ -12,7 +12,8 @@
 // out into the sun is not just white. It only goes part of the way (night
 // stays darker than day) and it takes a moment, quicker toward dark-adapted
 // than a real eye but slow enough not to pump.
-const METER_KEY: f32 = 0.30;        // average brightness at which the exposure is left alone
+const METER_KEY: f32 = 0.30;        // average brightness at which the exposure is left alone, by night
+const METER_KEY_DAY: f32 = 0.20;    // and by day: a sunlit meadow is bright already, and at 0.30 it was pushed toward white
 const METER_STRENGTH: f32 = 0.4;    // 0 = fixed exposure, 1 = every view ends up equally bright
 const METER_MIN: f32 = 0.5;
 const METER_MAX: f32 = 4.0;
@@ -38,8 +39,12 @@ fn meter(@builtin(global_invocation_id) gid: vec3<u32>) {
             sum += log(max(lum(work[image_base(0u) + p.y * params.width + p.x].rgb), 1e-4));
         }
     }
-    let goal = clamp(pow(METER_KEY / exp(sum / 144.0), METER_STRENGTH), METER_MIN, METER_MAX);
+    let key = mix(METER_KEY, METER_KEY_DAY, smoothstep(-0.05, 0.3, params.misc.z));
+    let goal = clamp(pow(key / exp(sum / 144.0), METER_STRENGTH), METER_MIN, METER_MAX);
     let old = work[cell];
+    if (params.wx5.w > 0.0 && old.y > 0.5) {
+        return;   // lightning: the eye does not adapt to a flash (it would leave the picture dark after it)
+    }
     var e = goal;
     if (old.y > 0.5) {
         // Getting used to the dark takes longer than to the light.

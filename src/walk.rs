@@ -31,12 +31,14 @@ pub struct Walker {
     /// True height of the feet. The view follows it smoothly, so 4 cm steps in
     /// the voxels don't shake the camera.
     feet_y: Option<f64>,
+    /// How many chunks' occupancy is kept before all of it is thrown away.
+    pub mask_cap: usize,
 }
 
 impl Walker {
     /// `ops` is the edit log shared with the streamer.
     pub fn new(level: u32, ops: Arc<RwLock<OpLog>>) -> Self {
-        Walker { level, tiles: HashMap::new(), masks: HashMap::new(), ops, vy: 0.0, on_ground: false, feet_y: None }
+        Walker { level, tiles: HashMap::new(), masks: HashMap::new(), ops, vy: 0.0, on_ground: false, feet_y: None, mask_cap: 600 }
     }
 
     /// Follow another edit log (the streamer's, once it exists).
@@ -50,11 +52,21 @@ impl Walker {
         self.masks.clear();
     }
 
+    /// Is this point in a tree (trunk, bough or mass of foliage)?
+    pub fn in_tree(&mut self, p: DVec3) -> bool {
+        let size = (CHUNK * t::cell_size(self.level)) as f64;
+        let (cx, cz) = ((p.x / size).floor() as i32, (p.z / size).floor() as i32);
+        let level = self.level;
+        let tile = self.tiles.entry((cx, cz)).or_insert_with(|| t::column_tile(level, cx, cz));
+        let q = p.as_vec3();
+        tile.feats.iter().any(|f| matches!(f.mat, t::BARK..=t::NEEDLES | t::TWIG..=t::PINE_BARK) && f.dist(q) < 12.0)
+    }
+
     pub fn solid(&mut self, p: DVec3) -> bool {
         let s = t::cell_size(self.level) as f64;
         let v = (p / s).floor().as_ivec3();
         let cc = v.div_euclid(IVec3::splat(CHUNK));
-        if self.masks.len() > 600 {
+        if self.masks.len() > self.mask_cap {
             self.masks.clear();
             self.tiles.clear();
         }

@@ -47,9 +47,11 @@ fn season_grass(c: vec3<f32>) -> vec3<f32> {
 // the ground plane, cm (whole part and rest); `density`: how thickly they
 // lie (0 to 1). Returns the leaf's colour and 1, or (shade for the ground,
 // 0) between leaves.
-fn leaf_carpet(w: vec2<i32>, fr: vec2<f32>, density: f32) -> vec4<f32> {
+// `old`: how thickly last year's leaves lie as well, brown and half rotted
+// (the litter of a wood floor: there all year).
+fn leaf_carpet(w: vec2<i32>, fr: vec2<f32>, density: f32, old: f32) -> vec4<f32> {
     let m = params.season.x;
-    let age = select(0.0, smoothstep(0.0, 2.0, m), m < 6.0);
+    let age_now = select(0.0, smoothstep(0.0, 2.0, m), m < 6.0);
     let cell = w >> vec2<u32>(3u);                                   // 8 cm squares
     let p = (vec2<f32>(w & vec2<i32>(7)) + fr) / 8.0;                // place in the square
     var best = -1.0;
@@ -60,9 +62,11 @@ fn leaf_carpet(w: vec2<i32>, fr: vec2<f32>, density: f32) -> vec4<f32> {
         let c = cell + d;
         let h = pcg(bitcast<u32>(c.x) ^ pcg(bitcast<u32>(c.y) ^ pcg(u32(k / 9) + 0x1eafu)));
         let h2 = pcg(h);
-        if (f32(h & 1023u) / 1023.0 >= density) {
+        let lot = f32(h & 1023u) / 1023.0;
+        if (lot >= max(density, old)) {
             continue;
         }
+        let age = select(age_now, 1.25, lot >= density);
         let centre = vec2<f32>(d) + vec2<f32>(f32((h >> 10u) & 255u), f32((h >> 18u) & 255u)) / 255.0;
         let a = f32(h2 & 255u) / 255.0 * 6.2832;
         let len = 0.42 + 0.30 * f32((h2 >> 8u) & 255u) / 255.0;      // half-length: 3.4 to 5.8 cm
@@ -77,7 +81,10 @@ fn leaf_carpet(w: vec2<i32>, fr: vec2<f32>, density: f32) -> vec4<f32> {
             var leaf = vec3<f32>(0.72, 0.52, 0.06);
             let pick = (h >> 26u) & 7u;
             if (pick == 1u || pick == 2u) { leaf = vec3<f32>(0.68, 0.33, 0.05); } else if (pick == 3u) { leaf = vec3<f32>(0.55, 0.13, 0.05); } else if (pick >= 4u && pick <= 5u) { leaf = vec3<f32>(0.46, 0.25, 0.07); } else if (pick == 6u) { leaf = vec3<f32>(0.62, 0.44, 0.10); }
-            leaf = mix(leaf, vec3<f32>(0.24, 0.135, 0.065), age * (0.75 + 0.25 * f32((h2 >> 4u) & 15u) / 15.0));
+            leaf = mix(leaf, vec3<f32>(0.24, 0.135, 0.065), min(age * (0.75 + 0.25 * f32((h2 >> 4u) & 15u) / 15.0), 1.0));
+            if (age > 1.0) {
+                leaf = mix(leaf, vec3<f32>(dot(leaf, vec3<f32>(0.4))), 0.35) * 0.8;   // last year's: greyer and darker still
+            }
             // The midrib and the veins off it, lighter; the rim, darker and curled.
             let rib = 1.0 - smoothstep(0.03, 0.10, abs(q.y));
             let vein = (1.0 - smoothstep(0.05, 0.14, abs(fract(q.x * 3.0 + abs(q.y) * 1.5) - 0.5))) * 0.35;
@@ -99,6 +106,45 @@ fn leaf_carpet_mean() -> vec3<f32> {
     return mix(vec3<f32>(0.60, 0.34, 0.06), vec3<f32>(0.24, 0.135, 0.065), select(0.0, smoothstep(0.0, 2.0, m), m < 6.0) * 0.85);
 }
 
+// Limestone lies in beds: layers a hand or two thick, each a little lighter
+// or darker than the next, dipping gently (1 in 8 one way, 1 in 16 the
+// other). The voxels are coloured by bed (`albedo`); close up the same beds
+// are drawn finely (`limestone`), so the two agree.
+const BED_CM: i32 = 14;
+const LIMESTONE: vec3<f32> = vec3<f32>(0.47, 0.455, 0.42);
+
+// The fine look of a limestone face. `base` + `local`: world position, cm
+// (whole part and rest); `n`: the face's normal; `fade`: 1 close up, 0 far.
+fn limestone(base: vec3<i32>, local: vec3<f32>, n: vec3<f32>, fade: f32) -> vec3<f32> {
+    // Height through the beds, cm: they dip, and they are not quite flat.
+    let lf = local.y + local.x / 8.0 + local.z / 16.0 + (vnoise(base, local, 180) - 0.5) * 9.0 + 64.0;
+    let ti = base.y + (base.x >> 3u) + (base.z >> 4u) + 1000000 - 64 + i32(floor(lf));
+    let bed = ti / BED_CM;
+    let h = pcg(bitcast<u32>(bed));
+    let up = (f32(ti - bed * BED_CM) + fract(lf)) / f32(BED_CM);         // 0 at the bed's foot, 1 at its top
+    var c = LIMESTONE * (0.80 + 0.28 * f32(h & 255u) / 255.0);
+    // Some beds are of a warmer, creamier stone, some of a bluer grey.
+    c *= mix(vec3<f32>(0.96, 0.98, 1.04), vec3<f32>(1.06, 1.0, 0.90), f32((h >> 8u) & 255u) / 255.0);
+    // Within a bed the stone is a touch darker toward its foot.
+    c *= 0.93 + 0.10 * up;
+    let steep = 1.0 - smoothstep(0.55, 0.9, abs(n.y));
+    // The parting between two beds: a thin dark line, stronger between
+    // some beds than others, and only where the face cuts across the beds.
+    let hn = pcg(bitcast<u32>(bed + 1));
+    let part = max((1.0 - smoothstep(0.0, 0.07, up)) * f32((h >> 16u) & 255u), (1.0 - smoothstep(0.0, 0.05, 1.0 - up)) * f32((hn >> 16u) & 255u)) / 255.0;
+    c *= 1.0 - 0.55 * part * part * steep * fade;
+    // Joints: here and there a bed is split by a crack straight across it
+    // (not every bed, and none of them ruler-straight).
+    let run = f32(pmod(base.x, 4096)) + local.x + 0.6 * (f32(pmod(base.z, 4096)) + local.z) + (vnoise(base, local, 45) - 0.5) * 22.0;
+    let jw = 160.0 + 300.0 * f32((h >> 4u) & 255u) / 255.0;
+    let ju = fract(run / jw + f32((h >> 12u) & 255u) / 255.0);
+    c *= 1.0 - 0.5 * (1.0 - smoothstep(0.0, 0.9 / jw, min(ju, 1.0 - ju))) * steep * fade * f32(((h >> 20u) & 3u) == 0u);
+    // Rain runs down a cliff and leaves grey streaks.
+    let streak = vnoise3(base, local, vec3<i32>(22, 320, 22));
+    c *= 1.0 - 0.22 * smoothstep(0.5, 0.8, streak) * steep;
+    return c;
+}
+
 fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
     let hc = hash_cell(cell);
     let r1 = f32(hc & 255u) / 255.0;
@@ -107,15 +153,14 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
     var c = vec3<f32>(1.0, 0.0, 1.0);
     switch m {
         case 1u: { c = vec3<f32>(0.095, 0.235, 0.05); }                                         // grass
-        case 2u: { c = vec3<f32>(0.40, 0.255, 0.13); }                                         // dirt
+        case 2u: { c = vec3<f32>(0.285, 0.205, 0.135); }                                       // dirt: a grey-brown earth (it was a brick orange)
         case 3u: {                                                                            // stone, with strata
-            let band = pcg(bitcast<u32>((w.y + (w.x >> 3u) + (w.z >> 4u) + 1000000) / 14));
-            c = vec3<f32>(0.42, 0.395, 0.35) * (0.78 + 0.32 * f32(band & 255u) / 255.0);
+            let band = pcg(bitcast<u32>((w.y + (w.x >> 3u) + (w.z >> 4u) + 1000000) / BED_CM));
+            c = LIMESTONE * (0.80 + 0.28 * f32(band & 255u) / 255.0);
         }
         case 4u: { c = vec3<f32>(0.19, 0.21, 0.28); }                                         // deepslate
         case 5u: { c = vec3<f32>(0.82, 0.73, 0.52); }                                         // sand
         case 6u: { c = vec3<f32>(0.90, 0.93, 0.98); }                                         // snow
-        case 7u: { c = vec3<f32>(0.50, 0.90, 1.00); }                                         // crystal
         case 8u: { c = vec3<f32>(0.08, 0.08, 0.08); }                                         // bedrock
         case 9u: {                                                                            // brick + mortar
             c = vec3<f32>(0.58, 0.22, 0.16);
@@ -134,7 +179,7 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
             let k = hash_cell(vec3<i32>(cell.x, 0, cell.z)) % 3u;
             if (k == 0u) { c = vec3<f32>(0.95, 0.80, 0.15); } else if (k == 1u) { c = vec3<f32>(0.92, 0.92, 0.88); } else { c = vec3<f32>(0.80, 0.30, 0.55); }
         }
-        case 12u: { c = vec3<f32>(0.50, 0.47, 0.42); }                                        // pebble
+        case 12u: { c = vec3<f32>(0.38, 0.36, 0.325); }                                       // pebble
         case 13u, 22u: { c = vec3<f32>(0.285, 0.245, 0.20); }                                        // bark
         case 24u: { c = vec3<f32>(0.80, 0.79, 0.74); }                                        // birch bark
         case 25u: { c = vec3<f32>(0.15, 0.105, 0.085); }                                      // birch twig
@@ -154,7 +199,7 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
             c = mix(vec3<f32>(0.045, 0.15, 0.075), vec3<f32>(0.27, 0.17, 0.05), leaf_turn(mo) * 0.75);
             c = mix(c, vec3<f32>(0.12, 0.115, 0.095), (1.0 - leaf_cover(mo)) * 0.6);
         }
-        case 20u: { c = vec3<f32>(0.33, 0.20, 0.09); }                                        // leaf litter
+        case 20u: { c = vec3<f32>(0.215, 0.155, 0.095); }                                     // leaf litter: dark humus and old brown leaves
         case 21u: { c = vec3<f32>(1.00, 0.80, 0.50); }                                        // lamp
         default: {}
     }
@@ -168,9 +213,6 @@ fn albedo(m: u32, cell: vec3<i32>, s: f32) -> vec3<f32> {
 }
 
 fn emission(m: u32) -> vec3<f32> {
-    if (m == 7u) {
-        return vec3<f32>(0.6, 2.8, 4.0) * 3.0;
-    }
     if (m == 21u) {
         return LAMP_COLOR * params.lamp.w;
     }
@@ -207,23 +249,123 @@ fn cam_xz() -> vec2<f32> {
     return vec2<f32>(r.origin.xz * (64 * i32(r.cell))) + r.cam.xz * r.cell;
 }
 
-// The cloud layer as a function of world position, drifting with the wind.
-// The sky shows it from below and the ground gets its shadows, so a cloud and
-// its shadow always match.
-fn cloud_density(p: vec2<f32>) -> f32 {
-    let q = p / 90000.0 + vec2<f32>(0.011, 0.004) * params.prev_right.w + vec2<f32>(37.0, 11.0);
-    return vnoise2(q) * 0.5 + vnoise2(q * 2.1) * 0.25 + vnoise2(q * 4.3) * 0.125 + vnoise2(q * 8.9) * 0.0625;
+// ------------------------------------------------------------- weather ---
+// The sky's weather. weather.rs decides what it is (see there); here it is
+// drawn: clouds with depth to them, their shadows, haze, and the plain sky
+// behind. Heights are in cm above the lake.
+
+// The camera's height above the lake.
+fn cam_alt() -> f32 {
+    return -params.sun_dir.w;
 }
 
-// How much sun gets through the clouds to the point at world (x, z).
-fn cloud_shadow(p: vec2<f32>) -> f32 {
+const CLOUD_TILE: f32 = 320000.0;     // the billows repeat every 3.2 km (never seen: what lies where is set by `cloud_where`)
+const CLOUD_FAR: f32 = 4.0e6;         // no cloud is drawn beyond 40 km
+const CLOUD_THICK: f32 = 1.0 / 8000.0;   // how fast full cloud dims what is behind it, per cm
+
+// Where the clouds are, seen from above: a number that is high in their
+// middles. Smooth and large (shapes of 1 to 12 km), drifting with the wind.
+fn cloud_where(xz: vec2<f32>) -> f32 {
+    let q = xz + params.wx2.xy;
+    // (Heaps are a field of separate clouds: more of the small shapes. A layer is one sheet: more of the large.)
+    let small = mix(0.34, 0.56, smoothstep(0.2, 0.5, params.wx3.x));
+    return (1.0 - small) * textureSampleLevel(cloud_tex, detail_samp, vec3<f32>(q.x / 2.6e6, 0.37, q.y / 2.6e6), 0.0).a
+        + small * textureSampleLevel(cloud_tex, detail_samp, vec3<f32>(q.y / 0.71e6, 0.81, q.x / 0.71e6), 0.0).a;
+}
+
+// The level `cloud_where` must pass for there to be cloud: lower the more of the sky is covered.
+fn cloud_level() -> f32 {
+    return mix(0.74, 0.12, params.wx0.x);   // (0.74, not 0.78: outlines a little wider, to make up for the shreds `cloud_density` leaves out)
+}
+
+// How dense the cloud is at a point (world x, height above the lake, world
+// z), 0 = clear air. `fine`: with the small wisps at its edges (near
+// clouds only: far ones are smaller than a step of the march).
+fn cloud_density(p: vec3<f32>, fine: bool) -> f32 {
+    let h = (p.y - params.wx2.z) / params.wx2.w;
+    if (h <= 0.0 || h >= 1.0) {
+        return 0.0;
+    }
+    let inside = cloud_where(p.xz) - cloud_level();   // how far inside a cloud's outline, seen from above
+    if (inside <= 0.0) {
+        return 0.0;
+    }
+    // Each kind of cloud has its shape from bottom to top. A layer is even.
+    // Heaps have flat bases and are tall only in their middles. Storm
+    // towers likewise, and spread out again at the very top (the anvil).
+    let kind = params.wx3.x;
+    let heaped = smoothstep(0.2, 0.5, kind);
+    let tower = smoothstep(0.7, 1.0, kind);
+    var top = mix(0.9, clamp(0.25 + inside * 3.4, 0.25, 1.0), heaped);
+    top = mix(top, 1.0, tower * smoothstep(0.80, 0.86, h) * smoothstep(0.08, 0.2, inside));
+    let shape = smoothstep(0.0, mix(0.12, 0.05, heaped), h) * (1.0 - smoothstep(top * mix(0.7, 0.25, heaped), top, h));
+    // How much cloud there may be here, 0 to 1; the billows decide what is
+    // left of it. Where it is 1 all of the noise shows, cloud with thin
+    // places; where it is small only the noise's peaks do, as separate
+    // puffs: so an outline is made of billows, not of a smooth curve.
+    // (No cloud at all where there is room for a shred only: at the rim of
+    // an outline, and for outlines too small to hold a billow. Those came
+    // out as lone smooth lumps.)
+    let room = max(smoothstep(0.0, mix(0.10, 0.26, heaped), inside) * shape * mix(1.0, 0.80, heaped) - 0.14 * heaped, 0.0) / (1.0 - 0.14 * heaped);
+    if (room <= 0.0) {
+        return 0.0;
+    }
+    let q = vec3<f32>(p.x + params.wx2.x, p.y, p.z + params.wx2.y) / CLOUD_TILE;
+    // (Two sizes of billow. The texture has 64 cells to its 3.2 km, 50 m
+    // each: with the large size alone a small fair-weather cloud was four
+    // or five cells across and showed them, as a smooth lump with corners.)
+    let small = mix(0.55, 0.36, room);   // (a small cloud is made of the small billows more)
+    let billow = (1.0 - small) * textureSampleLevel(cloud_tex, detail_samp, q, 0.0).r
+        + small * textureSampleLevel(cloud_tex, detail_samp, q.zxy * 3.1 + vec3<f32>(0.37, 0.11, 0.73), 0.0).r;
+    var d = (billow - (1.0 - room)) / max(room, 1e-3);
+    if (d <= 0.0) {
+        return 0.0;
+    }
+    if (fine) {
+        // Wisps: finer noise eats into the edges, hardly into the body.
+        let wisp = 1.0 - 0.6 * textureSampleLevel(cloud_tex, detail_samp, q * 7.3, 0.0).g - 0.4 * textureSampleLevel(cloud_tex, detail_samp, q.yzx * 19.0, 0.0).b;
+        d = (d - wisp * 0.5 * (1.0 - 0.75 * smoothstep(0.0, 0.7, d))) / (1.0 - 0.1);
+    }
+    return clamp(d * mix(1.6, 2.1, heaped), 0.0, 1.0) * params.wx3.y;
+}
+
+// How much sun gets through the clouds to a point (world x and z, height
+// above the lake). Taken from the clouds' outlines seen from above, where
+// the sun's ray passes through the layer: smooth, and it moves with them.
+// A low sun under a closed sky reaches neither the clouds here nor the
+// ground: its light would have to come level through tens of kilometres
+// of the same layer, far more than one look at the cloud overhead (the
+// ground's shadow) or three toward the sun (the clouds' own shading)
+// cover. Left out, a storm at sunrise had orange streaks in its clouds
+// and orange patches on the slopes. The share of sunlight let in.
+fn low_sun_let_in() -> f32 {
+    return 1.0 - 0.94 * smoothstep(0.6, 0.95, params.wx0.x) * (1.0 - smoothstep(0.1, 0.45, params.sun_dir.y));
+}
+
+fn cloud_shadow(xz: vec2<f32>, alt: f32) -> f32 {
+    if (params.wx0.x <= 0.001) {
+        return 1.0;
+    }
     let s = params.sun_dir.xyz;
-    let n = cloud_density(p + s.xz / max(s.y, 0.12) * CLOUD_H);
-    return 1.0 - 0.62 * smoothstep(0.46, 0.80, n);
+    let up = params.wx2.z + 0.3 * params.wx2.w - alt;
+    if (up < -0.7 * params.wx2.w) {
+        return 1.0;   // above the clouds
+    }
+    let inside = cloud_where(xz + s.xz / max(s.y, 0.15) * max(up, 0.0)) - cloud_level();
+    let heaped = smoothstep(0.2, 0.5, params.wx3.x);
+    // (Heaps let sun through between them and at their thin edges; a layer is thin everywhere but has no gaps.)
+    let thick = smoothstep(0.0, mix(0.10, 0.22, heaped), inside - mix(0.0, 0.05, heaped)) * params.wx2.w / 60000.0 * params.wx3.y;
+    return max(exp(-2.6 * thick), 0.02) * low_sun_let_in();
 }
 
-// Sky colour in direction `d`. `detail` adds the sun disc and clouds (camera
-// rays only; lighting rays use the plain gradient, which is smoother).
+// Colour and strength of the main light where no cloud is in the way.
+// (`sun_color` below; the ground takes `cloud_shadow` off it point by point,
+// and light that has bounced takes off the mean, `params.wx3.w`.)
+
+// The plain sky in direction `d`: the blue of a clear day, the grey of an
+// overcast one. `detail` adds the sun's disc, the stars and the high
+// cirrus (camera rays only). The clouds proper are drawn over this by
+// `clouds`: this is what shows between them, and what lights the ground.
 fn sky(d: vec3<f32>, detail: bool) -> vec3<f32> {
     let s = params.sun_dir.xyz;
     let sun_h = params.misc.z;                       // the real sun's height, even when the moon is the light
@@ -239,34 +381,184 @@ fn sky(d: vec3<f32>, detail: bool) -> vec3<f32> {
     if (d.y < 0.0) {
         c = mix(horizon, vec3<f32>(0.28, 0.27, 0.25), clamp(-d.y * 5.0, 0.0, 1.0));
     }
+    // Under a closed deck the sky is its underside: grey, a little lighter
+    // toward the horizon, about as bright as the blue was (a grey day is
+    // not a dark one), darker under rain cloud and much darker under a storm.
+    let closed = smoothstep(0.55, 0.97, params.wx0.x);
+    let grey = mix(vec3<f32>(0.40, 0.43, 0.48), vec3<f32>(0.56, 0.58, 0.60), pow(1.0 - up, 3.0)) * mix(1.0, 0.62, params.wx0.y) * mix(1.0, 0.42, params.wx4.y);
+    c = mix(c, grey, closed);
     c *= mix(0.012, 1.0, day);
-    // Glow around the sun.
+    // Glow around the sun (not through a closed deck).
     let sd = max(dot(d, s), 0.0);
-    c += sun_c * (0.045 * pow(sd, 8.0) + 0.22 * pow(sd, 64.0)) * (1.0 - 0.7 * up);
+    c += sun_c * (0.045 * pow(sd, 8.0) + 0.22 * pow(sd, 64.0)) * (1.0 - 0.7 * up) * (1.0 - closed);
+    // Lightning lights the whole sky for an instant.
+    c += vec3<f32>(0.55, 0.60, 0.85) * params.wx1.w * 0.5;
     if (detail) {
-        if (d.y > 0.015) {
-            // A flat cloud layer: wispy noise, thinning toward the horizon.
-            let n = cloud_density(cam_xz() + d.xz / (d.y + 0.07) * CLOUD_H);
-            // Heaped clouds with a clear outline: bright white where thick,
-            // blue-violet in their thin, shaded rims.
-            let cover = smoothstep(0.54, 0.64, n) * smoothstep(0.015, 0.12, d.y);
-            let lit = mix(vec3<f32>(0.60, 0.68, 0.90), vec3<f32>(1.12, 1.10, 1.06), smoothstep(0.56, 0.74, n)) * mix(0.05, 1.0, day)
-                + sun_c * 0.12 * pow(sd, 4.0);
-            c = mix(c, lit, cover * 0.95);
-        }
         if (day < 0.6 && d.y > 0.0) {
-            // Stars: a few bright points on a fine grid of directions, hidden by cloud.
+            // Stars: a few bright points on a fine grid of directions.
             let h = hash_cell(vec3<i32>(floor(d * 170.0)));
             if ((h & 1023u) < 3u) {
-                c += vec3<f32>(0.9, 0.95, 1.0) * (0.3 + f32((h >> 10u) & 255u) / 200.0) * (1.0 - day / 0.6)
-                    * (1.0 - smoothstep(0.50, 0.70, cloud_density(cam_xz() + d.xz / (d.y + 0.07) * CLOUD_H)));
+                c += vec3<f32>(0.9, 0.95, 1.0) * (0.3 + f32((h >> 10u) & 255u) / 200.0) * (1.0 - day / 0.6) * (1.0 - closed);
             }
+        }
+        if (params.wx3.z > 0.01 && d.y > 0.02) {
+            // Cirrus: ice cloud far above everything else, in long combed
+            // streaks. Flat (at 6 km nothing passes in front of or through
+            // it), thin, and the first sign of a change in the weather.
+            let q = (cam_xz() + d.xz / (d.y + 0.06) * 600000.0 + params.wx2.xy * 1.7) / 2.6e6;
+            let streak = textureSampleLevel(cloud_tex, detail_samp, vec3<f32>(q.x * 0.35 + q.y * 0.1, 0.13, q.y), 0.0);
+            let spot = textureSampleLevel(cloud_tex, detail_samp, vec3<f32>(q.y * 0.21, 0.61, q.x * 0.21), 0.0).a;
+            let a = smoothstep(0.50, 0.85, 0.55 * streak.a + 0.45 * streak.g + (spot - 0.5) * 0.9 + (params.wx3.z - 1.0) * 0.35) * smoothstep(0.02, 0.2, d.y);
+            c = mix(c, (vec3<f32>(0.85, 0.88, 0.95) * mix(0.03, 1.0, day) + sun_c * (0.12 + 0.5 * pow(sd, 6.0))), a * 0.42 * params.wx3.z);
         }
         if (sd > 0.99965) {
             c += select(sun_c * 30.0, vec3<f32>(1.6, 1.7, 1.9), params.misc.y > 0.5);
         }
     }
     return c;
+}
+
+// Where the last call of `clouds` found its cloud, on average (cm along the ray).
+var<private> cloud_dist: f32;
+
+// The clouds along a ray from a point `alt` above the lake at world (x, z)
+// `at`, toward `rd`, as far as `t_max` (cm; the ground, if the ray ends on
+// it: a mountain can stand in the clouds). Returns the light they send
+// (rgb) and the share of what lies behind that still shows (a).
+// `steps`: how finely the ray is walked. `jitter` (0 to 1) shifts the
+// steps along the ray; it is fixed for a pixel, never changed from frame
+// to frame (see "Weather" in the README: a changing one makes the clouds
+// boil, and the anti-aliasing does not average that away).
+fn clouds(at: vec2<f32>, alt: f32, rd: vec3<f32>, t_max: f32, steps: i32, jitter: f32) -> vec4<f32> {
+    cloud_dist = 0.0;
+    if (params.wx0.x <= 0.001) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    // The part of the ray inside the layer.
+    let base = params.wx2.z;
+    let top = base + params.wx2.w;
+    var t0 = 0.0;
+    var t1 = min(t_max, CLOUD_FAR);
+    var leave = 1.0e9;   // where the ray comes out of the layer
+    if (abs(rd.y) > 1e-4) {
+        let a = (base - alt) / rd.y;
+        let b = (top - alt) / rd.y;
+        t0 = max(min(a, b), 0.0);
+        leave = max(a, b);
+        t1 = min(leave, t1);
+    } else if (alt <= base || alt >= top) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    if (t1 <= t0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let sun = params.sun_dir.xyz;
+    let sun_c = sun_color();
+    let sky_up = sky(vec3<f32>(0.0, 1.0, 0.0), false);
+    // Toward the sun the edges of a cloud shine (light scattered forward).
+    let toward = max(dot(rd, sun), 0.0);
+    let shine = 0.62 + 1.5 * pow(toward, 6.0) + 6.0 * pow(toward, 48.0);
+    let sun_in = low_sun_let_in();
+    // Short steps first, longer ones further off: over a long, flat path
+    // (looking along the layer) the near cloud needs them most.
+    let len = t1 - t0;
+    let curve = 1.0 + clamp(len / 600000.0, 0.0, 1.2);
+    var through = 1.0;
+    var light = vec3<f32>(0.0);
+    var seen = 0.0;
+    var start = t0;
+    for (var i = 0; i < steps; i++) {
+        let to = t0 + len * pow(f32(i + 1) / f32(steps), curve);
+        let t = mix(start, to, jitter);
+        let dt = to - start;
+        start = to;
+        let p = vec3<f32>(at.x + rd.x * t, alt + rd.y * t, at.y + rd.z * t);
+        let d = cloud_density(p, t < 2.5e6);
+        if (d <= 0.0) {
+            continue;
+        }
+        // How much cloud the sunlight has come through to get here: three
+        // looks toward the sun, each further than the last.
+        var shade = 0.0;
+        var reach = 5000.0;
+        var ps = p;
+        for (var k = 0; k < 3; k++) {
+            ps += sun * reach;
+            shade += cloud_density(ps, false) * reach;
+            reach *= 2.6;
+        }
+        shade *= CLOUD_THICK * 1.8;
+        // (Light also arrives round about, scattered many times: it fades
+        // more slowly than the direct beam, and keeps thick cloud from going black.)
+        let lit = 0.72 * exp(-shade) + 0.28 * exp(-0.22 * shade);
+        let h = clamp((p.y - base) / (top - base), 0.0, 1.0);
+        // From the open sky above and around, less of it low inside the layer; a little from the ground.
+        let ambient = sky_up * (0.20 + 0.90 * h) * mix(1.0, 0.45, params.wx0.x * (1.0 - h)) + vec3<f32>(0.02, 0.022, 0.018) * lum(sun_c);
+        var c = sun_c * sun_in * lit * shine + ambient;
+        if (params.wx1.w > 0.0) {
+            // Lightning: the cloud round the stroke lights up from inside.
+            let off = (p.xz - at - params.wx4.xz) / 90000.0;
+            c += vec3<f32>(3.2, 3.6, 5.5) * params.wx1.w / (1.0 + dot(off, off)) * (1.0 - 0.6 * h);
+        }
+        let a = 1.0 - exp(-d * dt * CLOUD_THICK);
+        light += through * a * c;
+        seen += through * a * t;
+        through *= 1.0 - a;
+        if (through < 0.015) {
+            through = 0.0;
+            break;
+        }
+    }
+    if (through > 0.0 && t_max > CLOUD_FAR && leave > CLOUD_FAR) {
+        // The ray is still in the layer where the marching stops. What lies
+        // beyond is taken as one even cloud, as much of it as the sky is
+        // covered: without it an overcast ended at a line above the
+        // horizon, with a strip of clear sky under it.
+        let beyond = min(leave, 4.0 * CLOUD_FAR) - CLOUD_FAR;
+        let a = pow(params.wx0.x, 1.5) * (1.0 - exp(-beyond / (0.35 * CLOUD_FAR)));
+        let c = sun_c * params.wx3.w * 0.3 * shine + sky_up * 0.65;
+        light += through * a * c;
+        seen += through * a * CLOUD_FAR;
+        through *= 1.0 - a;
+    }
+    cloud_dist = seen / max(1.0 - through, 1e-4);
+    return vec4<f32>(light, through);
+}
+
+// Where along its steps a ray through cloud or haze takes its samples (0
+// to 1): an even-looking number for each pixel, moved on every frame by
+// the golden ratio. Without an offset the steps show as bands across the
+// clouds. With one that is fixed for each pixel (as it first was, for fear
+// of shimmer) the bands become a stipple that stays on screen: clouds
+// looked made of dots, worst at thin edges. Moved every frame, each pixel
+// covers its whole step within a few frames and the anti-aliasing blends
+// them: smooth clouds. Measured with a still camera, the sky then changes
+// from frame to frame by 0.47 of 255 on average under broken cloud and
+// 0.24 under a closed deck: the same as with the fixed offset (0.45 and
+// 0.24), and no more than a clear sky (0.53).
+fn pixel_jitter(px: vec2<u32>) -> f32 {
+    return fract(52.9829189 * fract(dot(vec2<f32>(px), vec2<f32>(0.06711056, 0.00583715))) + f32(params.frame % 1024u) * 0.61803399);
+}
+
+// Shafts of sunlight in damp air under broken cloud ("god rays"): the haze
+// along the ray is bright where the sun reaches it between the clouds and
+// dull in their shadows. Only when weather.rs says so (a low sun, broken
+// cloud, damp air: `params.wx5.z`), and no further than 2.5 km or the ground.
+fn sun_rays(rd: vec3<f32>, dist: f32, jitter: f32) -> vec3<f32> {
+    let reach = min(dist, 250000.0);
+    let at = cam_xz();
+    let alt = cam_alt();
+    var sum = 0.0;
+    var norm = 0.0;
+    for (var i = 0; i < 14; i++) {
+        let t = reach * (f32(i) + jitter) / 14.0;
+        // The haze is in the low air: thinner with height.
+        let w = exp(-max(alt + rd.y * t, 0.0) / 22000.0) * exp(-t / 160000.0);
+        sum += w * cloud_shadow(at + rd.xz * t, alt + rd.y * t);
+        norm += 1.0;
+    }
+    let toward = max(dot(rd, params.sun_dir.xyz), 0.0);
+    return sun_color() * params.wx5.z * (sum / norm) * (reach / 250000.0) * (0.07 + 1.3 * pow(toward, 5.0));
 }
 
 fn cosine_dir(n: vec3<f32>) -> vec3<f32> {
@@ -289,13 +581,22 @@ fn random_unit() -> vec3<f32> {
 
 // Smooth value noise in world space. `base` is an exact integer world
 // position (cm), `local` a small float offset from it, `scale` the feature
-// size in cm (a power of two, so the integer part stays exact).
+// size in cm. (Any size: what `base` leaves over after whole features is
+// carried into the float part, so the pattern does not shift when the ring's
+// origin does. It used to, for sizes that do not divide the origin.)
 fn vnoise(base: vec3<i32>, local: vec3<f32>, scale: i32) -> f32 {
-    let q = local / f32(scale);
+    return vnoise3(base, local, vec3<i32>(scale));
+}
+
+// The same with a feature size per axis: noise stretched along some of them
+// (beds of rock, streaks down a cliff).
+fn vnoise3(base: vec3<i32>, local: vec3<f32>, scale: vec3<i32>) -> f32 {
+    let rest = vec3<i32>(pmod(base.x, scale.x), pmod(base.y, scale.y), pmod(base.z, scale.z));
+    let q = (vec3<f32>(rest) + local) / vec3<f32>(scale);
     let fl = floor(q);
     let f = q - fl;
     let u = f * f * (3.0 - 2.0 * f);
-    let c = base / scale + vec3<i32>(fl);
+    let c = (base - rest) / scale + vec3<i32>(fl);
     var acc = 0.0;
     for (var k = 0u; k < 8u; k++) {
         let d = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32((k >> 2u) & 1u));
@@ -374,24 +675,54 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
     } else if (m == 3u || m == 4u) {
         // Rock: smooth layered bands, dark cracks, lichen in broad patches.
         if (m == 3u) {
-            c = vec3<f32>(0.42, 0.395, 0.35) * (0.74 + 0.40 * vnoise(base, local * vec3<f32>(0.25, 3.0, 0.25), 32));
+            // Limestone: beds, partings and joints (no cracks at random).
+            c = limestone(base, local, n, clamp(1.5 - dist_cm / 4000.0, 0.0, 1.0));
+        } else {
+            // A few thin cracks: where two noise fields cross their mid level together.
+            let crease = (1.0 - abs(mid * 2.0)) * smoothstep(0.45, 0.6, vnoise(base, local, 128));
+            c *= 1.0 - 0.45 * smoothstep(0.95, 0.995, crease) * clamp(1.5 - dist_cm / 4000.0, 0.0, 1.0);
         }
-        // A few thin cracks: where two noise fields cross their mid level together.
-        let crease = (1.0 - abs(mid * 2.0)) * smoothstep(0.45, 0.6, vnoise(base, local, 128));
-        c *= 1.0 - 0.45 * smoothstep(0.95, 0.995, crease) * clamp(1.5 - dist_cm / 4000.0, 0.0, 1.0);
-        c = mix(c, c * vec3<f32>(0.78, 0.88, 0.62), smoothstep(0.1, 0.5, big * 2.0 + mid));
+        // Lichen in broad patches.
+        c = mix(c, c * vec3<f32>(0.84, 0.90, 0.70), smoothstep(0.1, 0.5, big * 2.0 + mid));
         // Moss on the tops and ledges, in patches: soft green cushions.
-        let moss = smoothstep(0.45, 0.85, n.y) * smoothstep(-0.05, 0.25, big + 0.6 * mid) * clamp(1.5 - dist_cm / 20000.0, 0.0, 1.0);
-        c = mix(c, vec3<f32>(0.17, 0.25, 0.06), moss * 0.8);
+        // (Cushions have an edge: a narrow step, broken up by a fine noise
+        // up close. As a wide, smooth fade the moss was a green haze on the
+        // stone, out of focus beside the stone's own sharp detail.)
+        let near = clamp(1.5 - dist_cm / 1500.0, 0.0, 1.0);
+        let cushion = big + 0.6 * mid + ((vnoise(base, local, 6) - 0.5) * 0.10 + (vnoise(base, local, 2) - 0.5) * 0.05) * near;
+        let moss = smoothstep(0.45, 0.85, n.y) * smoothstep(mix(0.08, 0.17, near), mix(0.30, 0.21, near), cushion) * clamp(1.5 - dist_cm / 20000.0, 0.0, 1.0);
+        // (Tufted: lighter and darker by the same fine noise.)
+        c = mix(c, vec3<f32>(0.17, 0.25, 0.06) * (0.8 + 0.4 * vnoise(base, local, 3)), moss * 0.8);
+        if (m == 3u) {
+            // (Its beds carry the tone: little of the general mottling on top.)
+            return c * (1.0 + fine * 0.18 * fade + mid * 0.10 + big * 0.10);
+        }
+    } else if (m == 2u) {
+        // Bare soil is not one colour: damp, dark, humus-rich patches, paler
+        // dry ones with more clay, and small stones lying in it.
+        let damp = smoothstep(0.42, 0.62, 0.6 * vnoise(base, local, 140) + 0.4 * vnoise(base, local, 37));
+        c = mix(c, c * vec3<f32>(0.60, 0.62, 0.66), damp);
+        let dry = smoothstep(0.55, 0.75, 0.5 * vnoise(base, local, 310) + 0.5 * vnoise(base, local, 61));
+        c = mix(c, vec3<f32>(0.37, 0.31, 0.235), dry * 0.45);
+        // A small round stone in one 6 cm square out of five.
+        let wp = base + vec3<i32>(floor(local));
+        let sq = vec3<i32>(wp.x - pmod(wp.x, 6), 0, wp.z - pmod(wp.z, 6)) / 6;
+        let h = hash_cell(sq);
+        if ((h & 7u) < 2u && fade > 0.0) {
+            let at = vec2<f32>(f32(pmod(wp.x, 6)), f32(pmod(wp.z, 6))) + fract(local.xz) - (vec2<f32>(1.5) + 3.0 * vec2<f32>(f32((h >> 4u) & 15u), f32((h >> 8u) & 15u)) / 15.0);
+            let size = 0.5 + 1.1 * f32((h >> 12u) & 15u) / 15.0;
+            let stone = vec3<f32>(0.34, 0.32, 0.29) * (0.75 + 0.5 * f32((h >> 16u) & 15u) / 15.0);
+            c = mix(c, stone, (1.0 - smoothstep(size - 0.35, size, length(at))) * fade);
+        }
+        return c * (1.0 + fine * 0.30 * fade + mid * 0.16 + big * 0.10);
     } else if (m == 20u) {
         // Fallen leaves: ochre, rust and brown flecks over dark soil.
-        let h = hash_cell((base + vec3<i32>(floor(local))) / 5);
-        let k = f32(h & 255u) / 255.0;
-        if ((h >> 8u & 3u) != 0u) {
-            c = mix(vec3<f32>(0.46, 0.25, 0.07), vec3<f32>(0.30, 0.14, 0.06), k);
-            if ((h >> 10u & 7u) == 0u) { c = vec3<f32>(0.55, 0.42, 0.10); }
-        }
-        c = mix(vec3<f32>(0.33, 0.21, 0.10), c, fade);
+        // (The leaves themselves are drawn one by one up close: see
+        // `leaf_carpet`, called from composite.wgsl. Here, the floor under
+        // them: darker and damper in patches. It used to be orange flecks
+        // on a 5 cm grid, which read as a printed pattern.)
+        c *= 0.78 + 0.5 * (0.6 * vnoise(base, local, 120) + 0.4 * vnoise(base, local, 29));
+        return c * (1.0 + fine * 0.25 * fade + mid * 0.15);
     } else if (m == 14u || m == 15u) {
         // Foliage, blocked in like a painted tree: each clump is a warm
         // yellow-green where it faces the sky and a deep blue-green
@@ -456,19 +787,22 @@ fn bumped(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) -> vec3
     var g = vec3<f32>(0.0);
     // Rock gets creased relief (sharp ridges and cracks); everything else rounded.
     let creased = m == 3u || m == 4u || m == 12u;
+    // (Limestone's relief runs along its beds: wide and low.)
+    let stretch = select(vec3<f32>(1.0), vec3<f32>(3.0, 0.625, 3.0), m == 3u);
     // Two sizes of relief: fine grain and broader lumps.
     for (var o = 0; o < 2; o++) {
         let sc = scale << u32(o * 2);
-        let e = f32(sc) * 0.35;
+        let sc3 = vec3<i32>(vec3<f32>(f32(sc)) * stretch);
+        let e3 = vec3<f32>(sc3) * 0.35;
         var v = vec4<f32>(
-            vnoise(base, local, sc),
-            vnoise(base, local + vec3<f32>(e, 0.0, 0.0), sc),
-            vnoise(base, local + vec3<f32>(0.0, e, 0.0), sc),
-            vnoise(base, local + vec3<f32>(0.0, 0.0, e), sc));
+            vnoise3(base, local, sc3),
+            vnoise3(base, local + vec3<f32>(e3.x, 0.0, 0.0), sc3),
+            vnoise3(base, local + vec3<f32>(0.0, e3.y, 0.0), sc3),
+            vnoise3(base, local + vec3<f32>(0.0, 0.0, e3.z), sc3));
         if (creased) {
             v = vec4<f32>(1.0) - abs(v * 2.0 - 1.0);
         }
-        g += (v.yzw - vec3<f32>(v.x)) * (3.0 * k * select(1.0, 0.7, o == 1));
+        g += (v.yzw - vec3<f32>(v.x)) / stretch * (3.0 * k * select(1.0, 0.7, o == 1));
     }
     // Only the part of the slope that lies in the surface tilts the normal.
     return normalize(n - (g - n * dot(g, n)));
@@ -494,7 +828,12 @@ struct Recipe {
 fn recipe(m: u32, n: vec3<f32>) -> Recipe {
     var r = Recipe(0u, vec3<i32>(32), 0, 0.0, 0.0, 0.0, 0.0);
     switch m {
-        case 3u, 4u, 12u: { r = Recipe(1u, vec3<i32>(32), 224, 2.2, 0.76, 0.45, 0.5); }      // rock
+        // Limestone: the lumps and creases are read four times as wide as
+        // tall, so the relief runs along the beds (ledges and partings, not
+        // lumps in all directions), and it is a dull, chalky stone: no polish.
+        case 3u: { r = Recipe(1u, vec3<i32>(72, 18, 72), 224, 1.7, 0.55, 0.40, 0.08); }
+        case 4u: { r = Recipe(1u, vec3<i32>(32), 224, 2.2, 0.76, 0.45, 0.5); }               // deepslate: hard and a little polished
+        case 12u: { r = Recipe(1u, vec3<i32>(32), 224, 1.6, 0.60, 0.40, 0.1); }              // pebbles and boulders: weathered, dull
         case 2u: { r = Recipe(2u, vec3<i32>(28), 140, 1.5, 0.55, 0.30, 0.1); }               // soil
         case 20u: { r = Recipe(2u, vec3<i32>(36), 180, 1.3, 0.45, 0.35, 0.0); }              // leaf litter
         case 5u: { r = Recipe(2u, vec3<i32>(14), 126, 0.7, 0.22, 0.10, 0.2); }               // sand

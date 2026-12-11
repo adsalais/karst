@@ -9,7 +9,7 @@
 use crate::terrain::{self as t, Prim, Tile, CHUNK, PAD};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, IVec3, Vec2, Vec3};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Node flag: children are voxels (index into the material byte array).
 pub const LEAF_FLAG: u32 = 1 << 8;
@@ -957,6 +957,65 @@ fn simplify(net: &mut Net, quads: &[[u32; 4]], inside_out: &[bool]) -> (Vec<[u32
     (tris, tri_inside_out)
 }
 
+/// The masses of leaves need far fewer triangles than the grid gives them.
+/// A mass is only drawn from some way off (up close its leaves are drawn
+/// instead: see the fragment shader, `pattern >= smoothstep(2.5, 5.5, px_cm)`),
+/// where a 4 cm triangle is a pixel or two; and the holes and ragged edge
+/// that make it read as foliage are cut by a noise of the position, not by
+/// the mesh. Yet `simplify` leaves a mass nearly all its triangles, because
+/// it is round everywhere: they were a third of all the triangles of the
+/// two finest rings, 18 M of them around a wood.
+///
+/// So here its vertices are merged by blocks of `LEAF_FACET_CM`: all those of
+/// one block (and one material) become one, at their average. Triangles
+/// that lose a corner that way go, and so do doubles. The blocks are
+/// aligned on the world, so two chunks cut a mass alike; they do not join
+/// exactly at the border, which the holes in the foliage hide.
+const LEAF_FACET_CM: i32 = 24;
+fn coarsen(net: &mut Net, tris: &mut Vec<[u32; 3]>, inside_out: &mut Vec<bool>, s: i32) {
+    // Blocks of 6 cells (24 cm) in the finest ring, of 2 (32 cm) in the next; coarser rings are left alone.
+    let k = (LEAF_FACET_CM as f32 / s as f32).ceil();
+    if s > 16 || k < 2.0 {
+        return;
+    }
+    let Net { verts, positions, normals, .. } = net;
+    let mut block: HashMap<(i32, i32, i32, u16), (Vec3, Vec3, f32, u32)> = HashMap::new();
+    let key_of = |p: Vec3, mat: u16| {
+        let p = (p / k).floor().as_ivec3();
+        (p.x, p.y, p.z, mat)
+    };
+    for &v in tris.iter().flatten() {
+        let e = block.entry(key_of(positions[v as usize], verts[v as usize].mat)).or_insert((Vec3::ZERO, Vec3::ZERO, 0.0, u32::MAX));
+        // (A vertex counts once per triangle it is in: near enough to an average by area.)
+        e.0 += positions[v as usize];
+        e.1 += normals[v as usize];
+        e.2 += 1.0;
+    }
+    let mut seen: HashSet<[u32; 3]> = HashSet::new();
+    let mut keep = Vec::with_capacity(tris.len());
+    for tri in tris.iter_mut() {
+        for v in tri.iter_mut() {
+            let src = verts[*v as usize];
+            let e = block.get_mut(&key_of(positions[*v as usize], src.mat)).unwrap();
+            if e.3 == u32::MAX {
+                e.3 = verts.len() as u32;
+                let (c, n) = (e.0 / e.2, e.1.normalize_or(normals[*v as usize]));
+                verts.push(pack_x(c, n, src.mat as u8, src.mat & 0xff00, 0.0));
+                positions.push(c);
+                normals.push(n);
+            }
+            *v = e.3;
+        }
+        let mut sorted = *tri;
+        sorted.sort_unstable();
+        keep.push(tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] && seen.insert(sorted));
+    }
+    let mut it = keep.iter();
+    tris.retain(|_| *it.next().unwrap());
+    let mut it = keep.iter();
+    inside_out.retain(|_| *it.next().unwrap());
+}
+
 /// Step 4: skirts. Along the mesh's open border, add a strip reaching into
 /// the ground. It is hidden inside the terrain and covers the small gaps
 /// where a fine ring meets a coarser one.
@@ -991,7 +1050,7 @@ fn add_skirts(net: &mut Net, quads: &[[u32; 4]], tris: &mut Vec<[u32; 3]>) {
 /// Step 5: real grass blades and leaves, at the finest levels only: thin
 /// triangles scattered over grass and crown surfaces. Dig the ground away
 /// and its grass goes with it.
-fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_tris: usize, blades_wanted: u8) {
+fn scatter(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_tris: usize, blades_wanted: u8) {
     let Net { verts, positions, normals, .. } = net;
     let s = t::cell_size(l);
     if s <= 4 {
@@ -1056,7 +1115,12 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
                     // One thin triangle: two base corners, a leaning tip.
                     // Short turf, knee-high meadow or a tussock, by where it grows.
                     let wp = (p + world) * sf;
-                    let tall = t::grass_height(wp.x as i32, wp.z as i32, wp.y);
+                    // Toward bare soil or rock the grass thins out and shortens.
+                    let cover = cover_at(tile, p.x, p.z);
+                    if rf(20) > 0.06 + 0.94 * cover {
+                        continue;
+                    }
+                    let tall = t::grass_height(wp.x as i32, wp.z as i32, wp.y) * (0.25 + 0.75 * cover);
                     let height = (6.0 + rf(24) * 7.0) * tall / sf;
                     let tip = p + n * height + (side * (rf(4) - 0.5) + fwd * (rf(12) - 0.5)) * height * (0.7 / tall.sqrt());
                     let w = 0.42 * tall.sqrt() * thin.sqrt() / sf;
@@ -1296,6 +1360,24 @@ fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool], keep_bo
             if inside_out[ti] {
                 t.swap(1, 2);
             }
+            // A triangle is drawn as the material of its first corner. Where
+            // grass meets other ground, that is to be the other ground: its
+            // shading knows both sides and can draw the border inside the
+            // triangle (see "Soft, ragged borders" in composite.wgsl), while
+            // a grass triangle cannot tell what it borders on. Taken as they
+            // came, the border between turf and rock ran along triangle
+            // edges, in saw teeth, and so did the one between soil and rock. (Turning a triangle keeps its winding.)
+            // Likewise rock comes before soil, and soil before grass.
+            let rank = |v: u32| match verts[v as usize].mat as u8 {
+                t::GRASS => 0,
+                t::DIRT => 1,
+                t::STONE | t::DEEPSLATE => 3,
+                _ => 2,
+            };
+            if rank(t[0]) < 2 {
+                let k = (0..3).max_by_key(|&k| (rank(t[k]), 3 - k)).unwrap();
+                t.rotate_left(k);
+            }
             &mut idx
         } else {
             &mut both_sides
@@ -1366,6 +1448,31 @@ pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Ca
         }
     }
     mesh
+}
+
+/// Give every grass vertex how well the grass grows there (see
+/// `terrain::grass_cover`), in the vertex's spare number: the shader lets
+/// the soil show through by it, so grass gives way to bare ground over a
+/// band and not at a line.
+fn mark_cover(tile: &Tile, net: &mut Net) {
+    for v in net.verts.iter_mut() {
+        if v.mat as u8 == t::GRASS && v.mat >> 9 & 1 == 0 {
+            // (A vertex's place: 1/256 cells, 4 cells added.)
+            v.n[3] = (cover_at(tile, v.pos[0] as f32 / 256.0 - 4.0, v.pos[2] as f32 / 256.0 - 4.0) * 127.0).round() as i8;
+        }
+    }
+}
+
+/// How well the grass grows (0 to 1) at a place given in cells from the
+/// chunk's corner: the tile's number for the four columns around, blended
+/// (taken from the nearest one, the steps showed as squares in the turf).
+fn cover_at(tile: &Tile, x: f32, z: f32) -> f32 {
+    // (Column i of the padded tile is centred on cell i - 1 + 0.5.)
+    let (fx, fz) = ((x + 0.5).clamp(0.0, PAD as f32 - 1.001), (z + 0.5).clamp(0.0, PAD as f32 - 1.001));
+    let (ix, iz) = (fx as usize, fz as usize);
+    let (u, v) = (fx - ix as f32, fz - iz as f32);
+    let c = |dx: usize, dz: usize| tile.cover[ix + dx + (iz + dz) * PAD] as f32 / 255.0;
+    (c(0, 0) * (1.0 - u) + c(1, 0) * u) * (1.0 - v) + (c(0, 1) * (1.0 - u) + c(1, 1) * u) * v
 }
 
 /// Mark the ground that lies under broadleaf crowns: bits 14 and 15 of a
@@ -1449,15 +1556,19 @@ fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLat
         let mut k = keep.iter();
         inside_out.retain(|_| *k.next().unwrap());
     }
+    if leaves_only {
+        coarsen(&mut net, &mut tris, &mut inside_out, t::cell_size(l));
+    }
     let surface_tris = tris.len();
     timed(7, || {
         if !leaves_only {
             add_skirts(&mut net, &quads, &mut tris);
         }
-        scatter(l, cc, &mut net, &mut tris, surface_tris, blades_wanted);
+        scatter(l, cc, tile, &mut net, &mut tris, surface_tris, blades_wanted);
     });
     if !leaves_only {
         timed(8, || {
+            mark_cover(tile, &mut net);
             mark_canopy(l, cc, tile, &mut net, nv);
             twig_leaves(l, cc, card_ops, &mut net, &mut tris)
         });
