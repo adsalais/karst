@@ -94,6 +94,10 @@ fn vs(v: VIn) -> VOut {
     // Bare soil carries a little too (0.12): on a rock triangle that is what
     // tells soil from rock, and composite.wgsl counts grass from there up.
     o.grass = select(select(select(0.0, 0.12, mat == 2u), select(1.0, 0.25 + 0.75 * v.n.w, mat == 1u), mat == 1u || mat == 19u), 2.0 + f32(tip), mat == 10u);
+    // (Running water: how much of the ground round the vertex is under water. See `fs_water`.)
+    if (mat == 31u) {
+        o.grass = v.n.w;
+    }
     let cell_cm = i32(r.cell);
     o.tm = 0.0;
     // (On ground vertices bits 14 and 15 are not the kind of leaf: see `mark_canopy` in chunk.rs.)
@@ -525,12 +529,30 @@ fn fs_water(v: VOut) -> @location(0) vec4<f32> {
         let down = (v.n.z - 0.51) / 0.49;
         let q = vec3<f32>(v.wp.x / 8.0, (v.wp.y + params.prev_right.w * 300.0) / 64.0, v.wp.z / 8.0);
         let noise = 0.65 * fall_noise(q, vec3<i32>(255, 31, 255)) + 0.35 * fall_noise(q * 2.0 + 0.5, vec3<i32>(511, 63, 511));
-        let outer = step(0.25, v.n.y);
-        let cut = outer * (0.3 + 0.3 * v.n.y + (1.0 - v.n.x) * 0.3) + smoothstep(0.7, 1.0, down) * 0.9;
+        // (n.y holds two things: which sheet, 0 to 2, and how far the fall has come into
+        // view, 0 to 1. A fall that begins or ends thins in or out over half a second.)
+        let both = v.n.y * 3.0;
+        let sheet = floor(both + 0.02);
+        let in_view = clamp((both - sheet) / 0.9, 0.0, 1.0);
+        let outer = step(0.5, sheet);
+        let cut = outer * (0.3 + 0.15 * sheet) + (1.0 - v.n.x) * 0.42 + smoothstep(0.7, 1.0, down) * 0.9 + (1.0 - in_view) * 0.95;
         if (noise < cut) {
             discard;
         }
         return vec4<f32>(length(v.rel), 0.0, 0.0, v.n.z);
+    }
+    // Where running water ends. Its mesh is squares of 16 cm, one beyond the
+    // last cell that holds water; each vertex says how much of the ground
+    // round it is under water (0 to 1), and the water ends where that passes
+    // about four tenths (up to a cell beyond the last that holds any): earlier or later by noise fixed in the world, 4 cm and
+    // 16 cm across, so the line wanders by centimetres. (The squares' own
+    // outline was the shore: steps of 16 cm.)
+    if (v.n.z > -0.5) {
+        let q = vec3<f32>(v.wp.x, 0.0, v.wp.z);
+        let noise = 0.6 * fall_noise(q / 16.0, vec3<i32>(127, 0, 127)) + 0.4 * fall_noise(q / 4.0 + 0.5, vec3<i32>(511, 0, 511));
+        if (v.grass < 0.3 + 0.2 * noise) {
+            discard;
+        }
     }
     return vec4<f32>(length(v.rel), v.n.xy * 508.0, v.n.z);
 }
