@@ -77,8 +77,6 @@ pub struct Params {
     pub sky: [[f32; 4]; 5],
     /// The pictures of the rivers (water.rs): for each, its corner from the camera
     /// (x, z; cm), a texel's size (cm) and how many texels it has to a side.
-    /// The mist at the feet of waterfalls (flow.rs): each a ball, its middle from the camera (cm) and its radius (cm; 0: none).
-    pub mist: [[f32; 4]; 8],
     pub rings: [RingU; MAX_RINGS],
 }
 

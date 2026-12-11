@@ -677,8 +677,6 @@ impl Sim {
             }
         }
         let mut edged: std::collections::HashSet<u64> = Default::default();
-        // Where falls of 3 cells and more land, gathered by squares of 8 cells: for each the sum of the places (weighted) and of the weights (the falls' heights).
-        let mut landings: HashMap<IVec3, (Vec3, f32)> = HashMap::new();
         for (cc, tops) in by_chunk {
             // (Counted from the chunk one below and before: a fall hangs down out of its
             // own, and a vertex cannot say a place more than 4 cells before its chunk's corner.)
@@ -738,12 +736,6 @@ impl Sim {
                         _ => (sq[1], sq[2]),
                     };
                     let face = DIRS[n].as_vec3();
-                    let high = (a.0.y + b.0.y) / 2.0 - own.0;
-                    if high >= 3.0 {
-                        let at = ((a.0 + b.0) / 2.0).with_y(own.0) + face * (1.0 + own.1);
-                        let l = landings.entry((at / 8.0).floor().as_ivec3()).or_default();
-                        *l = (l.0 + at * high, l.1 + high);
-                    }
                     // What a fall does at an end of its lip belongs to that corner of the grid,
                     // not to the cell: every fall that touches the corner (the next cell's along
                     // the lip, or this cell's other side where the lip turns) goes the same way
@@ -785,7 +777,7 @@ impl Sim {
                             None => Vec3::new(p.0.x, foot.min(p.0.y) - 1.0, p.0.z) + outward * (far + out),
                         };
                         let down = ((p.0.y - place.y) / (p.0.y - foot).max(0.5)).clamp(0.0, 1.0);
-                        let edge = if joined { 1.0 } else { 0.0 };
+                        let edge = if joined || shell == 0.0 { 1.0 } else { 0.0 };
                         (place + outward * (shell * 0.75 * k.min(2) as f32 / 2.0), Vec3::new(edge, shell, 0.51 + 0.49 * down))
                     };
                     for shell in [0.0, 0.5, 1.0] {
@@ -813,15 +805,6 @@ impl Sim {
                 out.draws.push((first as u32, (out.idx.len() - first) as u32, base as i32, inst));
             }
         }
-        // The mist: a ball of it over each landing, wider the more water falls there and the further.
-        *MIST.lock().unwrap() = landings
-            .into_values()
-            .map(|(sum, w)| {
-                let r = (30.0 + 9.0 * w.sqrt()).min(260.0);
-                let at = sum / w * S as f32 + Vec3::Y * r * 0.3;
-                [at.x, at.y, at.z, r]
-            })
-            .collect();
         self.cells = cells;
         self.mesh_ms = began.elapsed().as_secs_f32() * 1000.0;
         out
@@ -839,20 +822,6 @@ struct Shared {
 }
 static SHARED: Mutex<Shared> = Mutex::new(Shared { cam: None, edits: Vec::new(), reset: false, mesh: None, started: false });
 /// Ticks to do at once, without waiting for the clock (`run`).
-/// The mist at the feet of the falls (see `mesh`): where (cm, in the world) and how wide (cm).
-static MIST: Mutex<Vec<[f32; 4]>> = Mutex::new(Vec::new());
-
-/// The same from the camera, for the shader: the eight nearest (radius 0: none).
-pub fn mist(cam: DVec3) -> [[f32; 4]; 8] {
-    let mut all: Vec<[f32; 4]> = MIST.lock().unwrap().iter().map(|m| [(m[0] as f64 - cam.x) as f32, (m[1] as f64 - cam.y) as f32, (m[2] as f64 - cam.z) as f32, m[3]]).collect();
-    all.sort_by(|a, b| Vec3::from_slice(a).length_squared().total_cmp(&Vec3::from_slice(b).length_squared()));
-    let mut out = [[0.0; 4]; 8];
-    for (o, m) in out.iter_mut().zip(all) {
-        *o = m;
-    }
-    out
-}
-
 static AHEAD: AtomicUsize = AtomicUsize::new(0);
 
 /// Tells the water where the camera is; the first call starts it.

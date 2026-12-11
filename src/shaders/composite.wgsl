@@ -621,12 +621,9 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         // ---- A river: its ripples run with the water, and it foams where it is fast for its depth.
         var white = 0.0;
         var relief = 1.0;
-        var veil = 0.0;
         if (flow.x > 0.5) {
-            // (The sheet of a fall says something else where the surface says its velocity: see `fs_water`.)
-            let sheet = flow.w > 0.5;
-            let vel = select(flow.yz, vec2<f32>(0.0), sheet);
-            let speed = length(vel);
+            let speed = length(flow.yz);
+            let down = flow.yz / max(speed, 1.0);
             // Anything carried along by the flow is drawn twice, each copy
             // carried for `STREAM_BEAT` seconds and then put back, half a
             // beat apart, and the two are cross-faded: so it moves with the
@@ -635,8 +632,8 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             let share = 1.0 - abs(2.0 * beat - 1.0);
             let cell = params.rings[0].cell;
             let at = params.rings[0].cam + rd * (tw / cell);
-            let c0 = vel * ((beat.x - 0.5) * STREAM_BEAT) / cell;
-            let c1 = vel * ((beat.y - 0.5) * STREAM_BEAT) / cell;
+            let c0 = flow.yz * ((beat.x - 0.5) * STREAM_BEAT) / cell;
+            let c1 = flow.yz * ((beat.y - 0.5) * STREAM_BEAT) / cell;
             let n0 = water_normal(at - vec3<f32>(c0.x, 0.0, c0.y), tw);
             let n1 = water_normal(at - vec3<f32>(c1.x, 0.0, c1.y), tw);
             // (Rougher the faster it runs.)
@@ -678,7 +675,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let pf = vec3<f32>((w.x + lee.x) / 62.0, (high + lee.y + now * 300.0) / 230.0, (w.y + lee.z) / 62.0);
                 var run = 0.0;
                 for (var j = 0; j < 2; j++) {
-                    let q = w + lee.xz - vel * ((beat[j] - 0.5) * STREAM_BEAT);
+                    let q = w + lee.xz - flow.yz * ((beat[j] - 0.5) * STREAM_BEAT);
                     run += froth(vec3<f32>(q.x / 75.0, now * 0.12 + f32(j) * 0.5, q.y / 75.0)) * share[j];
                 }
                 let f = mix(run, froth(pf), falling);
@@ -686,22 +683,6 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             relief = clamp(0.82 + (streaks - sunward) * 1.6, 0.5, 1.15) * (0.8 + 0.25 * streaks);
             white = smoothstep(1.0 - amount, 1.25 - 0.6 * amount, streaks) * min(amount * 3.0, 1.0);
-            if (sheet) {
-                // A fall is a veil: fine strands, far longer than wide, that
-                // fall faster the further down; thick and white in its
-                // middle, thin where it has a free side (the rock shows
-                // through, between strands) and where it breaks up at its
-                // foot. Smooth and glassy for a hand's breadth under the lip.
-                let fallen = (flow.w - 0.51) / 0.49;
-                let slide = now * (240.0 + 160.0 * fallen);
-                let wide = textureSampleLevel(cloud_tex, detail_samp, vec3<f32>(w.x / 46.0, (high + slide) / 1400.0, w.y / 46.0), 0.0);
-                let fine = textureSampleLevel(cloud_tex, detail_samp, vec3<f32>(w.x / 15.0, (high + slide * 1.2) / 520.0, w.y / 15.0) + vec3<f32>(0.37), 0.0);
-                let strands = 0.6 * (1.0 - wide.g) + 0.4 * (1.0 - fine.b);   // about 0.2 to 0.9
-                let body = mix(0.42, 1.0, flow.y) * (1.0 - 0.3 * flow.z) * (1.0 - 0.75 * smoothstep(0.7, 1.0, fallen));
-                white = clamp((strands - 0.62 + 0.75 * body) * 2.4, 0.0, 1.0) * mix(0.75, 1.0, smoothstep(0.0, 0.12, fallen));
-                relief = 0.8 + 0.28 * smoothstep(0.3, 0.8, strands);
-                veil = 1.0;
-            }
         }
         let fres = 0.02 + 0.98 * pow(1.0 - max(dot(-rd, nw), 0.0), 5.0);
         // Ripples bend the mirror image. A wavelet tilted toward you shows
@@ -726,10 +707,6 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ambient = mix(sky_up, vec3<f32>(dot(sky_up, vec3<f32>(0.3, 0.5, 0.2))), 0.55) * 1.25;
             let foam = (sun_c * sun_seen * (0.2 + 0.8 * max(sun.y, 0.0)) + ambient) * 0.85;
             surface = mix(surface, foam * relief, white);
-            // (Between the strands of a fall: what is behind it, a little whitened. Not a mirror.)
-            if (veil > 0.5) {
-                surface = mix(mix(bed, foam, 0.12), foam * relief, white);
-            }
         }
         surface = mix(bed, surface, shore);
         // (Running water does not freeze over.)
@@ -769,31 +746,6 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         c = fogged(surface, rd, tw);
     } else if (g1.w > 0.0) {
         c = fogged(c, rd, g1.w);
-    }
-    // Mist where a fall lands. Each landing has a ball of it (flow.rs),
-    // thickest in the middle: how much of it a ray passes through before it
-    // meets the ground has a closed form. It billows: the clouds' noise,
-    // rising through it and changing, makes it thicker here and thinner there.
-    if (params.mode == 0u) {
-        var through_mist = 0.0;
-        let until = select(1e6, g1.w, g1.w > 0.0);
-        for (var k = 0; k < 8; k++) {
-            let ball = params.mist[k];
-            if (ball.w <= 0.0) { break; }
-            let along = dot(ball.xyz, rd);
-            let off2 = dot(ball.xyz, ball.xyz) - along * along;
-            let r = ball.w * 0.6;
-            // (tanh for the error function: near enough.)
-            let part = 0.5 * (tanh(1.2 * (min(until, 1e5) - along) / r) + tanh(1.2 * along / r));
-            let now = params.prev_right.w;
-            let p = vec3<f32>(cam_xz().x, cam_alt(), cam_xz().y) + rd * clamp(along, 0.0, until);
-            let puff = froth(vec3<f32>(p.x / 260.0 + now * 0.02, (p.y - now * 30.0) / 260.0, p.z / 260.0 - now * 0.015));
-            through_mist += exp(-off2 / (r * r)) * max(part, 0.0) * (0.35 + 1.3 * smoothstep(0.3, 0.85, puff)) * min(ball.w / 110.0, 1.3);
-        }
-        if (through_mist > 0.0) {
-            let mist = sun_c * max(sun.y, 0.0) * 0.45 + sky_up * 0.9;
-            c = mix(c, mist, (1.0 - exp(-through_mist * 1.1)) * 0.85);
-        }
     }
     // The clouds, over the sky and over whatever stands in or behind them
     // (as far as that thing, so a peak in the cloud fades into it and is

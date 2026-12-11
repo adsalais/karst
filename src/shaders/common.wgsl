@@ -50,7 +50,6 @@ struct Params {
     sky2: vec4<f32>,       // its pole; w = which shower (0 or 1)
     sky3: vec4<f32>,       // toward the moon; w = its size (about 1)
     sky4: vec4<f32>,       // toward the sun as the sky has it (it lights the moon)
-    mist: array<vec4<f32>, 8>,   // mist at the feet of waterfalls: each ball's middle from the camera (cm) and radius (cm; 0: none)
     rings: array<Ring, 8>,
 };
 
