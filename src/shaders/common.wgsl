@@ -35,6 +35,15 @@ struct Params {
     misc: vec4<f32>,       // x = feature switches (bits), y = 1 when the light is the moon, z = sine of the sun's height, w = lighting scale (1 or 2)
     lamp: vec4<f32>,       // lamp position relative to the camera (cm); w = brightness
     season: vec4<f32>,     // x = month (0 to 12, 0 = the start of January), y = the sun's strength, z = how wintry its course is, w = hour of the day (-1: sun placed by hand)
+    // The weather (weather.rs works these out; the names used below are in `wx_*`).
+    wx0: vec4<f32>,        // share of the sky under low cloud, rain or snow (0 to 1), fog, mist over low ground
+    wx1: vec4<f32>,        // temperature at the lake (C), how wet the ground is, how far the lake is frozen, lightning's brightness now
+    wx2: vec4<f32>,        // the clouds' drift (x, z; cm), their base above the lake, the layer's depth (cm)
+    wx3: vec4<f32>,        // their kind (0 layer, 0.5 heaps, 1 towers), density, the high cirrus, mean share of sunlight let through
+    wx4: vec4<f32>,        // lightning's foot from the camera (x, z in x and z; cm), storminess in y, its seed in w (-1: none)
+    wx5: vec4<f32>,        // rain's slant (x, z per cm of fall), sun rays in the haze, lightning held a few frames
+    wx6: vec4<f32>,        // the weather number itself (0 clear to 1 storm), which word names it (see WEATHER_WORDS in blit.wgsl), how much of a blizzard it is where the camera stands
+    snow: array<vec4<f32>, 4>,   // snow lying (cm) at 16 heights above the lake, 30 m apart
     rings: array<Ring, 8>,
 };
 
@@ -51,6 +60,19 @@ fn image_base(which: u32) -> u32 {
         return 2u * n;
     }
     return 3u * n + 55u + 2u * bloom_px;
+}
+
+// The weather's two numbers that depend on height (cm above the lake).
+// Temperature (C) at a height above the lake.
+fn temp_at(alt: f32) -> f32 {
+    return params.wx1.x - 0.0006 * alt;
+}
+
+// Snow lying at a height above the lake, cm.
+fn snow_depth(alt: f32) -> f32 {
+    let f = clamp(alt / 3000.0, 0.0, 14.999);
+    let i = u32(f);
+    return mix(params.snow[i / 4u][i % 4u], params.snow[(i + 1u) / 4u][(i + 1u) % 4u], f - f32(i));
 }
 
 const F_TAA: u32 = 64u; // feature switch: temporal anti-aliasing

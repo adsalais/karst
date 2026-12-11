@@ -62,6 +62,16 @@ pub struct Params {
     pub lamp: [f32; 4],
     /// x = month (0 to 12, 0 = the start of January), y = the sun's strength, z = how wintry its course is (0 to 1), w = hour of the day (-1 = sun placed by hand).
     pub season: [f32; 4],
+    /// The weather (see weather.rs), six rows:
+    /// 0: share of the sky under low cloud, rain or snow (0 to 1), fog, mist over low ground;
+    /// 1: temperature at the lake (C), how wet the ground is, how far the lake is frozen, lightning's brightness now;
+    /// 2: how far the clouds have drifted (x, z, cm), their base above the lake and the layer's depth (cm);
+    /// 3: their kind (0 layer, 0.5 heaps, 1 storm towers), their density, the high cirrus, the mean share of sunlight they let through;
+    /// 4: the lightning's foot relative to the camera (x, -, z; cm) with storminess in y, and its seed (-1: none) in w;
+    /// 5: how far rain is blown sideways per cm of fall (x, z), strength of sun rays in the haze, lightning held a few frames.
+    pub wx: [[f32; 4]; 7],
+    /// Snow lying, cm, at 16 heights above the lake, 30 m apart.
+    pub snow: [[f32; 4]; 4],
     pub rings: [RingU; MAX_RINGS],
 }
 
@@ -101,6 +111,8 @@ pub struct Draw {
 
 /// The on-screen readout: 8 lines of 20 characters, stored after the image.
 pub const OVERLAY_CHARS: usize = 220;
+/// The squares drawn for falling rain and snow: 2 kinds x 3 grids x 16^3 cells x 2 to a cell (see `vs_fall` in blit.wgsl).
+const FALL_INSTANCES: u32 = 2 * 3 * 16 * 16 * 16 * 2;
 
 const GPOS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const GNRM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -136,6 +148,8 @@ pub struct Renderer {
     compute_bgl: wgpu::BindGroupLayout,
     /// The repeating 3D texture of fine rock detail, and how it is sampled.
     detail: ([wgpu::TextureView; 3], wgpu::Sampler),
+    /// The repeating 3D noise the clouds are carved from (see clouds.rs).
+    cloud_noise: wgpu::TextureView,
     /// Two bind groups: the history buffers swap roles every frame.
     compute_bg: [wgpu::BindGroup; 2],
     parity: std::cell::Cell<usize>,
@@ -146,6 +160,10 @@ pub struct Renderer {
     mats_buf: wgpu::Buffer,
     grid_buf: wgpu::Buffer,
     accum_buf: wgpu::Buffer,
+    /// Where no rain falls (shelter.rs), for the display pass.
+    shelter_buf: wgpu::Buffer,
+    /// Is anything falling (and the world on show)? Then the display pass draws it.
+    fall_on: bool,
     verts_buf: wgpu::Buffer,
     idx_buf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
@@ -179,6 +197,7 @@ struct Offscreen {
     tex: wgpu::Texture,
     view: wgpu::TextureView,
     pipeline: wgpu::RenderPipeline,
+    fall: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     bg: wgpu::BindGroup,
 }
@@ -187,6 +206,7 @@ struct SurfaceState {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    fall: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     bg: wgpu::BindGroup,
     gamma_correct: bool,
@@ -203,6 +223,24 @@ fn storage_entry(binding: u32, vis: wgpu::ShaderStages, read_only: bool) -> wgpu
         },
         count: None,
     }
+}
+
+/// Compile a shader. If it does not compile, say where and why (wgpu's own
+/// message says neither) and stop.
+fn shader_module(device: &wgpu::Device, label: &str, source: String) -> wgpu::ShaderModule {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.as_str().into()) });
+    if pollster::block_on(scope.pop()).is_some() {
+        for m in pollster::block_on(module.get_compilation_info()).messages {
+            let line = m.location.map_or(0, |l| l.line_number as usize);
+            eprintln!("shader '{label}', line {line}: {}", m.message);
+            for (i, text) in source.lines().enumerate().skip(line.saturating_sub(3)).take(5) {
+                eprintln!("{:5} | {text}", i + 1);
+            }
+        }
+        panic!("the '{label}' shader does not compile");
+    }
+    module
 }
 
 fn uniform_entry(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
@@ -323,12 +361,20 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // The clouds' noise (see clouds.rs).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: cs,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
-        let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lighting"),
-            source: wgpu::ShaderSource::Wgsl(shader(LIGHTING_PARTS).into()),
-        });
+        let trace_module = shader_module(&device, "lighting", shader(LIGHTING_PARTS));
         let compute_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("trace layout"),
             bind_group_layouts: &[Some(&compute_bgl)],
@@ -357,6 +403,8 @@ impl Renderer {
         let mats_buf = buffer("mats", (32u64 << 20).min(max_pool_bytes), POOL_USAGE);
         let grid_buf = buffer("grid", grid_words as u64 * 4, wgpu::BufferUsages::STORAGE | dst);
         let accum_buf = Self::make_accum(&device, width, height);
+        let shelter_buf = buffer("shelter", (crate::shelter::N * crate::shelter::N) as u64 * 8, wgpu::BufferUsages::STORAGE | dst);
+        queue.write_buffer(&shelter_buf, 0, bytemuck::cast_slice(&[vec![-1.0e9f32; (crate::shelter::N * crate::shelter::N) as usize], vec![0.0; (crate::shelter::N * crate::shelter::N) as usize]].concat()));
         let verts_buf = buffer("mesh vertices", (32u64 << 20).min(max_mesh_bytes), VERT_USAGE);
         let idx_buf = buffer("mesh indices", (16u64 << 20).min(max_mesh_bytes), IDX_USAGE);
         let inst_buf = buffer("chunk instances", slots as u64 * 16, wgpu::BufferUsages::VERTEX | dst);
@@ -369,8 +417,9 @@ impl Renderer {
         let hist = [Self::make_hist(&device, width, height), Self::make_hist(&device, width, height)];
         let pixel_queue = Self::make_queue(&device, width, height);
         let detail = Self::make_detail(&device, &queue);
+        let cloud_noise = Self::make_cloud_noise(&device, &queue);
         let compute_bg = Self::make_compute_bgs(
-            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &accum_buf, &gbuffer, &hist, &pixel_queue, &detail,
+            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &accum_buf, &gbuffer, &hist, &pixel_queue, &detail, &cloud_noise,
         );
 
         // Mesh -> G-buffer pipeline.
@@ -378,10 +427,7 @@ impl Renderer {
             label: Some("mesh bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT)],
         });
-        let mesh_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mesh"),
-            source: wgpu::ShaderSource::Wgsl(shader(&[include_str!("shaders/mesh.wgsl")]).into()),
-        });
+        let mesh_module = shader_module(&device, "mesh", shader(&[include_str!("shaders/mesh.wgsl")]));
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh layout"),
             bind_group_layouts: &[Some(&mesh_bgl)],
@@ -446,9 +492,9 @@ impl Renderer {
                 color_space: wgpu::SurfaceColorSpace::Auto,
             };
             surface.configure(&device, &config);
-            let (pipeline, bgl) = Self::make_blit(&device, format);
-            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf);
-            SurfaceState { surface, config, pipeline, bgl, bg, gamma_correct: format.remove_srgb_suffix() == format }
+            let (pipeline, fall, bgl) = Self::make_blit(&device, format);
+            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf, &gbuffer, &shelter_buf);
+            SurfaceState { surface, config, pipeline, fall, bgl, bg, gamma_correct: format.remove_srgb_suffix() == format }
         });
 
         let timer = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTimer {
@@ -474,9 +520,9 @@ impl Renderer {
                 texture_binding_view_dimension: None,
             });
             let view = tex.create_view(&Default::default());
-            let (pipeline, bgl) = Self::make_blit(&device, format);
-            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf);
-            Offscreen { tex, view, pipeline, bgl, bg }
+            let (pipeline, fall, bgl) = Self::make_blit(&device, format);
+            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf, &gbuffer, &shelter_buf);
+            Offscreen { tex, view, pipeline, fall, bgl, bg }
         });
 
         Renderer {
@@ -485,6 +531,7 @@ impl Renderer {
             compute_pipelines,
             compute_bgl,
             detail,
+            cloud_noise,
             compute_bg,
             parity: std::cell::Cell::new(0),
             hist,
@@ -494,6 +541,8 @@ impl Renderer {
             mats_buf,
             grid_buf,
             accum_buf,
+            shelter_buf,
+            fall_on: false,
             verts_buf,
             idx_buf,
             inst_buf,
@@ -519,7 +568,7 @@ impl Renderer {
     fn make_hist(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("history"),
-            size: (w as u64 * h as u64 * 80).max(80),
+            size: (w as u64 * h as u64 * 96).max(96), // HS (6) vec4 a pixel
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         })
@@ -611,6 +660,29 @@ impl Renderer {
         (views, sampler)
     }
 
+    fn make_cloud_noise(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+        let n = crate::clouds::SIZE as u32;
+        let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("cloud noise"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &crate::clouds::noise(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 4), rows_per_image: Some(n) },
+            size,
+        );
+        tex.create_view(&Default::default())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_compute_bgs(
         device: &wgpu::Device,
@@ -624,6 +696,7 @@ impl Renderer {
         hist: &[wgpu::Buffer; 2],
         queue: &[wgpu::Buffer; 2],
         detail: &([wgpu::TextureView; 3], wgpu::Sampler),
+        cloud_noise: &wgpu::TextureView,
     ) -> [wgpu::BindGroup; 2] {
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
@@ -648,6 +721,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&detail.0[1]) },
                     wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&detail.0[2]) },
                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&detail.1) },
+                    wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(cloud_noise) },
                 ],
             })
         };
@@ -655,16 +729,14 @@ impl Renderer {
     }
 
     /// The display pass (tonemap, FXAA, bloom) for a given target format.
-    fn make_blit(device: &wgpu::Device, format: wgpu::TextureFormat) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+    fn make_blit(device: &wgpu::Device, format: wgpu::TextureFormat) -> (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::BindGroupLayout) {
         let fs = wgpu::ShaderStages::FRAGMENT;
+        let both = fs | wgpu::ShaderStages::VERTEX; // the falling rain and snow are placed by the vertex shader
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit bgl"),
-            entries: &[uniform_entry(0, fs), storage_entry(1, fs, true)],
+            entries: &[uniform_entry(0, both), storage_entry(1, fs, true), wgpu::BindGroupLayoutEntry { visibility: fs, ..texture_entry(2) }, storage_entry(3, both, true)],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("display"),
-            source: wgpu::ShaderSource::Wgsl(shader(&[include_str!("shaders/blit.wgsl")]).into()),
-        });
+        let module = shader_module(&device, "display", shader(&[include_str!("shaders/blit.wgsl")]));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blit layout"),
             bind_group_layouts: &[Some(&bgl)],
@@ -691,7 +763,24 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        (pipeline, bgl)
+        // Rain and snow: squares blended over the finished picture (`vs_fall` in blit.wgsl).
+        let fall = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("falling"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_fall"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_fall"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        (pipeline, fall, bgl)
     }
 
     fn make_blit_bg(
@@ -699,6 +788,8 @@ impl Renderer {
         bgl: &wgpu::BindGroupLayout,
         params: &wgpu::Buffer,
         accum: &wgpu::Buffer,
+        g: &GBuffer,
+        shelter: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit bg"),
@@ -706,6 +797,9 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: accum.as_entire_binding() },
+                // (How far away each pixel's surface is: rain and snow fall in front of it or behind.)
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&g.pos) },
+                wgpu::BindGroupEntry { binding: 3, resource: shelter.as_entire_binding() },
             ],
         })
     }
@@ -723,12 +817,13 @@ impl Renderer {
             &self.hist,
             &self.pixel_queue,
             &self.detail,
+            &self.cloud_noise,
         );
         if let Some(s) = &mut self.surface {
-            s.bg = Self::make_blit_bg(&self.device, &s.bgl, &self.params_buf, &self.accum_buf);
+            s.bg = Self::make_blit_bg(&self.device, &s.bgl, &self.params_buf, &self.accum_buf, &self.gbuffer, &self.shelter_buf);
         }
         if let Some(o) = &mut self.offscreen {
-            o.bg = Self::make_blit_bg(&self.device, &o.bgl, &self.params_buf, &self.accum_buf);
+            o.bg = Self::make_blit_bg(&self.device, &o.bgl, &self.params_buf, &self.accum_buf, &self.gbuffer, &self.shelter_buf);
         }
     }
 
@@ -750,6 +845,10 @@ impl Renderer {
     }
     pub fn write_grid(&self, first_word: usize, words: &[u32]) {
         self.queue.write_buffer(&self.grid_buf, first_word as u64 * 4, bytemuck::cast_slice(words));
+    }
+    /// The shelter map: per column, the height below which no rain or snow is drawn.
+    pub fn write_shelter(&self, top: &[f32]) {
+        self.queue.write_buffer(&self.shelter_buf, 0, bytemuck::cast_slice(top));
     }
     /// Set the readout text (upper-case letters, digits, ". : / -"), one string
     /// per line; `None` hides it.
@@ -981,6 +1080,7 @@ impl Renderer {
 
     /// Trace one sample per pixel and present it.
     pub fn render(&mut self, params: &Params, draws: &[Draw]) {
+        self.fall_on = params.wx[0][1] > 0.0 && params.mode == 0 && params.gamma_correct & 4 == 0;
         // Collect the previous frame's pass timings, if they have arrived.
         self.collect_timings();
         let Some(s) = &self.surface else { return };
@@ -1016,6 +1116,10 @@ impl Renderer {
             pass.set_pipeline(&s.pipeline);
             pass.set_bind_group(0, &s.bg, &[]);
             pass.draw(0..3, 0..1);
+            if self.fall_on {
+                pass.set_pipeline(&s.fall);
+                pass.draw(0..6, 0..FALL_INSTANCES);
+            }
         }
         self.submit_timed(enc, 0..12);
         self.queue.present(frame);
@@ -1029,6 +1133,7 @@ impl Renderer {
 
     /// Headless: trace without presenting.
     pub fn trace_only(&mut self, params: &Params, draws: &[Draw]) {
+        self.fall_on = params.wx[0][1] > 0.0 && params.mode == 0 && params.gamma_correct & 4 == 0;
         self.collect_timings();
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.encode_frame(&mut enc, params, draws);
@@ -1074,6 +1179,46 @@ impl Renderer {
         }
     }
 
+    /// Headless: how long the display pass takes, in ms, by the clock on the
+    /// wall over `n` runs (pictures run it once, at the end, so the pass
+    /// timers have nothing for it).
+    pub fn time_display(&self, n: u32) -> f64 {
+        let o = self.offscreen.as_ref().expect("time_display is for headless mode");
+        let run = |count: u32| {
+            for _ in 0..count {
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("display, timed"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &o.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&o.pipeline);
+                    pass.set_bind_group(0, &o.bg, &[]);
+                    pass.draw(0..3, 0..1);
+                    if self.fall_on {
+                        pass.set_pipeline(&o.fall);
+                        pass.draw(0..6, 0..FALL_INSTANCES);
+                    }
+                }
+                self.queue.submit([enc.finish()]);
+            }
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        };
+        run(4);
+        let start = std::time::Instant::now();
+        run(n);
+        start.elapsed().as_secs_f64() * 1000.0 / n as f64
+    }
+
     /// Headless: run the display pass into a texture and read it back as sRGB8
     /// pixels. This is exactly what the window would show.
     pub fn read_image(&self) -> Vec<u8> {
@@ -1104,6 +1249,10 @@ impl Renderer {
             pass.set_pipeline(&o.pipeline);
             pass.set_bind_group(0, &o.bg, &[]);
             pass.draw(0..3, 0..1);
+            if self.fall_on {
+                pass.set_pipeline(&o.fall);
+                pass.draw(0..6, 0..FALL_INSTANCES);
+            }
         }
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: &o.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },

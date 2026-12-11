@@ -19,11 +19,10 @@ const TAA_RANGE: f32 = 1.25; // history is kept within this many standard deviat
 // How rough each material is: 1 = chalky, 0 = mirror.
 fn roughness(m: u32) -> f32 {
     switch m {
-        case 3u: { return 0.62; }            // stone
+        case 3u: { return 0.86; }            // limestone: chalky (at 0.62 it shone like wet stone)
         case 4u: { return 0.50; }            // deepslate
         case 6u: { return 0.45; }            // snow
-        case 7u: { return 0.15; }            // crystal
-        case 12u: { return 0.55; }           // pebble
+        case 12u: { return 0.8; }            // pebble (at 0.55 the stones in bare soil flashed white in the sun)
         case 14u, 10u: { return 0.62; }      // leaves: slightly waxy
         case 15u: { return 0.66; }           // needles
         case 16u, 9u: { return 0.70; }       // masonry
@@ -69,13 +68,17 @@ fn geo_pos(px: vec2<u32>) -> vec4<f32> {
 // only those on the same surface, so light doesn't leak across edges.
 // Also leaves the lamp's visibility there in `lamp_seen`.
 var<private> lamp_seen: f32;
+// And how much of the rain and snow gets there (traced: J_OPEN in light_pass.wgsl).
+var<private> open_seen: f32;
 
 fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32) -> vec4<f32> {
     let n_px = params.width * params.height;
     let s = light_scale();
     lamp_seen = 0.0;
+    open_seen = 1.0;
     if (s == 1u) {
         lamp_seen = hist_cur[(px.y * params.width + px.x) * HS + 4u].w;
+        open_seen = hist_cur[(px.y * params.width + px.x) * HS + 5u].x;
         return work[n_px + px.y * params.width + px.x];
     }
     let ld = light_dims();
@@ -89,6 +92,8 @@ fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32)
     var wa = 0.0;
     var lamp_sum = 0.0;
     var lamp_any = 0.0;
+    var open_sum = 0.0;
+    var open_any = 0.0;
     for (var k = 0u; k < 4u; k++) {
         let o = vec2<u32>(k & 1u, k >> 1u);
         let q = vec2<u32>(clamp(vec2<i32>(b) + vec2<i32>(o), vec2<i32>(0), vec2<i32>(ld) - 1));
@@ -100,20 +105,25 @@ fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32)
         let bw = select(1.0 - f.x, f.x, o.x == 1u) * select(1.0 - f.y, f.y, o.y == 1u) + 0.01;
         let v = work[n_px + j];
         let lv = hist_cur[j * HS + 4u].w;
+        let ov = hist_cur[j * HS + 5u].x;
+        open_any += ov * bw;
         any += v * bw;
         lamp_any += lv * bw;
         wa += bw;
         let w = bw * pow(max(dot(n, hist_cur[j * HS + 2u].xyz), 0.0), 8.0) * exp(-abs(dot(n, t1.xyz - pos)) / (0.01 * dist + 2.0 + slack));
         sum += v * w;
         lamp_sum += lv * w;
+        open_sum += ov * w;
         ws += w;
     }
     if (ws > 1e-4) {
         lamp_seen = lamp_sum / ws;
+        open_seen = open_sum / ws;
         return sum / ws;
     }
     if (wa > 0.0) {
         lamp_seen = lamp_any / wa;
+        open_seen = open_any / wa;
         return any / wa;
     }
     // None of the four saw a surface: this pixel is a leaf or a twig against
@@ -128,11 +138,13 @@ fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32)
             let w = 1.0 / (1.0 + dot(vec2<f32>(o) - f, vec2<f32>(o) - f));
             any += work[n_px + j] * w;
             lamp_any += hist_cur[j * HS + 4u].w * w;
+            open_any += hist_cur[j * HS + 5u].x * w;
             wa += w;
         }
     }
     if (wa > 0.0) {
         lamp_seen = lamp_any / wa;
+        open_seen = open_any / wa;
         return any / wa;
     }
     // Still nothing: lit as open ground under the sky would be.
@@ -245,7 +257,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     var rd = pixel_dir(gid.xy, vec2<f32>(0.5));
     var c: vec3<f32>;
     if (g1.w <= 0.0) {
-        c = sky(rd, true);
+        c = hazed(sky(rd, true), rd, 1.0e9);
     } else {
         rd = g1.xyz / g1.w;
         let n = g2.xyz;
@@ -256,6 +268,9 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pos = r.cam + g1.xyz / r.cell;
         var alb: vec3<f32>;
         var ns = n;
+        // The material whose relief and sheen the pixel shows: at a border
+        // between two grounds, the one that wins there (see below).
+        var dmat = mat;
         var grassy = select(0.0, 1.0, mat == 1u);
         let foliage = mat == 14u || mat == 15u;
         if (params.mode == 1u) {
@@ -321,7 +336,25 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Soft, ragged borders between grass and other ground: the
                 // per-vertex grass weight blends across triangles, and noise
                 // breaks up the edge.
-                var w = smoothstep(0.30, 0.70, min(gw, 1.0) + (vnoise(wbase, wlocal, 16) - 0.5) * 0.7);
+                // The weight also falls off over a wide band toward bare
+                // soil (the mesher's doing); there the grass breaks up into
+                // tongues and patches with soil between, larger ones the
+                // nearer the soil.
+                // The border itself is crisp, as the textures on both sides
+                // are: a narrow step, its line broken up down to the size of
+                // a tuft (noise of 5 and 2 cm). With a wide, smooth step the
+                // two grounds faded into each other over a hand's width and
+                // the border looked out of focus beside them. From further
+                // away the fine noise goes and the step widens to a pixel
+                // or so, or it would shimmer.
+                let graw = min(gw, 1.0);
+                let g = clamp((graw - 0.12) / 0.88, 0.0, 1.0);   // (bare soil carries 0.12: see mesh.wgsl)
+                let fine = 1.0 - smoothstep(1.0, 3.0, px_cm);
+                let ragged = ((vnoise(wbase, wlocal, 5) - 0.5) * 0.34 + (vnoise(wbase, wlocal, 2) - 0.5) * 0.18) * fine;
+                // (No noise at all where the weight is 0 or 1: plain grass stays whole, plain soil bare.)
+                let at_border = smoothstep(0.0, 0.1, g) * smoothstep(1.0, 0.88, g);
+                let half = mix(0.2, 0.045, fine);
+                var w = smoothstep(0.5 - half, 0.5 + half, g + ((vnoise(wbase, wlocal, 16) - 0.5) * 0.7 + (vnoise(wbase, wlocal, 70) - 0.5) * 0.9 * smoothstep(1.0, 0.75, g) + ragged) * at_border);
                 // In winter the grass has died back and the soil shows through in patches.
                 let thin = 1.0 - grass_len(params.season.x);
                 if (thin > 0.0) {
@@ -333,8 +366,36 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (w < 1.0) {
                         alb = mix(mesh_albedo(2u, ring, sp, n, g1.w), alb, w);
                     }
+                    if (w < 0.5) {
+                        dmat = 2u;   // soil showing through the turf has the soil's relief
+                    }
+                } else if (mat == 3u || mat == 4u) {
+                    // Rock: the turf does not end on it at a line. A rim of
+                    // soil lies on the rock first, its edge ragged, and the
+                    // grass starts on that. (Every triangle with a corner on
+                    // rock and one on grass is a rock triangle: see `compact`
+                    // in chunk.rs. Where it meets a grass triangle the
+                    // weight is at least 0.25 and it shows what that one does.)
+                    // (The rim's edge is crisp too, and stops short of plain rock.)
+                    if (graw > 0.0) {
+                        var cover = mesh_albedo(2u, ring, sp, n, g1.w);
+                        if (w > 0.0) {
+                            cover = mix(cover, mesh_albedo(1u, ring, sp, n, g1.w), w);
+                        }
+                        let rim = smoothstep(0.04 - half * 0.2, 0.04 + half * 0.2, graw + ((vnoise(wbase, wlocal, 9) - 0.5) * 0.06 + ragged * 0.07) * smoothstep(0.0, 0.03, graw));
+                        alb = mix(alb, cover, rim);
+                        if (rim > 0.5) {
+                            dmat = select(2u, 1u, w >= 0.5);
+                        }
+                    }
                 } else if (w > 0.0) {
                     alb = mix(alb, mesh_albedo(1u, ring, sp, n, g1.w), w);
+                    if (w >= 0.5) {
+                        dmat = 1u;
+                    }
+                }
+                if (dmat != mat) {
+                    ns = bumped(dmat, ring, pos, n, g1.w);
                 }
                 grassy = w;
             }
@@ -360,7 +421,9 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             let fall = leaf_fall(params.season.x);
-            if (fall > 0.0 && n.y > 0.45 && (mat <= 3u || mat == 5u || mat == 10u || mat == 12u || mat == 20u)) {
+            // (The litter of a wood floor has last year's leaves on it all year.)
+            let old = select(0.0, 0.55, mat == 20u);
+            if ((fall > 0.0 || old > 0.0) && n.y > 0.45 && (mat <= 3u || mat == 5u || mat == 10u || mat == 12u || mat == 20u)) {
                 // Autumn: the fallen leaves. Thick under the broadleaf crowns
                 // (the mesh says where those are: bits 14 and 15, see
                 // `mark_canopy` in chunk.rs), a scattering in the open.
@@ -368,11 +431,12 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // (They lie on the grass as well: its blades are coloured like the ground under them.)
                 let density = fall * mix(0.08, 0.95, under);
                 // How much of the ground two layers of leaves that thick hide.
-                let hidden = 1.0 - (1.0 - density * 0.62) * (1.0 - density * 0.62);
+                let lying = max(density, old);
+                let hidden = 1.0 - (1.0 - lying * 0.62) * (1.0 - lying * 0.62);
                 let near = 1.0 - smoothstep(1.2, 3.5, px_cm);
-                var carpet = mix(alb, leaf_carpet_mean(), hidden);
+                var carpet = mix(alb, mix(vec3<f32>(0.19, 0.125, 0.075), leaf_carpet_mean(), density / max(lying, 1e-3)), hidden);
                 if (near > 0.0) {
-                    let leaf = leaf_carpet(wcm.xz, fract(wlocal.xz), density);
+                    let leaf = leaf_carpet(wcm.xz, fract(wlocal.xz), density, old);
                     carpet = mix(carpet, select(alb * leaf.rgb, leaf.rgb, leaf.w > 0.5), near);
                 }
                 // Grass stands up through the leaves: its blades show them at the foot only.
@@ -383,11 +447,80 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let v = -rd;
         let wxz = cam_xz() + g1.xz;                  // world position (cm)
         let above = g1.y - params.sun_dir.w;         // height above the water line (cm)
-        var rough = roughness(mat);
+        // ---- What the weather has left on it: snow, frost, rain.
+        var snowy = 0.0;
+        var puddle = 0.0;
+        // Only where it can fall: a ray from the point up into the weather
+        // says how much of it arrives (none under a roof or in a cave, part
+        // of it under a tree). Crowns are not asked: snow lies on their tops.
+        let rained = select(open_seen, 1.0, foliage);
+        if (params.mode == 0u && mat != 21u && mat != 6u && above > 0.0) {
+            let wb = r.origin * (64 * i32(r.cell));
+            let wl = pos * r.cell;
+            // Less under cover, and none where only a ray in ten finds the
+            // sky: with 70 cm lying outside, that tenth was enough to
+            // whiten the floor under every window of the house.
+            let lying = snow_depth(above) * rained * smoothstep(0.1, 0.5, rained);   // cm at this height
+            if (lying > 0.0) {
+                // Snow settles on what faces up. How much has to fall before
+                // a spot is white differs from spot to spot: first a
+                // dusting in patches, then all of it; last on steep faces
+                // and under trees. The edge of a patch is crisp.
+                var need = 0.4 + 2.6 * vnoise(wb, wl, 43) + 1.4 * vnoise(wb, wl, 9);
+                var faces_up = smoothstep(0.30, 0.75, n.y);
+                if (foliage) {
+                    // On a crown it lies on the top of every bough: by the
+                    // leaves' own patches, and more where they face the sky.
+                    need = 1.0 + 3.5 * vnoise(wb, wl, 30) + 4.0 * (1.0 - smoothstep(0.1, 0.9, n.y));
+                    faces_up = smoothstep(-0.1, 0.5, n.y);
+                } else {
+                    need += (1.0 - n.y) * 14.0 + f32((info >> 14u) & 3u) * 0.7;
+                }
+                snowy = smoothstep(need, need + 0.8, lying) * faces_up;
+                if (mat == 10u) {
+                    // A blade stands out of thin snow (deep snow buries it: see mesh.wgsl).
+                    snowy *= 1.0 - 0.8 * clamp(gw - 2.0, 0.0, 1.0) * (1.0 - smoothstep(4.0, 12.0, lying));
+                }
+            }
+            let cold = temp_at(above);
+            // Hoar frost in the cold, where no snow lies: a pale bloom on grass, leaves and ground.
+            let frost = smoothstep(-0.5, -5.0, cold) * (1.0 - snowy) * smoothstep(0.1, 0.7, n.y) * (0.35 + 0.65 * vnoise(wb, wl, 21));
+            alb = mix(alb, vec3<f32>(0.78, 0.84, 0.90), frost * 0.42);
+            if (snowy > 0.0) {
+                // (A little blue in the hollows of its surface, so that it is not one flat white.)
+                let snow_c = vec3<f32>(0.90, 0.93, 0.98) * (0.93 + 0.07 * vnoise(wb, wl, 60));
+                alb = mix(alb, snow_c, snowy * select(1.0, 0.9, foliage));
+                ns = normalize(mix(ns, n, snowy * 0.8));
+                grassy *= 1.0 - snowy;
+                if (snowy > 0.5 && !foliage) {
+                    dmat = 6u;
+                }
+            }
+            // Rain: wet things are darker and shine, and water stands in the hollows of level ground.
+            let wet = params.wx1.y * smoothstep(-1.0, 1.0, cold) * (1.0 - snowy) * rained;
+            if (wet > 0.0) {
+                alb *= 1.0 - select(0.22, 0.38, mat <= 5u || mat == 19u || mat == 20u) * wet;
+                if (!foliage && mat != 10u && n.y > 0.985 && (mat <= 5u || mat == 20u || mat == 19u)) {
+                    let hollow = 0.6 * vnoise(wb, wl, 150) + 0.4 * vnoise(wb, wl, 37);
+                    puddle = smoothstep(0.66 - 0.2 * wet, 0.70 - 0.2 * wet, hollow) * smoothstep(0.3, 0.6, wet);
+                }
+            }
+        }
+        var rough = roughness(dmat);
+        if (params.wx1.y > 0.0 && snowy < 1.0 && above > 0.0) {
+            rough = mix(rough, 0.32, params.wx1.y * smoothstep(-1.0, 1.0, temp_at(above)) * (1.0 - snowy) * 0.75 * rained);
+        }
         if (foliage && ((info >> 9u) & 1u) == 0u) {
             rough = 0.95;   // a mass of leaves has no sheen of its own (it looked like plastic)
         }
-        let rc = recipe(mat, n);
+        var rc = recipe(dmat, n);
+        if (dmat == 2u) {
+            // Soil is cloddy here and trodden smooth there: evenly crumbed
+            // all over, it looked like a printed pattern.
+            let clods = vnoise(r.origin * (64 * i32(r.cell)), pos * r.cell, 85);
+            rc.relief *= 0.35 + 1.3 * clods;
+            rc.tone *= 0.5 + clods;
+        }
         if (feat(F_DETAIL) && rc.tex != 0u && g1.w < 6000.0) {
             // Finer than the voxels (see `recipe`): the low spots are darker
             // and duller, the high spots lighter and a little polished, and
@@ -400,7 +533,13 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             alb *= (1.0 - rc.tone * 0.5 + rc.tone * d.w) * mix(1.0 - rc.pit, 1.0, smoothstep(0.12, 0.38, d.w));
             rough = clamp(rough + (0.5 - d.w) * rc.gloss, 0.25, 0.95);
         }
-        var sun_gain = cloud_shadow(wxz);            // moving cloud shadows
+        if (puddle > 0.0) {
+            // Standing water: flat, dark, a mirror for the sky.
+            ns = normalize(mix(ns, vec3<f32>(0.0, 1.0, 0.0), puddle));
+            alb *= 1.0 - 0.55 * puddle;
+            rough = mix(rough, 0.05, puddle);
+        }
+        var sun_gain = cloud_shadow(wxz, above);     // moving cloud shadows
         if (grassy > 0.5) {
             // Wind: gusts cross the grass as bands of lighter, shinier blades.
             let gust = vnoise2(wxz / 900.0 + vec2<f32>(0.45, 0.18) * params.prev_right.w);
@@ -424,7 +563,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             let toward = max(dot(rd, sun), 0.0);
             direct += alb * vec3<f32>(1.35, 1.30, 0.45) * sun_c * max(-L.w, 0.0) * sun_gain * 0.30 * (0.4 + 0.6 * toward * toward);
         }
-        if (mat == 5u || mat == 6u) {
+        if (mat == 5u || mat == 6u || snowy > 0.6) {
             // Sand and snow: single grains flash when they line up with the sun.
             let grain = hash_cell(vec3<i32>(floor(pos * r.cell * 0.7)));
             if ((grain & 255u) > 251u) {
@@ -447,12 +586,19 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         var sheen = sky(reflect(rd, ns), false) * fres * open;
         if (feat(F_REFLECT) && is_glossy(mat, above)) {
             // Glossy: the traced mirror image replaces the plain sky sheen.
-            let gloss = select(wet, 1.0, mat == 17u || mat == 7u);
+            let gloss = select(wet, 1.0, mat == 17u);
             sheen = mix(sheen, refl * (0.05 + 0.95 * pow(1.0 - max(dot(ns, v), 0.0), 4.0)) * 0.9, gloss);
         }
         // Inside a crown the voxel rays see almost no light; real leaves pass some on.
         let inner = select(vec3<f32>(0.0), alb * sky_up * 0.16, foliage);
         c = direct * mix(1.0, ao, 0.5) + (alb * L.rgb + sheen) * ao + inner + emission(mat);
+        if (params.wx1.w > 0.0) {
+            // Lightning: for an instant everything is lit from where it struck,
+            // without shadows (it is too brief for them to be missed).
+            let to = normalize(vec3<f32>(params.wx4.x, 40000.0, params.wx4.z) - g1.xyz);
+            let near = 1.0 / (1.0 + dot(params.wx4.xz, params.wx4.xz) / 4.0e10);
+            c += alb * vec3<f32>(2.6, 2.9, 4.2) * params.wx1.w * (0.3 + 0.7 * max(dot(n, to), 0.0)) * (0.25 + 0.75 * near) * ao;
+        }
     }
 
     // Water: see through it to the bed (tinted with depth), mirror on top,
@@ -481,9 +627,56 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // A thin bright line where water meets land.
         let edge = (1.0 - smoothstep(0.0, 6.0, depth)) * 0.25;
-        c = fogged(mix(under, image, fres) + vec3<f32>(edge) * sun_c * 0.3, rd, tw);
+        var surface = mix(under, image, fres) + vec3<f32>(edge) * sun_c * 0.3;
+        if (params.wx1.z > 0.0) {
+            // Ice. The lake freezes from its shores in: the shallows first,
+            // then further and further out, and last the deep middle. Thin
+            // new ice is dark and you see the water through it; older ice
+            // is pale, with cracks; snow lies on it once enough has fallen.
+            let ice = params.wx1.z;
+            let wb = params.rings[0].origin * (64 * i32(params.rings[0].cell));
+            let wl = (params.rings[0].cam + rd * (tw / params.rings[0].cell)) * params.rings[0].cell;
+            let deep = select(depth * max(-rd.y, 0.02), 1.0e5, g1.w <= 0.0);   // water under this spot, cm
+            let reach = ice * ice * 900.0 / max(1.0 - ice, 0.004) * (0.7 + 0.6 * vnoise(wb, wl, 400));
+            let edge_px = max(tw * 2.0 * params.cam_fwd.w / f32(params.height), 0.5);
+            let frozen = 1.0 - smoothstep(reach - 3.0 * edge_px - 4.0, reach, deep + (vnoise(wb, wl, 60) - 0.5) * 30.0 * min(ice * 4.0, 1.0));
+            if (frozen > 0.0) {
+                let old = smoothstep(0.0, 0.6, (reach - deep) / max(reach, 1.0));   // how long this spot has been frozen
+                // Cracks: thin pale lines where two noise fields cross their middle.
+                let crack = (1.0 - smoothstep(0.0, 0.012 + 0.004 * edge_px, abs(vnoise(wb, wl, 230) - 0.5))) * old * (1.0 - smoothstep(4.0, 12.0, edge_px));
+                var ice_c = mix(vec3<f32>(0.20, 0.30, 0.36), vec3<f32>(0.56, 0.68, 0.74), old) * (0.85 + 0.3 * vnoise(wb, wl, 90));
+                ice_c = mix(ice_c, vec3<f32>(0.85, 0.92, 0.96), crack * 0.7);
+                let lying = snow_depth(0.0);
+                let white = smoothstep(1.0, 3.0, lying - 2.5 * vnoise(wb, wl, 140)) * old;
+                ice_c = mix(ice_c, vec3<f32>(0.90, 0.93, 0.98), white);
+                // (Lit by the open sky and by the sun through the clouds. The
+                // shadows of the shore are not on it: taken from the bed under
+                // the ice, they came out as blue blots where the bed is dark.)
+                let lit_ice = ice_c * (sun_c * max(sun.y, 0.0) * cloud_shadow(cam_xz() + rd.xz * tw, 0.0) + sky_up * 0.95);
+                // Still a mirror at a low angle, a dull one; none under snow.
+                let fres_ice = (0.03 + 0.97 * pow(1.0 - max(-rd.y, 0.0), 5.0)) * (1.0 - white) * 0.6;
+                let flat = mirror_for(gid.xy);
+                let see = mix(0.75, 0.12, old) * (1.0 - white);   // how much of the water below shows through
+                let frozen_c = mix(mix(lit_ice, under, see), select(flat, refl, dot(flat, vec3<f32>(1.0)) <= 0.0), fres_ice);
+                surface = mix(surface, frozen_c, frozen);
+            }
+        }
+        c = fogged(surface, rd, tw);
     } else if (g1.w > 0.0) {
         c = fogged(c, rd, g1.w);
+    }
+    // The clouds, over the sky and over whatever stands in or behind them
+    // (as far as that thing, so a peak in the cloud fades into it and is
+    // not cut off). They take on the blue of distance like anything else.
+    let seen_to = select(select(g1.w, tw, tw > 0.0), 1.0e9, g1.w <= 0.0 && tw <= 0.0);
+    let jit = pixel_jitter(gid.xy);
+    let cl = clouds(cam_xz(), cam_alt(), rd, seen_to, 40, jit);
+    if (cl.a < 1.0) {
+        let own = fogged(cl.rgb / (1.0 - cl.a), rd, cloud_dist) * (1.0 - cl.a);
+        c = c * cl.a + own;
+    }
+    if (params.wx5.z > 0.01) {
+        c += sun_rays(rd, seen_to, jit);
     }
 
     if (any(c != c)) {
@@ -656,6 +849,27 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
         // frame: see `history_cap` in main.rs. After a change of light it is
         // short again, and so is the memory here.)
         share = clamp(1.0 / (max(params.cam_delta.w - 32.0, 0.0) + 2.0), TAA_NEW_FLOOR, TAA_NEW_STILL);
+    }
+    if (camera_still() && g1.w <= 0.0 && tw <= 0.0
+        && geo_pos(min(gid.xy + vec2<u32>(2u, 0u), vec2<u32>(params.width - 1u, params.height - 1u))).w <= 0.0
+        && geo_pos(min(gid.xy + vec2<u32>(0u, 2u), vec2<u32>(params.width - 1u, params.height - 1u))).w <= 0.0
+        && geo_pos(vec2<u32>(max(gid.x, 2u) - 2u, gid.y)).w <= 0.0
+        && geo_pos(vec2<u32>(gid.x, max(gid.y, 2u) - 2u)).w <= 0.0) {
+        // Open sky, nothing but sky around: clouds drift across it, and the
+        // long memory of a still camera would smear them (a low cloud in a
+        // storm crosses 30 pixels in the three seconds it spans). The
+        // moving camera's share does. Not for sky seen between leaves: that
+        // is the case the long memory is for.
+        share = TAA_NEW;
+    }
+    if (params.wx5.w > 0.0) {
+        // Lightning: the whole picture changes from one frame to the next,
+        // and should. For the flash and a quarter of a second after it the
+        // new frame counts for half and old colour outside the range is
+        // dropped at once: with the slow blend the flash came up late and
+        // left a glow that took a second to fade.
+        old = clamp(kept, low, high);
+        share = max(share, 0.5);
     }
     work[o] = vec4<f32>(unsqueeze(mix(old, squeeze(now), share)), 1.0);
 }

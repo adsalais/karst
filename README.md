@@ -12,7 +12,7 @@ be dug away.
   smooth triangle mesh and rasterized. Built brick blocks keep flat faces and
   sharp edges.
 - **Lighting:** every pixel is lit by rays traced through the voxel trees:
-  sun shadows, bounce light, sky light, glowing crystals.
+  sun shadows, bounce light, sky light.
 - **Saves:** only player edits (18 bytes each).
 
 ## Run
@@ -20,6 +20,8 @@ be dug away.
 ```
 cargo run --release                 # hybrid: smooth mesh + voxel lighting
 cargo run --release -- --voxels     # the earlier demo: 1 cm voxels, ray traced only
+cargo run --release --bin textures  # a gallery of the materials, in a small window
+cargo run --release --bin trees     # a row of trees: every species at a few ages
 cargo test --release
 ```
 
@@ -35,7 +37,10 @@ cargo test --release
 | K | run the day and night cycle (a day takes 8 minutes) |
 | H / J | one hour forward / back |
 | M / L | one month forward / back: the seasons (the world follows over a few seconds) |
-| Tab, then drag | with the mouse free, two sliders at the bottom set the time of day (by minutes) and the date (by days) |
+| O / P | weather: clearer / worse (0 clear sky to 1 thunderstorm, a tenth a press) |
+| U / I | temperature: 2 degrees colder / warmer |
+| Y | hand the weather back to itself |
+| Tab, then drag | with the mouse free, four sliders at the bottom set the time of day (by minutes), the date (by days), the weather and the temperature |
 | Arrow keys | place the sun by hand |
 | G | wind on / off (off to start with: with few leaves on the trees it reads as flicker) |
 | T | pause time (water, clouds, wind). Paused and standing still, the image refines into a clean still |
@@ -59,6 +64,9 @@ cargo test --release
 | `--cam x,y,z,yaw,pitch` | start position in metres; `y` is height above the ground there |
 | `--sun azimuth,elevation` | radians |
 | `--tod H` | time of day in hours (22 = night) |
+| `--weather W` | hold the weather at W: 0 clear, 0.3 fair-weather clouds, 0.55 grey, 0.8 rain, 1 thunderstorm. Without it the sky changes by itself (pictures: 0.15) |
+| `--temp C` | temperature at the lake, in degrees |
+| `--flash`, `--mist M`, `--fog F`, `--rays R`, `--ui` | pictures only: a stroke of lightning; mist, fog, sun rays held at 0 to 1; the clock and sliders drawn |
 | `--fly-mode` | start flying instead of walking |
 
 Headless render:
@@ -134,8 +142,8 @@ path as digging and building.
 - **Day and night.** The moon takes over when the sun sets, with stars. A lamp
   in the house is a real light: every lit point traces a shadow ray to it, so
   the room glows at night and light spills out through the door and windows.
-- **Glossy reflections.** Wet ground by the water, the plank floor and
-  crystals mirror their surroundings with one traced ray.
+- **Glossy reflections.** Wet ground by the water and the plank floor
+  mirror their surroundings with one traced ray.
 - **Readout (F1)** with GPU time per pass, and switches for the costly features.
 
 ## Rendering techniques
@@ -196,7 +204,7 @@ path as digging and building.
   drift together.
 - *Contact shadows.* A screen-space pass darkens the last few centimetres
   where surfaces meet, which the voxel rays are too coarse to resolve.
-- Soft sun shadows, multi-bounce light and glowing crystals from the voxel trees.
+- Soft sun shadows and multi-bounce light from the voxel trees.
 
 **Water**
 - See-through with depth tint, a mirror ray traced through the voxels,
@@ -586,7 +594,8 @@ the exposure eases toward a goal over a second or so, faster toward darker
 than toward brighter.
 
 It only goes part of the way (`METER_STRENGTH = 0.4`, at most 4x): night is
-readable but still night, and ordinary daylight is left about as it was.
+readable but still night, and ordinary daylight is a little darker than the
+fixed setting gave (by day the goal is lower: see "Ground and stone, reworked").
 The exposure setting still applies on top. F12, or `--features 863`, switches
 it off. Cost: about 0.05 ms.
 
@@ -689,7 +698,7 @@ colour.
   (`sky_light` in `main.rs`). It is up to 18% weaker in winter, and the lower
   its course, the longer its light stays golden (`sun_color`).
 - **Clock, calendar and sliders.** The time and date show in the top-right
-  corner. With the mouse free (Tab or Escape) two sliders appear at the
+  corner. With the mouse free (Tab or Escape) the sliders appear at the
   bottom: time of day in steps of a minute, date in steps of a day (a month
   has 30). The time slider's knob moves on its own while the day runs (K),
   and the calendar moves on a day at midnight. They are drawn by
@@ -791,6 +800,206 @@ the same.
   the grass seemed to grow as you walked): full density to 10 m, then a
   third as many, wider blades (`update_detail` in `stream.rs`), and taller
   grass lasts further before it shrinks into the ground.
+
+## Showcases: `textures` and `trees`
+
+Two more programs show parts of the world on their own, on a flat lawn, in
+a small window: `textures`, one sample of each material per plot (a ball, a
+wall, a trunk or just the ground, as suits it), and `trees`, every species
+at a few ages. PageDown / PageUp (or Enter / Backspace) go from one sample to
+the next and its name stands at the top of the readout; every other key
+works as in the world (H / J the hour, M / L the month, Tab and the
+sliders). `--plot N` starts at sample N, and `--screenshot` works as usual:
+`cargo run --release --bin textures -- --plot 1 --screenshot soil.png`.
+
+They are the same program (`src/lib.rs`; the three `main`s are a few lines
+each) with a different scene: `showcase.rs` tells the terrain generator
+what the ground is and what stands on it. Chunks, meshes, lighting and
+shaders are the real ones, so a material tuned here looks the same in the
+world. To add a sample, add a line to `MATERIALS` or `TREES` there.
+
+## Ground and stone, reworked
+
+- **Limestone lies in beds** (`limestone` in `materials.wgsl`): layers
+  14 cm thick, each its own tone, some creamier and some bluer, dipping
+  gently, with a dark parting between some of them and here and there a
+  joint straight across a bed; rain streaks down steep faces. The voxels
+  were already coloured by bed; the fine look now follows the same beds
+  (it was smooth noise with cracks at random). Its relief is read four
+  times as wide as tall, so ledges run along the beds, and it is chalky
+  (roughness 0.86, was 0.62; no polish on the high spots).
+- **Soil** is a grey-brown earth (it was a brick orange), darker and damper
+  in patches, paler and drier in others, cloddy here and smooth there, with
+  small round stones. The pebbles lying in it are dull now: they flashed
+  white in the sun.
+- **Leaf litter** is dark humus with last year's leaves on it, each drawn
+  like the autumn ones (`leaf_carpet`), brown and greyed. It was orange
+  flecks on a 5 cm grid.
+- **Grass gives way to bare ground over a band**, not at a line
+  (`grass_cover` in `terrain.rs`): toward soil or litter there are fewer
+  tufts, the blades get sparse and short, and the soil shows through in
+  patches that grow toward the edge (`mark_cover` in `chunk.rs` gives each
+  grass vertex the number; `composite.wgsl` breaks the turf up by it).
+- **Grass gives way to rock the same way.** The line between the two
+  wanders smoothly (it was decided column by column with a random number,
+  which gave a band of single cells of grass and rock: a scatter of
+  triangles). The turf thins toward it, and a ragged rim of soil lies on
+  the rock before the grass starts. Border triangles are drawn as the rock
+  (`compact` in `chunk.rs` puts the rock corner first), so the edge is
+  drawn inside them and not along their sides.
+- **The border is as sharp as the textures on either side.** Its edge is
+  cut by 5 cm and 2 cm noise within a narrow step (it was a wide blend,
+  which read as a blur), and each side keeps its own relief. Moss on rock
+  ends crisply too. Loose pebbles are no longer meshed beyond the finest
+  ring, where they showed as pale triangles.
+- **Daytime exposure** aims lower (`METER_KEY_DAY = 0.20`, night keeps
+  0.30): the test view by day is a tenth darker.
+- `vnoise` takes any feature size now. With a size that did not divide the
+  ring's origin its pattern could shift when the rings re-centred.
+
+## A cheaper mesh pass in the woods
+
+In a wood the mesh pass was the longest of the frame: 9.9 ms at 1280x720
+in the test view below, with the lighting at 5.7 ms. Switching kinds of
+geometry off one at a time showed where it went:
+
+- **The masses of leaves were a third of all triangles** in the two finest
+  rings (18 M of 55 M loaded around a wood): a round shape at 4 cm cells,
+  which `simplify` cannot flatten, although a mass is only drawn from 15 m
+  off and its holes and ragged edge come from a noise, not from the mesh.
+  `coarsen` in `chunk.rs` now merges their vertices by blocks of 24 cm
+  (32 cm in the second ring): 5 M triangles instead of 18 M.
+- **Foliage pixels did work they then threw away.** In full leaf the
+  falling-leaves noise is skipped (it can remove nothing), and the cheap
+  distance tests come before the drawing of the leaves.
+
+| view (1280x720, June) | mesh before | after |
+|---|---|---|
+| in the wood, `--cam " -162.2,1.6,464.5,14.35,0.26"` | 9.9 ms | 5.4 ms |
+| meadow with trees, `--cam " -100,3.5,455,-0.2,-0.05"` | 5.9 ms | 4.0 ms |
+
+Loaded there: 81 M triangles and 1220 MB before, 68 M and 1052 MB after.
+What is left is mostly the number of triangles itself (3 ms of the 5.4
+with every pixel thrown away), spread over all rings.
+
+## Weather
+
+`weather.rs` keeps the state of the air; the shaders only draw it. One
+number says what the sky is doing, from 0 (clear) to 1 (thunderstorm), and
+everything else follows from it and from the temperature.
+
+- **It changes by itself.** Fronts pass every day or two of game time.
+  Summers are sunnier and winters greyer, but every month has both: in
+  July and August the sky is clear or fair half the time and it rains an
+  eighth of it; in January it is clear a sixth of the time and snows or
+  rains nearly half. Thunderstorms are rare and only in summer: about one
+  afternoon in twenty at its height, none from October to May. The sky
+  eases from one state to the next over half a minute; O / P or the
+  WEATHER slider hold it where you put it, Y lets it go again.
+- **Temperature** follows the season (about -2 C in January, 20 C in July
+  at the lake), is 5 degrees lower at night under a clear sky (less under
+  cloud), drops in rain, and falls 6 degrees per 100 m of height. U / I or
+  the TEMP slider shift it. The clock in the corner shows the temperature
+  where you stand and the weather in a word (CLEAR, FAIR, CLOUDY, GREY,
+  SHOWER, RAIN, STORM, FLURRY, SNOW, BLIZZARD, FOG).
+- **Clouds are volumes**, marched through in `clouds` (`materials.wgsl`)
+  with a 64-cubed noise texture made at start-up (`clouds.rs`, 1 MB).
+  Fair-weather heaps with flat bases, a broken layer, a closed grey deck
+  that sinks as rain sets in, and storm towers 4 km deep. They are lit by
+  the sun through their own depth (white tops, dark bases, bright rims
+  toward the sun, sunset colours), cast moving shadows on the ground,
+  drift with the wind, and show in the lake. They are drawn only as far as
+  the ground behind them, so a peak in cloud fades into it, and the camera
+  can fly up through the layer.
+- **Rain and snow** fall when the number passes 0.6: rain where it is
+  above freezing at your height, snow where it is below, so a shower at
+  the lake is a snowfall on the mountain. Rain wets the ground (darker,
+  shinier, puddles in level hollows) and rings the lake.
+- **Snow settles** while it falls below freezing, band by band of height
+  (16 bands of 30 m), and melts only above 0 C (faster the warmer it is,
+  and in rain): first a dusting in patches, then
+  white ground, grass buried blade by blade, boughs loaded on top. Steep
+  rock stays bare longest. The world starts with what the season would
+  have left (snow down to the lake in January, on the peaks in spring).
+  Up to a metre can lie (a blizzard adds a few centimetres a game hour),
+  and deep snow raises the ground itself, by up to 60 cm, so boulders and
+  the feet of trees are buried.
+- **Only where it can fall.** Each lit point sends a ray up toward where
+  the weather comes from (straight up in calm air, leaning a little into the
+  wind), aimed anywhere within some 20 degrees of that. Under
+  a roof or in a cave nothing lies and nothing is wet, at any distance;
+  under a tree less lies, by how much wood is overhead, thinning out
+  without an edge.
+- **The lake freezes** in a lasting frost, from the shallows inward: dark
+  thin ice first, then pale ice with cracks, then snow on it.
+- **Blizzard:** the worst of the weather (above 0.9) where it is
+  freezing, in place of the thunderstorm: far more snow, driven by the wind
+  in gusts, some 30 degrees off the plumb line, visibility down to some tens of metres,
+  and snow piling up two and a half times as fast. By itself it is rare
+  (two or three a winter), but once begun it lasts: from half a day up
+  to three days, through the night. It goes by the temperature where you
+  stand, so a storm at a mild lake is a blizzard on the mountain.
+- **Lightning** in a storm: a forked stroke from the cloud base, the cloud
+  lit from inside, the land lit for an instant.
+- **Mist** lies over the low ground on calm, cool mornings and burns off;
+  some days it is **fog**. **Sun rays** show only with a low sun, broken
+  cloud and damp air.
+
+What keeps it steady:
+
+- Rays through cloud and haze start at an offset of their own in each
+  pixel, moved on every frame by the golden ratio, and the anti-aliasing
+  blends the frames: smooth clouds. (A fixed offset left a stipple on
+  them.) With a still camera the sky differs from frame to frame by 0.47
+  of 255 on average under broken cloud and 0.24 under a closed deck (a
+  clear sky: 0.53, the lake's ripples and stars).
+- A low sun under a closed sky lights neither the clouds nor the ground
+  (`low_sun_let_in`): a storm at sunrise had orange streaks and patches.
+- Rain, snowflakes and the lightning stroke are drawn in the display pass
+  (`vs_fall`, `bolt` in `blit.wgsl`), after the anti-aliasing, which
+  would smear them. They are the only parts meant to change every frame.
+- Every drop and flake is a point in the world, not on the screen: three
+  grids of cells fixed in the world (30 cm, 1 m and 3.7 m cells, out to
+  26 m), each cell with up to two particles, each grid falling and
+  drifting at its own speed. One small square is drawn for each particle
+  of the 16 x 16 x 16 cells round the camera. So rain passes by as you
+  walk, falls the right way wherever you look, feet and zenith included,
+  and close flakes are six-armed stars that turn as they sink. (Walking
+  every pixel's ray through the grids instead looked the same and cost
+  1 to 2.4 ms; the squares cost 0.1.)
+- Nothing falls indoors. `shelter.rs` keeps a map of the topmost solid
+  thing in each 32 cm column within 10 m of the camera (from the voxels
+  you walk on, a fraction of a millisecond a frame): no drop or flake is
+  drawn under a roof, a cave or a block you built, and under a tree some
+  of them are left out, more the denser the crown.
+- Where snow lies under cover is the average of the last 64 rays of each
+  lighting pixel, an eighth of the pixels asking each frame. One ray says
+  all or nothing, and with fewer the snow's edge under a bough crept
+  about. Measured under bare trees with snow lying, camera still: the
+  picture changes by 0.78 of 255 from frame to frame with the rays and
+  without. Snow needs more than a tenth of the rays to find the sky:
+  otherwise the floor under each window of the house went white.
+- During a flash the anti-aliasing takes half of each new frame and the
+  exposure meter stands still, so the flash is sharp and leaves no glow or
+  dark picture behind.
+
+Cost at 1280x720. Shading pass: 1.6 ms under a clear sky, 2.4 ms with
+fair-weather clouds, 2.8 ms under a grey deck, 3.2 ms in rain in the
+wood, and up to 5.4 ms with the camera inside the cloud layer. Display
+pass: 0.1 ms dry, 0.2 ms in rain, snow or a blizzard. Lighting rays, for
+the ray up into the weather: 0.2 to 0.6 ms more on an open slope and up
+to 0.8 ms more walking in a wood, while anything falls, lies or is wet;
+about 0.2 ms of that stays in dry weather. The lighting history grew
+from 5 to 6 values a pixel (about 30 MB more at 1280x720, kept at full
+resolution twice). Load time is as before.
+
+Limits: snow and ice are drawn, not built: the raised ground is the
+picture only, so you wade through deep snow at the old ground level and
+swim through the ice. The ground is raised by height alone, also under a
+crown or a rock ledge where no snow is then drawn on it. Twigs, boughs
+and crowns are not asked whether they are under cover. Flakes are held
+back by the 10 m map round the camera, so through a far-off open door
+some can be seen falling inside, and a stray one shows close to a wall.
 
 ## Materials
 

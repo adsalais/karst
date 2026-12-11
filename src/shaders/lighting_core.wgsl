@@ -63,6 +63,7 @@ struct Node {
 @group(0) @binding(11) var detail_samp: sampler;
 @group(0) @binding(12) var grain_tex: texture_3d<f32>;
 @group(0) @binding(13) var fibre_tex: texture_3d<f32>;
+@group(0) @binding(15) var cloud_tex: texture_3d<f32>;   // the clouds' noise (clouds.rs)
 
 const LEAF: u32 = 256u;
 const EMPTY: u32 = 0xffffffffu;
@@ -71,8 +72,7 @@ const NOT_LOADED: u32 = 0xfffffffeu;
 // around it that are empty too (see stream.rs).
 const EMPTY_NEAR: u32 = 0xffffff00u;
 const PI: f32 = 3.14159265;
-const HS: u32 = 5u;            // history entries per pixel
-const CLOUD_H: f32 = 150000.0; // cloud layer height above the ground (cm)
+const HS: u32 = 6u;            // history entries per pixel
 const SHAFT_RANGE: f32 = 6000.0; // sun shafts are traced through the nearest 60 m
 const MIST: f32 = 1.0 / 42000.0;
 const LAMP_COLOR: vec3<f32> = vec3<f32>(15.0, 10.0, 5.2);

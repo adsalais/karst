@@ -20,7 +20,6 @@ pub const STONE: u8 = 3;
 pub const DEEPSLATE: u8 = 4;
 pub const SAND: u8 = 5;
 pub const SNOW: u8 = 6;
-pub const CRYSTAL: u8 = 7;
 pub const BEDROCK: u8 = 8;
 pub const BRICK: u8 = 9;
 pub const BLADE: u8 = 10;
@@ -227,6 +226,9 @@ pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 /// mountains, bumps. Expensive (18 noise evaluations), so fine levels evaluate
 /// it on a 16 cm lattice and interpolate.
 pub fn base_height(x: i32, z: i32) -> f32 {
+    if scene() != Scene::World {
+        return crate::showcase::GROUND;   // a showcase: a flat lawn
+    }
     let h = natural_height(x, z);
     // Level the ground under and around the house, blending out over 8 m.
     let d = ((x - HOUSE_X).abs() - 400).max((z - HOUSE_Z).abs() - 320).max(0);
@@ -278,6 +280,47 @@ pub fn grass_height(x: i32, z: i32, ground: f32) -> f32 {
     (1.0 + meadow * 2.2 + tussock * 3.0) * (1.0 - 0.6 * smoothstep(15000.0, 21000.0, ground))
 }
 
+pub use crate::showcase::Scene;
+static SCENE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Choose what the generator makes: the world, or one of the showcases
+/// (see showcase.rs). To be called once, before anything is generated.
+pub fn set_scene(s: Scene) {
+    SCENE.store(s as u8, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn scene() -> Scene {
+    match SCENE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Scene::Materials,
+        2 => Scene::Trees,
+        _ => Scene::World,
+    }
+}
+
+/// Above this the ground is bare soil (see `dirt_noise`).
+const DIRT_AT: f32 = 0.42;
+fn dirt_noise(x: i32, z: i32) -> f32 {
+    noise2i(x, z, 1100, SEED ^ 0xD1) + 0.5 * noise2i(x, z, 260, SEED ^ 0xD2)
+}
+/// Above this, in a wood, the ground is leaf litter.
+const LITTER_AT: f32 = 0.08;
+fn litter_noise(x: i32, z: i32) -> f32 {
+    noise2i(x, z, 300, SEED ^ 0x117) + 0.5 * noise2i(x, z, 90, SEED ^ 0x118)
+}
+
+/// How well the grass grows at a place that has grass: 1 in the open
+/// meadow, falling to 0 where bare soil or leaf litter begins. Grass does
+/// not stop at a line: toward bare ground it gets shorter and sparser and
+/// the soil shows between it (blades and tufts thin out by this, and the
+/// shader lets the soil's colour through: see `mark_cover` in chunk.rs).
+pub fn grass_cover(x: i32, z: i32) -> f32 {
+    if scene() != Scene::World {
+        return crate::showcase::grass_cover(scene(), x, z);
+    }
+    let by_soil = 1.0 - smoothstep(DIRT_AT - 0.30, DIRT_AT, dirt_noise(x, z));
+    let wood = smoothstep(0.38, 0.45, forest(x, z));
+    let by_litter = 1.0 - wood * smoothstep(LITTER_AT - 0.30, LITTER_AT, litter_noise(x, z));
+    by_soil.min(by_litter)
+}
+
 /// Forest density in 0..1.
 pub fn forest(x: i32, z: i32) -> f32 {
     smoothstep(-0.10, 0.40, noise2i(x, z, 9000, SEED ^ 0xF0) + 0.4 * noise2i(x, z, 2200, SEED ^ 0xF1))
@@ -303,6 +346,9 @@ pub struct Tile {
     pub kind: Vec<u8>,
     /// Grass tuft height in cells (level 0 only).
     pub tuft: Vec<u8>,
+    /// How well the grass grows on each column, 0 to 255: `grass_cover`,
+    /// and less and less toward bare rock (see `column_tile`).
+    pub cover: Vec<u8>,
     pub hmin: f32,
     pub hmax: f32,
     /// Trees, boulders and buildings that touch this column.
@@ -370,7 +416,7 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
         }
     }
 
-    let mut t = Tile { h: vec![0.0; n * n], kind: vec![0; n * n], tuft: vec![0; n * n], hmin: f32::MAX, hmax: f32::MIN, feats: features(l, cx, cz) };
+    let mut t = Tile { h: vec![0.0; n * n], kind: vec![0; n * n], tuft: vec![0; n * n], cover: vec![0; n * n], hmin: f32::MAX, hmax: f32::MIN, feats: features(l, cx, cz) };
     for z in 0..n {
         let pz = pos(oz, z);
         for x in 0..n {
@@ -381,28 +427,44 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
             t.hmin = t.hmin.min(h);
             t.hmax = t.hmax.max(h);
             let hv = hash3(px, 17, pz, SEED ^ 0x51);
-            let jitter = (hv & 255) as f32 / 255.0;
             // Higher up the grass gives way to bare rock on gentler and gentler slopes.
-            let rocky = slope[i] + jitter * 0.18 > 0.8 - 0.45 * smoothstep(19000.0, 27000.0, h);
-            let kind = if h > SNOW_LINE + noise2i(px, pz, 1400, SEED ^ 0x5A0) * 1500.0 {
+            // The line between the two wanders (a smooth noise, in tongues a
+            // metre or so across with smaller ones on them). It used to be
+            // drawn column by column with a random number: a band of single
+            // cells of grass and of rock, which showed as a scatter of
+            // triangles. `to_rock`: how far this column is from turning to
+            // rock, in units of slope.
+            let wander = 0.5 + 0.55 * noise2i(px, pz, 130, SEED ^ 0x51A) + 0.30 * noise2i(px, pz, 31, SEED ^ 0x51B);
+            let to_rock = 0.8 - 0.45 * smoothstep(19000.0, 27000.0, h) - (slope[i] + wander * 0.18);
+            let rocky = to_rock < 0.0;
+            let kind = if scene() != Scene::World {
+                crate::showcase::kind_at(scene(), px, pz)
+            } else if h > SNOW_LINE + noise2i(px, pz, 1400, SEED ^ 0x5A0) * 1500.0 {
                 if slope[i] > 1.5 { K_ROCK } else { K_SNOW }
             } else if h < WATER + 110.0 {
                 K_SAND
             } else if rocky {
                 K_ROCK
-            } else if noise2i(px, pz, 1100, SEED ^ 0xD1) + 0.5 * noise2i(px, pz, 260, SEED ^ 0xD2) > 0.42 {
+            } else if dirt_noise(px, pz) > DIRT_AT {
                 K_DIRT
             } else if s > 64 && h < treeline(px, pz) - 2500.0 && forest(px, pz) > 0.55 {
                 K_FOREST
-            } else if s <= 64 && forest(px, pz) > 0.45 && noise2i(px, pz, 300, SEED ^ 0x117) + 0.5 * noise2i(px, pz, 90, SEED ^ 0x118) > 0.08 {
+            } else if s <= 64 && forest(px, pz) > 0.45 && litter_noise(px, pz) > LITTER_AT {
                 K_LITTER
             } else {
                 K_GRASS
             };
             t.kind[i] = kind;
+            if kind == K_GRASS {
+                // The turf thins out toward the rock, as it does toward bare
+                // soil: where the slope steepens the soil is thin.
+                let by_rock = if scene() == Scene::World { smoothstep(0.0, 0.10, to_rock) } else { 1.0 };
+                t.cover[i] = (grass_cover(px, pz).min(by_rock) * 255.0) as u8;
+            }
             if l == 0 && kind == K_GRASS {
                 // Grass tufts: 1-3 cm blades, in clumps.
-                let clump = 0.38 + 0.34 * noise2i(px, pz, 37, SEED ^ 0x7F);
+                // (Fewer toward bare ground.)
+                let clump = (0.38 + 0.34 * noise2i(px, pz, 37, SEED ^ 0x7F)) * (0.15 + 0.85 * t.cover[i] as f32 / 255.0);
                 let r = ((hv >> 8) % 1000) as f32 / 1000.0;
                 t.tuft[i] = if r < clump * 0.50 {
                     1
@@ -495,11 +557,11 @@ pub fn natural(l: u32, x: i32, y: i32, z: i32, h: f32, kind: u8, tuft: u8) -> u8
     if kind == K_GRASS || kind == K_DIRT || kind == K_FOREST || kind == K_LITTER {
         let soil = 38.0 + (hash3(px >> 3, 3, pz >> 3, SEED ^ 0x50) % 22) as f32;
         if depth < soil {
-            return if hash3(px >> 1, py >> 1, pz >> 1, SEED ^ 0x9E).is_multiple_of(34) { PEBBLE } else { DIRT };
+            // (Pebbles as voxels only at 1 cm, for the voxel view. In the
+            // mesh a pebble voxel came out as a pale triangle; there the
+            // soil's stones are drawn by its shading: `mesh_albedo`.)
+            return if l == 0 && hash3(px >> 1, py >> 1, pz >> 1, SEED ^ 0x9E).is_multiple_of(34) { PEBBLE } else { DIRT };
         }
-    }
-    if depth > 80.0 && hash3(px >> 4, py >> 4, pz >> 4, SEED ^ 0xC0FFEE).is_multiple_of(2600) {
-        return CRYSTAL;
     }
     if py < 3400 + (hash3(px >> 2, py >> 2, pz >> 2, SEED) % 24) as i32 {
         DEEPSLATE
@@ -778,6 +840,10 @@ pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
     let (x1, z1) = ((cx * CHUNK + CHUNK + 4) * s, (cz * CHUNK + CHUNK + 4) * s);
     let lo = Vec3::new(x0 as f32, -1e9, z0 as f32);
     let hi = Vec3::new(x1 as f32, 1e9, z1 as f32);
+    if scene() != Scene::World {
+        crate::showcase::shapes(scene(), s, (x0, z0), (x1, z1), &mut out);
+        return out;
+    }
     let mut all = Vec::new();
     if s > 64 {
         // Far away only the big trees still show (as one shape each).
