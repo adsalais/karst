@@ -1585,6 +1585,13 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
     // that half-size at the crosshair; `--trench M` digs a channel M metres
     // long from the crosshair straight away from the camera, its bottom
     // `--radius` cm under the ground there and falling steadily from it.
+    // `--edits FILE`: the edits saved with F5, as they were, before the picture.
+    if let Some(path) = arg::<String>(args, "--edits") {
+        let ops = load_ops(&path).unwrap_or_else(|e| panic!("--edits {path}: {e}"));
+        println!("loaded {} edits from {path}", ops.len());
+        st.set_ops(ops);
+        wait_loaded(&mut st, &mut r);
+    }
     if let Some(half) = arg::<f32>(args, "--dam") {
         let Some(first) = click_op(&st, &cam, 10.0, false) else { panic!("--dam: no ground at the crosshair") };
         st.edit(Op { c: first.c, r: half, mat: terrain::STONE, shape: chunk::BOX });

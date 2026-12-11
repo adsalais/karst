@@ -302,7 +302,7 @@ of its own; out to 20 chunks the generated rivers' water stands still
 and feeds the moving part at its edge; water that leaves the moving
 part or reaches the lakes' level is gone; a spring adds a fixed amount
 each tick (315 l/s for the brook by the house). Beds have banks 40 cm above the generated water and no
-boulders in them, so that cells of 16 cm can hold the stream. By the house: 15 000 cells, 2 ms a tick, 32 ms for the mesh (on the water's own thread), ten
+boulders in them, so that cells of 16 cm can hold the stream. By the house: 15 000 cells, 2 ms a tick, 41 ms for the mesh (on the water's own thread), ten
 times a second: the tops of resting cells, carried one cell into the
 bank or under a dry floor so that the drawn ground cuts the shore, and
 for a fall three curved sheets 6 cm apart from each lip down to what
@@ -310,7 +310,22 @@ the water lands on (a ledge it goes straight on over is part of the same
 fall; falls that meet at a corner of the grid share their edge there).
 Each corner says the water's velocity and how white it is (how steeply
 the surface drops there, where the water moves; all white within two
-cells of a lip), both taken over the 16 columns round it. The top of a pond also evens out with
+cells of a lip), both taken over the 16 columns round it. What is
+drawn is steadied: the amount shown follows a cell's over two thirds of a
+second, a cell once drawn stays until it has half of what it took to
+begin, a thin cell with four drawn neighbours is drawn too, and cells
+and falls rise or thin into view and out of it over 1.5 s. The
+slope for the foam is that of a plane fitted to the 16 columns. The
+foam at a corner follows that over half a second. Where the water ends
+is not the cells' outline: the mesh goes on one cell beyond the water
+all round (over ground, into rock, bending down over a drop), each
+vertex says how much of the 36 columns round it hold water, and
+`fs_water` ends the water where that passes about four tenths, along a
+line that noise of 4 and 16 cm makes uneven: up to a cell beyond the
+last that holds water. A fall's free sides reach half a cell further and
+are frayed the same way, and the water is white where a fall lands. In
+the shallows beside deeper water the surface is the pond's level, not
+raised to half a cell as a film on a slope is. The top of a pond also evens out with
 water up to 10 cells away, or a pool cannot pass on what a fall brings. Drawn in the
 water pass, tinted by its depth plus 25 cm, fading out over the last 5 cm at the shore. `KARST_WATER_LOG=1` prints its counts;
 `--water TICKS` lets it run before a picture; `--dam CM` and
