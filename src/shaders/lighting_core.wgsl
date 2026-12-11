@@ -64,6 +64,7 @@ struct Node {
 @group(0) @binding(12) var grain_tex: texture_3d<f32>;
 @group(0) @binding(13) var fibre_tex: texture_3d<f32>;
 @group(0) @binding(15) var cloud_tex: texture_3d<f32>;   // the clouds' noise (clouds.rs)
+@group(0) @binding(16) var water_buf: texture_2d<f32>;   // the water in front of the ground, per pixel (mesh.wgsl: `fs_water`)
 
 const LEAF: u32 = 256u;
 const EMPTY: u32 = 0xffffffffu;

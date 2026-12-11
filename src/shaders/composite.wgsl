@@ -8,6 +8,9 @@ const TAA_NEW: f32 = 0.075;
 const TAA_NEW_STILL: f32 = 0.025;  // the same for solid things just after the camera stops (then less and less: see `taa`)
 const TAA_NEW_FLOOR: f32 = 0.006;  // ...but never less than this, so that slow changes (the hour, the season) still arrive
 const TAA_NEW_WATER: f32 = 0.2;
+// A river's ripples and foam are carried along by its flow for this many
+// seconds at a time (see the two copies in the water's shading).
+const STREAM_BEAT: f32 = 1.4;
 // Standing still, history outside its range goes this share of the way back
 // in per frame. Kept small on purpose: for a pixel half on a dark leaf and
 // half on bright sky, every frame whose samples all miss the sky finds the
@@ -256,6 +259,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sky_up = sky(vec3<f32>(0.0, 1.0, 0.0), false);   // the sky straight overhead: used several times below
     var rd = pixel_dir(gid.xy, vec2<f32>(0.5));
     var c: vec3<f32>;
+    var sun_seen = 1.0;   // how much of the sun the surface sees (for the foam of a stream over it)
     if (g1.w <= 0.0) {
         c = hazed(sky(rd, true), rd, 1.0e9);
     } else {
@@ -449,7 +453,6 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let above = g1.y - params.sun_dir.w;         // height above the water line (cm)
         // ---- What the weather has left on it: snow, frost, rain.
         var snowy = 0.0;
-        var puddle = 0.0;
         // Only where it can fall: a ray from the point up into the weather
         // says how much of it arrives (none under a roof or in a cave, part
         // of it under a tree). Crowns are not asked: snow lies on their tops.
@@ -496,14 +499,10 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                     dmat = 6u;
                 }
             }
-            // Rain: wet things are darker and shine, and water stands in the hollows of level ground.
+            // Rain: wet things are darker and shine.
             let wet = params.wx1.y * smoothstep(-1.0, 1.0, cold) * (1.0 - snowy) * rained;
             if (wet > 0.0) {
                 alb *= 1.0 - select(0.22, 0.38, mat <= 5u || mat == 19u || mat == 20u) * wet;
-                if (!foliage && mat != 10u && n.y > 0.985 && (mat <= 5u || mat == 20u || mat == 19u)) {
-                    let hollow = 0.6 * vnoise(wb, wl, 150) + 0.4 * vnoise(wb, wl, 37);
-                    puddle = smoothstep(0.66 - 0.2 * wet, 0.70 - 0.2 * wet, hollow) * smoothstep(0.3, 0.6, wet);
-                }
             }
         }
         var rough = roughness(dmat);
@@ -533,13 +532,8 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             alb *= (1.0 - rc.tone * 0.5 + rc.tone * d.w) * mix(1.0 - rc.pit, 1.0, smoothstep(0.12, 0.38, d.w));
             rough = clamp(rough + (0.5 - d.w) * rc.gloss, 0.25, 0.95);
         }
-        if (puddle > 0.0) {
-            // Standing water: flat, dark, a mirror for the sky.
-            ns = normalize(mix(ns, vec3<f32>(0.0, 1.0, 0.0), puddle));
-            alb *= 1.0 - 0.55 * puddle;
-            rough = mix(rough, 0.05, puddle);
-        }
         var sun_gain = cloud_shadow(wxz, above);     // moving cloud shadows
+        let clouded = sun_gain;
         if (grassy > 0.5) {
             // Wind: gusts cross the grass as bands of lighter, shinier blades.
             let gust = vnoise2(wxz / 900.0 + vec2<f32>(0.45, 0.18) * params.prev_right.w);
@@ -556,6 +550,8 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // Sun: diffuse + highlight, both using the detailed normal.
         let lit = max(L.w, 0.0);
+        // (Through the clouds: without that, foam glared white under a rain sky.)
+        sun_seen = lit * clouded;
         var direct = (alb * max(dot(ns, sun), 0.0) + vec3<f32>(sun_specular(ns, v, sun, rough))) * sun_c * lit * sun_gain;
         if (foliage) {
             // Sunlight coming through the leaves on the shaded side: a warm
@@ -603,14 +599,110 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Water: see through it to the bed (tinted with depth), mirror on top,
     // more mirror-like at grazing angles (Fresnel).
-    let tw = water_t(rd, g1.w);
+    let tw = water_t(gid.xy, rd, g1.w);
+    let flow = water_flow;
+    let tilt = water_slope;
     if (tw > 0.0) {
-        let depth = select(g1.w - tw, 1.0e5, g1.w <= 0.0);
+        var depth = select(g1.w - tw, 1.0e5, g1.w <= 0.0);
+        // Running water (voxels, flow.rs) is tinted as if 25 cm deeper than it is:
+        // a film of a centimetre or two could not be seen at all otherwise. And at its
+        // edge it thins out to nothing over its last 5 cm of depth, so that it meets
+        // the ground in a soft line and not along the edges of its mesh.
+        var shore = 1.0;
+        if (flow.x > 0.5) {
+            shore = smoothstep(0.0, 5.0, depth);
+            depth += 25.0;
+        }
         let through = exp(-depth * vec3<f32>(0.0110, 0.0042, 0.0034));
         let murk = vec3<f32>(0.015, 0.085, 0.10) * (sun_c * max(sun.y, 0.0) * 0.35 + sky_up * 0.6);
         let bed = select(c, vec3<f32>(0.0), g1.w <= 0.0);
         let under = bed * through + murk * (vec3<f32>(1.0) - through);
-        let nw = water_normal(params.rings[0].cam + rd * (tw / params.rings[0].cell), tw);
+        var nw = water_normal(params.rings[0].cam + rd * (tw / params.rings[0].cell), tw);
+        // ---- A river: its ripples run with the water, and it foams where it is fast for its depth.
+        var white = 0.0;
+        var relief = 1.0;
+        var veil = 0.0;
+        if (flow.x > 0.5) {
+            // (The sheet of a fall says something else where the surface says its velocity: see `fs_water`.)
+            let sheet = flow.w > 0.5;
+            let vel = select(flow.yz, vec2<f32>(0.0), sheet);
+            let speed = length(vel);
+            // Anything carried along by the flow is drawn twice, each copy
+            // carried for `STREAM_BEAT` seconds and then put back, half a
+            // beat apart, and the two are cross-faded: so it moves with the
+            // water for ever without being pulled out of shape.
+            let beat = fract(vec2<f32>(params.prev_right.w / STREAM_BEAT) + vec2<f32>(0.0, 0.5));
+            let share = 1.0 - abs(2.0 * beat - 1.0);
+            let cell = params.rings[0].cell;
+            let at = params.rings[0].cam + rd * (tw / cell);
+            let c0 = vel * ((beat.x - 0.5) * STREAM_BEAT) / cell;
+            let c1 = vel * ((beat.y - 0.5) * STREAM_BEAT) / cell;
+            let n0 = water_normal(at - vec3<f32>(c0.x, 0.0, c0.y), tw);
+            let n1 = water_normal(at - vec3<f32>(c1.x, 0.0, c1.y), tw);
+            // (Rougher the faster it runs.)
+            let rough = 1.0 + speed / 70.0;
+            // (On the river's own slope, which in a fall is steep.)
+            nw = normalize(vec3<f32>((n0.xz * share.x + n1.xz * share.y) * rough - tilt, 1.0).xzy);
+            // How deep it is straight down, and how fast for that depth (the
+            // Froude number: above 1 the water shoots, breaks and turns white).
+            let deep = max(depth * abs(rd.y), 2.0);
+            let shooting = speed / sqrt(981.0 * deep);
+            // Over a steep bed it falls: a waterfall is all white.
+            // (A steep bed only if the water moves: still water against the side of a boulder is not a fall.)
+            // (A fall's own speed is its pool's, which is slow: so the surface's slope counts whatever the speed.)
+            // (The mesh says how much it falls at each of its corners (flow.rs): from the slope seen
+            // in the picture, every step between two cells of water was a white triangle.)
+            // (0 to 0.5: the surface, how white; above: the sheet of a fall, how far down it.)
+            let falling = select(clamp(flow.w * 2.0, 0.0, 1.0), 1.0, flow.w > 0.5);
+            // (Never quite all of it: at 1 the foam's own streaks are gone and a rapid is a
+            // white sheet. And fast shallow water counts for little here: the water's depth
+            // is that of cells of 16 cm, drawn at least half a cell deep, not the stream's.)
+            let amount = clamp(falling * 0.82 + smoothstep(0.9, 2.6, shooting) * 0.3, 0.0, 0.88);
+            // The foam's own pattern, out of the clouds' noise, which has three
+            // dimensions: in a fall it is fixed in space across the face and
+            // slides down it; on the stream it is carried by the water (twice,
+            // half a beat apart, as above) and changes slowly as it goes. It
+            // does not turn with the water's direction: laid along the flow,
+            // it broke wherever the direction changed from one patch to the next.
+            let w = cam_xz() + rd.xz * tw;
+            let high = cam_alt() + rd.y * tw;
+            let now = params.prev_right.w;
+            // And it has relief: it is looked up a second time a little way
+            // towards the sun, and where it is higher there, this side is in
+            // its shade. (Flat white, the foam was a sheet of paper.)
+            let to_sun = normalize(sun + vec3<f32>(0.0, 0.3, 0.0)) * 5.0;
+            var streaks = 0.0;
+            var sunward = 0.0;
+            for (var k = 0; k < 2; k++) {
+                let lee = f32(k) * to_sun;
+                let pf = vec3<f32>((w.x + lee.x) / 62.0, (high + lee.y + now * 300.0) / 230.0, (w.y + lee.z) / 62.0);
+                var run = 0.0;
+                for (var j = 0; j < 2; j++) {
+                    let q = w + lee.xz - vel * ((beat[j] - 0.5) * STREAM_BEAT);
+                    run += froth(vec3<f32>(q.x / 75.0, now * 0.12 + f32(j) * 0.5, q.y / 75.0)) * share[j];
+                }
+                let f = mix(run, froth(pf), falling);
+                if (k == 0) { streaks = f; } else { sunward = f; }
+            }
+            relief = clamp(0.82 + (streaks - sunward) * 1.6, 0.5, 1.15) * (0.8 + 0.25 * streaks);
+            white = smoothstep(1.0 - amount, 1.25 - 0.6 * amount, streaks) * min(amount * 3.0, 1.0);
+            if (sheet) {
+                // A fall is a veil: fine strands, far longer than wide, that
+                // fall faster the further down; thick and white in its
+                // middle, thin where it has a free side (the rock shows
+                // through, between strands) and where it breaks up at its
+                // foot. Smooth and glassy for a hand's breadth under the lip.
+                let fallen = (flow.w - 0.51) / 0.49;
+                let slide = now * (240.0 + 160.0 * fallen);
+                let wide = textureSampleLevel(cloud_tex, detail_samp, vec3<f32>(w.x / 46.0, (high + slide) / 1400.0, w.y / 46.0), 0.0);
+                let fine = textureSampleLevel(cloud_tex, detail_samp, vec3<f32>(w.x / 15.0, (high + slide * 1.2) / 520.0, w.y / 15.0) + vec3<f32>(0.37), 0.0);
+                let strands = 0.6 * (1.0 - wide.g) + 0.4 * (1.0 - fine.b);   // about 0.2 to 0.9
+                let body = mix(0.42, 1.0, flow.y) * (1.0 - 0.3 * flow.z) * (1.0 - 0.75 * smoothstep(0.7, 1.0, fallen));
+                white = clamp((strands - 0.62 + 0.75 * body) * 2.4, 0.0, 1.0) * mix(0.75, 1.0, smoothstep(0.0, 0.12, fallen));
+                relief = 0.8 + 0.28 * smoothstep(0.3, 0.8, strands);
+                veil = 1.0;
+            }
+        }
         let fres = 0.02 + 0.98 * pow(1.0 - max(dot(-rd, nw), 0.0), 5.0);
         // Ripples bend the mirror image. A wavelet tilted toward you shows
         // what a flat mirror shows further down the screen, one tilted
@@ -627,8 +719,21 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // A thin bright line where water meets land.
         let edge = (1.0 - smoothstep(0.0, 6.0, depth)) * 0.25;
-        var surface = mix(under, image, fres) + vec3<f32>(edge) * sun_c * 0.3;
-        if (params.wx1.z > 0.0) {
+        var surface = mix(under, image, fres * shore) + vec3<f32>(edge) * sun_c * 0.3;
+        if (white > 0.0) {
+            // Foam is matt and white: lit by the sun and the sky like snow.
+            // (By a sky paler than the one overhead: all of it, not only the zenith.)
+            let ambient = mix(sky_up, vec3<f32>(dot(sky_up, vec3<f32>(0.3, 0.5, 0.2))), 0.55) * 1.25;
+            let foam = (sun_c * sun_seen * (0.2 + 0.8 * max(sun.y, 0.0)) + ambient) * 0.85;
+            surface = mix(surface, foam * relief, white);
+            // (Between the strands of a fall: what is behind it, a little whitened. Not a mirror.)
+            if (veil > 0.5) {
+                surface = mix(mix(bed, foam, 0.12), foam * relief, white);
+            }
+        }
+        surface = mix(bed, surface, shore);
+        // (Running water does not freeze over.)
+        if (params.wx1.z > 0.0 && flow.x < 0.5) {
             // Ice. The lake freezes from its shores in: the shallows first,
             // then further and further out, and last the deep middle. Thin
             // new ice is dark and you see the water through it; older ice
@@ -665,6 +770,31 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (g1.w > 0.0) {
         c = fogged(c, rd, g1.w);
     }
+    // Mist where a fall lands. Each landing has a ball of it (flow.rs),
+    // thickest in the middle: how much of it a ray passes through before it
+    // meets the ground has a closed form. It billows: the clouds' noise,
+    // rising through it and changing, makes it thicker here and thinner there.
+    if (params.mode == 0u) {
+        var through_mist = 0.0;
+        let until = select(1e6, g1.w, g1.w > 0.0);
+        for (var k = 0; k < 8; k++) {
+            let ball = params.mist[k];
+            if (ball.w <= 0.0) { break; }
+            let along = dot(ball.xyz, rd);
+            let off2 = dot(ball.xyz, ball.xyz) - along * along;
+            let r = ball.w * 0.6;
+            // (tanh for the error function: near enough.)
+            let part = 0.5 * (tanh(1.2 * (min(until, 1e5) - along) / r) + tanh(1.2 * along / r));
+            let now = params.prev_right.w;
+            let p = vec3<f32>(cam_xz().x, cam_alt(), cam_xz().y) + rd * clamp(along, 0.0, until);
+            let puff = froth(vec3<f32>(p.x / 260.0 + now * 0.02, (p.y - now * 30.0) / 260.0, p.z / 260.0 - now * 0.015));
+            through_mist += exp(-off2 / (r * r)) * max(part, 0.0) * (0.35 + 1.3 * smoothstep(0.3, 0.85, puff)) * min(ball.w / 110.0, 1.3);
+        }
+        if (through_mist > 0.0) {
+            let mist = sun_c * max(sun.y, 0.0) * 0.45 + sky_up * 0.9;
+            c = mix(c, mist, (1.0 - exp(-through_mist * 1.1)) * 0.85);
+        }
+    }
     // The clouds, over the sky and over whatever stands in or behind them
     // (as far as that thing, so a peak in the cloud fades into it and is
     // not cut off). They take on the blue of distance like anything else.
@@ -696,6 +826,13 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ------------------------------------------- pass 4: anti-aliasing ---
+// Foam and spray: the clouds' noise at p, two sizes of it. About 0.2 to 1.
+fn froth(p: vec3<f32>) -> f32 {
+    let s = textureSampleLevel(cloud_tex, detail_samp, p, 0.0);
+    let fine = textureSampleLevel(cloud_tex, detail_samp, p * 3.7 + vec3<f32>(0.3, 0.6, 0.1), 0.0);
+    return 0.55 * (1.0 - s.g) + 0.25 * s.a + 0.35 * (1.0 - fine.b);
+}
+
 // Temporal anti-aliasing. Every frame the camera looks through a slightly
 // different point of each pixel (a sub-pixel shift set by main.rs), and each
 // pixel is blended with what the same spot of the world showed last frame.
@@ -769,7 +906,7 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     // then blends with exactly itself.
     let g1 = geo_pos(gid.xy);
     let rd = centre_dir(gid.xy);
-    let tw = water_t(rd, g1.w);
+    let tw = water_t(gid.xy, rd, g1.w);
     var q = rd;
     var w_min = 0.05;
     if (tw > 0.0) {

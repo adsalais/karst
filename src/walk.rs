@@ -140,8 +140,22 @@ impl Walker {
 
     fn substep(&mut self, mut feet: DVec3, wish: DVec3, jump: bool, dt: f64) -> DVec3 {
         // Swimming: float with the head above water instead of falling.
-        let swimming = feet.y + 125.0 < t::WATER as f64;
+        // (The water is the lake's level, or a river's where one stands higher.)
+        // (Rivers are voxel water now, see flow.rs: not swum in yet.)
+        let river: Option<(f32, (f32, f32))> = None;
+        let water = river.map_or(t::WATER, |(top, _)| top) as f64;
+        let swimming = feet.y + 125.0 < water;
         let speed_scale = if swimming { 0.55 } else { 1.0 };
+        // A river carries you along: with all its speed when you swim, less
+        // the shallower you stand in it (nothing at the ankles).
+        if let Some((_, v)) = river {
+            let held = ((water - feet.y - 15.0) / 110.0).clamp(0.0, 1.0);
+            for d in [DVec3::new(v.0 as f64 * held * dt, 0.0, 0.0), DVec3::new(0.0, 0.0, v.1 as f64 * held * dt)] {
+                if held > 0.0 && self.fits(feet + d) {
+                    feet += d;
+                }
+            }
+        }
 
         // Horizontal: each axis on its own, so you slide along walls.
         for axis in 0..2 {
@@ -154,7 +168,7 @@ impl Walker {
 
         // Vertical.
         if swimming {
-            self.vy = ((t::WATER as f64 - 128.0) - feet.y) * 3.0;
+            self.vy = ((water - 128.0) - feet.y) * 3.0;
             if jump {
                 self.vy += 60.0;
             }

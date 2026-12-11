@@ -5,6 +5,7 @@
 #   day.webp      a summer day, midnight to midnight
 #   smiley.jpg    a smiling face dug into the lawn with the digging tool
 #   voxels.jpg    the films' view as the voxels it is made of
+#   river.jpg     a fall of the river above the lake
 # Needs ffmpeg (with libwebp) and a few minutes. Nothing else is touched:
 # the face is dug in memory only, not saved to edits.bin.
 #
@@ -16,6 +17,7 @@ OUT=docs/media
 TMP=target/readme-media
 VIEW=" -39.0,2.4,408.6,5.68,0.12"      # the films' viewpoint: x, metres above the ground, z, turn, tilt
 LAWN=" -42,5.5,404,4.9,-1.0"           # looking down at the lawn, for the face
+FALL=" -343,3,676,-0.2,0.05"           # up the last fall of the river that runs into the home lake
 if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libwebp; then
     echo "readme-media: ffmpeg with libwebp is needed (https://ffmpeg.org)" >&2
     exit 1
@@ -52,5 +54,6 @@ case $want in all|weather) film weather 450 20 8 ;; esac
 case $want in all|stills)
     still smiley "$LAWN" --smiley 180
     still voxels "$VIEW" --voxel-view
+    still river "$FALL"
     ;;
 esac

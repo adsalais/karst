@@ -213,6 +213,7 @@ struct Slot {
     idx_count: u32,
     /// How many of those indices are one-sided triangles (they come first).
     one_sided: u32,
+    water: u32,
     /// Drawn with a fade-out toward the camera, because the finer ring covers it there.
     fade: bool,
 }
@@ -308,7 +309,7 @@ impl Streamer {
             origins: vec![IVec3::ZERO; num_rings],
             inited: false,
             cam: DVec3::ZERO,
-            slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, fade: false }; n],
+            slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, water: 0, fade: false }; n],
             meshed: vec![0; n.div_ceil(64)],
             // Everything starts "not loaded".
             grid: vec![NOT_LOADED; n],
@@ -507,6 +508,9 @@ impl Streamer {
     /// Recentre the rings on the camera (position in cm).
     pub fn set_camera(&mut self, cam: DVec3) {
         self.cam = cam;
+        if self.mesh && self.base <= crate::flow::L {
+            crate::flow::camera(cam, &self.ops, crate::flow::L - self.base);
+        }
         let mut moved = false;
         for ring in 0..self.num_rings {
             let size = (CHUNK * self.cell(ring)) as f64;
@@ -692,6 +696,7 @@ impl Streamer {
             self.slots[i].idx = Some(ia);
             self.slots[i].idx_count = d.idx.len() as u32;
             self.slots[i].one_sided = d.one_sided;
+            self.slots[i].water = d.water;
             gpu.write_verts(va.0, &d.verts);
             gpu.write_idx(ia.0, &d.idx);
             let fade = self.wants_fade(ring, c);
@@ -705,6 +710,10 @@ impl Streamer {
     /// Apply finished chunks (up to a time budget) and upload what changed.
     /// Returns true if the scene changed.
     pub fn pump(&mut self, gpu: &mut Renderer, budget: Duration) -> bool {
+        // The running water's surface, when the simulation has a new one (flow.rs).
+        if let Some(m) = crate::flow::take_mesh() {
+            gpu.set_flow(&m.verts, &m.idx, &m.inst, m.draws);
+        }
         let t0 = Instant::now();
         let mut changed = false;
         while let Ok(res) = self.rx.try_recv() {
@@ -882,6 +891,7 @@ impl Streamer {
     pub fn edit(&mut self, op: Op) {
         self.ops.write().unwrap().push(op);
         self.invalidate(&[op]);
+        crate::flow::edited(op);
     }
 
     /// Regenerate the resident chunks these edits touch. Each chunk is queued
@@ -924,6 +934,7 @@ impl Streamer {
         let old = std::mem::replace(&mut *self.ops.write().unwrap(), new);
         touched.extend_from_slice(old.all());
         self.invalidate(&touched);
+        crate::flow::reloaded();
     }
 
     pub fn gpu_bytes_used(&self) -> u64 {
@@ -1009,7 +1020,7 @@ impl Streamer {
                         continue;
                     }
                 }
-                found.push((z, Draw { first_index: ia.0, index_count: slot.idx_count, one_sided: slot.one_sided, base_vertex: va.0 as i32, instance: i as u32 }));
+                found.push((z, Draw { first_index: ia.0, index_count: slot.idx_count, one_sided: slot.one_sided, water: slot.water, base_vertex: va.0 as i32, instance: i as u32 }));
             }
         }
         // Nearest first: what is drawn later and lies behind is then rejected
