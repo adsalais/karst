@@ -470,8 +470,14 @@ impl Weather {
                 self.ice = ease(ramp(0.42, 0.62, u)) * (1.0 - ease(ramp(0.82, 0.96, t)));
             }
             _ => {
-                (month, hour, drift) = (5.5, 24.0 * t, 0.6);
-                self.now = 0.24;
+                // (The date runs back as the hour runs on, so the film's day is
+                // one instant of the year: left to the calendar the moon is 12
+                // degrees further along its path at the second midnight than
+                // at the first, and jumped back where the film starts over.
+                // For the same reason the sky is clear at both midnights:
+                // the clouds have drifted on and would jump too.)
+                (month, hour, drift) = (5.5 - t / 30.0, 24.0 * t, 0.6);
+                self.now = 0.24 * ease(ramp(0.03, 0.2, t)) * (1.0 - ease(ramp(0.8, 0.97, t)));
                 self.temp = Self::mean_temp(month) + 4.5 * ((hour - 15.0) / 24.0 * std::f32::consts::TAU).cos();
                 self.mist = 0.55 * (1.0 - ((hour - 6.3) / 2.2).abs()).max(0.0);
             }

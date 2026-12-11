@@ -21,6 +21,18 @@ About 15,000 lines of Rust and WGSL, no engine. An RTX 3060 laptop GPU
 runs it at about 65 frames a second at 720p. How it all works is in the
 [technical notes](docs/TECHNICAL.md).
 
+## Day and night
+
+![A summer day from midnight to midnight](docs/media/day.webp)
+
+All light is traced each frame at half resolution: sun visibility to a
+random point of the disc, one bounce path continued by chance, a shadow
+ray to the lamp in the house. Sun light filters through foliage instead of
+stopping at it. Exposure follows the picture like an eye, part of the way.
+At night the star sphere turns about a pole 48° up, once a day plus once a
+year; the moon has a 29.5-day cycle on its own tilted path, so it rises at
+a different hour and place each night; meteors come in two showers a year.
+
 ## Seasons
 
 ![A year by the lake, from summer to summer](docs/media/seasons.webp)
@@ -52,18 +64,6 @@ each lit point sends a ray up into the wind and averages the last 64
 answers, so nothing settles under a roof and less under a tree. It is
 6 °C colder per 100 m, so rain at the lake is snow on the mountain.
 
-## Day and night
-
-![A summer day from midnight to midnight](docs/media/day.webp)
-
-All light is traced each frame at half resolution: sun visibility to a
-random point of the disc, one bounce path continued by chance, a shadow
-ray to the lamp in the house. Sun light filters through foliage instead of
-stopping at it. Exposure follows the picture like an eye, part of the way.
-At night the star sphere turns about a pole 48° up, once a day plus once a
-year; the moon has a 29.5-day cycle on its own tilted path, so it rises at
-a different hour and place each night; meteors come in two showers a year.
-
 ## Destructible
 
 ![A smiling face dug into the lawn](docs/media/smiley.jpg)
@@ -77,9 +77,9 @@ that log. This face is 59 of them, made by `--smiley`.
 
 ## Voxels underneath
 
-![The same view as the voxels it is made of](docs/media/voxels.jpg)
+![The view of the films above, as the voxels it is made of](docs/media/voxels.jpg)
 
-The same view with `V`: primary rays traced through the 64-trees instead
+The view of the films above with `V`: primary rays traced through the 64-trees instead
 of the mesh. These are the voxels every shadow, bounce and reflection in
 the other pictures was traced against. Each is 4 cm here, 16 cm from 33 m,
 64 cm from 133 m. Grass blades and leaf sprigs are mesh-only detail.
