@@ -329,15 +329,8 @@ surface's slope comes from neighbouring pixels. Ripples are carried by
 the flow (drawn twice, half a beat apart, cross-faded); foam appears
 where the mesh says the water is white, patterned by the clouds' 3D
 noise (carried by the stream, sliding down a fall) and shaded as relief
-by a second look-up towards the sun. A fall is a veil of strands (the
-same noise drawn out 30 times longer than wide, falling faster further
-down), thick in the middle, thin at a free side and at its foot, with
-what is behind showing between strands; `fs_water` cuts strands out of
-its outer sheets. Mist: `flow.rs` gathers where falls of half a metre
-and more land, a ball for each 1.3 m square (radius 30 to 260 cm by
-how much falls); the eight nearest go to `composite`, which works out
-how much of each a ray passes through before the ground (closed form)
-and billows it with the clouds' noise rising. Mirror rays and the view of
+by a second look-up towards the sun. `fs_water` cuts falling holes in a
+fall's outer sheets and dissolves all three towards the foot. Mirror rays and the view of
 the bare voxels still use the lakes' level as a plane.
 
 ## Night sky

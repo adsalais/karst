@@ -303,7 +303,6 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
         wx,
         snow,
         sky,
-        mist: flow::mist(cam.pos),
         rings: st.ring_uniforms(cam.pos),
     }
 }

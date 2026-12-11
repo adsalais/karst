@@ -516,22 +516,21 @@ fn fall_noise(p: vec3<f32>, wrap: vec3<i32>) -> f32 {
 // (how far down the fall, 0.51 to 1), n.x 0 at a free side edge, n.y which
 // sheet (0 the innermost, 1 the outermost). Holes are cut in the outer
 // sheets, long ones that fall with the water, more of them in the
-// outermost and at a free side: strands of water in front of the fall.
-// (How thick the veil is, and that it thins out at its sides and its
-// foot, is the shading's work: `composite`.)
+// outermost, at a free side and towards the foot, where the innermost
+// dissolves too. Without them a fall was a smooth board with ruled sides
+// that ended in a saw's edge, where each column of it met the rock.
 @fragment
 fn fs_water(v: VOut) -> @location(0) vec4<f32> {
     if (v.n.z > 0.5) {
-        // (Strands: 6 cm across and metres long, falling.)
-        let q = vec3<f32>(v.wp.x / 8.0, (v.wp.y + params.prev_right.w * 300.0) / 256.0, v.wp.z / 8.0);
-        let noise = 0.65 * fall_noise(q, vec3<i32>(255, 7, 255)) + 0.35 * fall_noise(q * 2.0 + 0.5, vec3<i32>(511, 15, 511));
+        let down = (v.n.z - 0.51) / 0.49;
+        let q = vec3<f32>(v.wp.x / 8.0, (v.wp.y + params.prev_right.w * 300.0) / 64.0, v.wp.z / 8.0);
+        let noise = 0.65 * fall_noise(q, vec3<i32>(255, 31, 255)) + 0.35 * fall_noise(q * 2.0 + 0.5, vec3<i32>(511, 63, 511));
         let outer = step(0.25, v.n.y);
-        let cut = outer * (0.32 + 0.26 * v.n.y + (1.0 - v.n.x) * 0.2);
+        let cut = outer * (0.3 + 0.3 * v.n.y + (1.0 - v.n.x) * 0.3) + smoothstep(0.7, 1.0, down) * 0.9;
         if (noise < cut) {
             discard;
         }
-        // (For the velocity: how far from a free side edge, and which sheet. The shader thins the veil by them.)
-        return vec4<f32>(length(v.rel), v.n.x, v.n.y, v.n.z);
+        return vec4<f32>(length(v.rel), 0.0, 0.0, v.n.z);
     }
     return vec4<f32>(length(v.rel), v.n.xy * 508.0, v.n.z);
 }
