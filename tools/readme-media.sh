@@ -4,7 +4,7 @@
 #   weather.webp  a winter noon: sunshine, rain, snow, a blizzard, sunshine, thaw
 #   day.webp      a summer day, midnight to midnight
 #   smiley.jpg    a smiling face dug into the lawn with the digging tool
-#   voxels.jpg    the same view as the voxels it is made of
+#   voxels.jpg    the films' view as the voxels it is made of
 # Needs ffmpeg (with libwebp) and a few minutes. Nothing else is touched:
 # the face is dug in memory only, not saved to edits.bin.
 #
@@ -35,21 +35,22 @@ film() {  # name, pictures, pictures a second, frames rendered for each picture
     echo "wrote $OUT/$1.webp"
 }
 
-still() {  # name, extra options
+still() {  # name, viewpoint, extra options
     name=$1
-    shift
-    "$BIN" --screenshot "$TMP/$name.png" --width 1600 --height 900 --spp 96 --cam "$LAWN" --smiley 180 --tod 15.5 --weather 0.1 "$@"
+    view=$2
+    shift 2
+    "$BIN" --screenshot "$TMP/$name.png" --width 1600 --height 900 --spp 96 --cam "$view" --tod 15.5 --weather 0.1 "$@"
     ffmpeg -loglevel error -y -i "$TMP/$name.png" -q:v 3 "$OUT/$name.jpg"
     echo "wrote $OUT/$name.jpg"
 }
 
 want=${1:-all}
-case $want in all|seasons) film seasons 300 20 8 ;; esac
-case $want in all|weather) film weather 450 20 8 ;; esac
 # (Many frames to a picture for the day: with few, the moon left two paler moons behind it.)
 case $want in all|day) film day 280 20 30 ;; esac
+case $want in all|seasons) film seasons 300 20 8 ;; esac
+case $want in all|weather) film weather 450 20 8 ;; esac
 case $want in all|stills)
-    still smiley
-    still voxels --voxel-view
+    still smiley "$LAWN" --smiley 180
+    still voxels "$VIEW" --voxel-view
     ;;
 esac
