@@ -44,6 +44,12 @@ struct Params {
     wx5: vec4<f32>,        // rain's slant (x, z per cm of fall), sun rays in the haze, lightning held a few frames
     wx6: vec4<f32>,        // the weather number itself (0 clear to 1 storm), which word names it (see WEATHER_WORDS in blit.wgsl), how much of a blizzard it is where the camera stands
     snow: array<vec4<f32>, 4>,   // snow lying (cm) at 16 heights above the lake, 30 m apart
+    // The night sky (sky.rs).
+    sky0: vec4<f32>,       // the sky's first axis as a world direction (toward its spring point); w = the share of the moon's face that is lit
+    sky1: vec4<f32>,       // its second axis; w = how strong tonight's meteor shower is (0 to 1)
+    sky2: vec4<f32>,       // its pole; w = which shower (0 or 1)
+    sky3: vec4<f32>,       // toward the moon; w = its size (about 1)
+    sky4: vec4<f32>,       // toward the sun as the sky has it (it lights the moon)
     rings: array<Ring, 8>,
 };
 

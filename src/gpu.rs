@@ -72,6 +72,9 @@ pub struct Params {
     pub wx: [[f32; 4]; 7],
     /// Snow lying, cm, at 16 heights above the lake, 30 m apart.
     pub snow: [[f32; 4]; 4],
+    /// The night sky (sky.rs): its three axes as world directions (with, in w: the moon's lit share,
+    /// tonight's meteor shower 0 to 1, which shower), toward the moon (w: its size), toward the sky's sun.
+    pub sky: [[f32; 4]; 5],
     pub rings: [RingU; MAX_RINGS],
 }
 

@@ -11,7 +11,7 @@
 //!   F1             readout (frame time, GPU time per pass, triangles, memory)
 //!   F3 F4 F6       switch parallax grass / contact shadows / glossy reflections
 //!   F7             lighting detail: automatic / full / half / a third of the resolution
-//!   Left click     dig (smooth sphere)   Right click  build a brick block (sharp edges)
+//!   Left click     dig (smooth sphere, 50 cm radius to start with)   Right click  build a brick block (sharp edges)
 //!   V              switch between the smooth hybrid view and the pure voxel view
 //!   N              denoiser on / off     G  wind on / off (it only moves what is near you)
 //!   T              pause time (water, clouds, wind); paused + still = image refines to a clean still
@@ -36,7 +36,8 @@
 //!
 //! Headless screenshot:
 //!   voxel_terrain --screenshot out.png [--width 1280 --height 720 --spp 64]
-//!                 [--dig N --radius cm --build] [--fly metres] [--voxel-view]
+//!                 [--dig N --radius cm --build] [--smiley cm] [--fly metres] [--voxel-view]
+//!                 [--film seasons|weather|day --dump DIR --frames N --sub K]   (see tools/readme-media.sh)
 //!                 [--moving N] [--no-denoise]   (N frames with a moving camera; saves the last one)
 //!                 [--settle M]                  (the camera stands still for the last M of them)
 //!                 [--strafe CM | --turn RAD]    (per frame: step sideways only, or look around on the spot)
@@ -53,6 +54,7 @@ mod occlusion;
 mod showcase;
 mod shapes_gpu;
 mod shelter;
+mod sky;
 mod stream;
 mod terrain;
 mod trees;
@@ -80,6 +82,8 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 const CLOCK_WRAP: f64 = 6.0 * 3600.0;
 const EDITS_FILE: &str = "edits.bin";
 const PICK_RANGE_CM: f32 = 6000.0;
+/// How much wider than the brush a hole is dug (the brush itself is the half-size of a built block).
+const DIG_WIDER: f32 = 2.5;
 
 #[derive(Clone, Copy)]
 struct Camera {
@@ -156,7 +160,11 @@ impl Settings {
         if sun_el > -0.04 {
             (dir(sun_az, sun_el), false, sun_el.sin())
         } else {
-            (dir(sun_az + 2.8, 0.75 * ((h - 18.0) / 12.0 * pi).sin().abs()), true, sun_el.sin())
+            // The moon, wherever it is tonight (sky.rs). Below the horizon it
+            // gives no light: it is then handed on as lying just under it,
+            // which is all the shaders need to know.
+            let m = sky::at(self.month, h).moon;
+            (Vec3::new(m.x, m.y.max(-0.05), m.z).normalize(), true, sun_el.sin())
         }
     }
 }
@@ -236,6 +244,10 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
     let tan_half = (cam.fov_y * 0.5).tan();
     let (sun, moon, sun_h) = s.sky_light();
     let (wx, snow) = s.weather.uniforms(cam.pos, terrain::WATER as f64);
+    // (With the sun placed by hand the sky is that of the hour the clock would start from.)
+    let k = sky::at(s.month, s.tod.unwrap_or(17.2));
+    let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
+    let sky = [v4(k.axes[0], k.lit), v4(k.axes[1], k.shower), v4(k.axes[2], k.which), v4(k.moon, k.moon_size), v4(k.sun, 0.0)];
     let lamp = (s.lamp - cam.pos).as_vec3();
     // The lamp flame flickers a little.
     let flame = 0.9 + 0.06 * (time * 9.0).sin() + 0.04 * (time * 23.0).sin();
@@ -286,6 +298,7 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
         season: s.season(),
         wx,
         snow,
+        sky,
         rings: st.ring_uniforms(cam.pos),
     }
 }
@@ -515,7 +528,8 @@ impl App {
     fn edit(&mut self, build: bool) {
         let Some(st) = &mut self.streamer else { return };
         let t0 = Instant::now();
-        let Some(op) = click_op(st, &self.cam, self.brush, build) else {
+        // (A hole is dug two and a half times as wide as a block is built: 50 cm to begin with.)
+        let Some(op) = click_op(st, &self.cam, if build { self.brush } else { (self.brush * DIG_WIDER).min(400.0) }, build) else {
             println!("nothing within {} m of the crosshair", PICK_RANGE_CM / 100.0);
             return;
         };
@@ -1259,6 +1273,40 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
         wait_loaded(&mut st, &mut r);
         println!("edit r={:.0} cm: picked in {pick_ms:.1} ms, all levels rebuilt in {:.1} ms", op.r, t.elapsed().as_secs_f64() * 1000.0 - pick_ms);
     }
+    // Optional: `--smiley CM`: a smiling face of that radius dug into the
+    // ground at the crosshair, upright as seen from the camera. (For the
+    // README's picture of what the digging tool does.)
+    if let Some(size) = arg::<f32>(args, "--smiley") {
+        let Some(first) = click_op(&st, &cam, 10.0, false) else { panic!("--smiley: no ground at the crosshair") };
+        let (fwd, right, _) = cam.basis();
+        let away = Vec3::new(fwd.x, 0.0, fwd.z).normalize();
+        let right = Vec3::new(right.x, 0.0, right.z).normalize();
+        // (across, away, radius), in parts of the face's radius.
+        let mut dots: Vec<(f32, f32, f32)> = Vec::new();
+        for k in 0..44 {
+            let a = k as f32 / 44.0 * std::f32::consts::TAU;
+            dots.push((a.cos(), a.sin(), 0.10));
+        }
+        for side in [-1.0f32, 1.0] {
+            dots.push((0.36 * side, 0.30, 0.17));
+        }
+        for k in 0..13 {
+            let a = (205.0 + 130.0 * k as f32 / 12.0).to_radians();
+            dots.push((0.58 * a.cos(), 0.58 * a.sin() + 0.08, 0.11));
+        }
+        let s = st.cell(0);
+        for (x, y, rad) in dots {
+            let at = first.c.as_vec3() + (right * x + away * y) * size;
+            let from = DVec3::new(at.x as f64, first.c.y as f64 + size as f64 + 400.0, at.z as f64);
+            let ops = st.ops.read().unwrap().query(from.as_ivec3() - IVec3::splat(2000), from.as_ivec3() + IVec3::splat(2000));
+            if let Some((hit, _)) = chunk::pick(st.base, from, Vec3::NEG_Y, size * 2.0 + 800.0, &ops) {
+                // (Sunk a little, so that each makes a hole down to the soil and not a dimple in the grass.)
+                st.edit(Op { c: hit * s + IVec3::splat(s / 2) - IVec3::Y * (rad * size * 0.35) as i32, r: rad * size * 1.2, mat: terrain::AIR, shape: chunk::SPHERE });
+            }
+        }
+        wait_loaded(&mut st, &mut r);
+        println!("dug a smiley of radius {size:.0} cm at {:?}", first.c);
+    }
     if digs > 0 {
         let ops = st.ops.read().unwrap().all().to_vec();
         let path = std::env::temp_dir().join("vx_edits_check.bin");
@@ -1282,6 +1330,38 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
     let mut shelter = shelter::Shelter::new(settings.base, st.ops.clone());
     shelter.update(cam.pos, None);
     r.write_shelter(&shelter.for_gpu());
+    // `--film seasons|weather|day --dump DIR [--frames N] [--sub K]`: the
+    // pictures of an animation for the README, the camera still and the
+    // world moving on a script (see `Weather::film`). Each picture is the
+    // last of K rendered frames, so that light and anti-aliasing keep up.
+    if let Some(film) = arg::<String>(args, "--film") {
+        let dir: String = arg(args, "--dump").expect("--film needs --dump DIR");
+        std::fs::create_dir_all(&dir).expect("create the --dump folder");
+        let frames: u32 = arg(args, "--frames").unwrap_or(120);
+        let sub: u32 = arg(args, "--sub").unwrap_or(8);
+        let mut n = 0u32;
+        for f in 0..frames {
+            let (month, hour) = settings.weather.film(&film, f as f32 / frames as f32);
+            settings.month = month;
+            settings.tod = Some(hour);
+            // (The very first picture gets more frames: there is no history yet.)
+            for _ in 0..if f == 0 { 60 } else { sub } {
+                st.pump(&mut r, Duration::from_millis(2));
+                visible(&cam, &settings, &st, &mut r, settings.occlusion, &mut draws);
+                let p = make_params(&cam, &cam, history_cap(&settings, 0, false).min(if f == 0 { 32.0 } else { 14.0 }), time + n as f32 / 60.0, &settings, &st, w, h, n, 0, 0, ui);
+                r.trace_only(&p, &draws);
+                r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                n += 1;
+            }
+            let file = std::fs::File::create(format!("{dir}/f{f:04}.png")).expect("create the frame's png");
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&r.read_image()).unwrap();
+        }
+        println!("wrote {frames} pictures of the film '{film}' to {dir} in {:.1} s", t0.elapsed().as_secs_f64());
+        return;
+    }
     if moving > 0 {
         // Simulate walking and turning: every frame the camera moves, so each
         // frame gets one new sample per pixel. The image saved is the last frame.
