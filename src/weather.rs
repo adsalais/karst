@@ -19,7 +19,7 @@
 //!
 //! Nothing here jumps: every quantity eases toward where it is going, so
 //! the picture never changes from one frame to the next except in a flash
-//! of lightning. (See "Weather" in the README for how each is drawn.)
+//! of lightning. (See "Weather" in docs/TECHNICAL.md for how each is drawn.)
 
 use glam::{DVec2, DVec3, Vec3};
 
@@ -403,6 +403,85 @@ impl Weather {
         let sun_mean = self.sun_mean();
         self.light_moving = (sun_mean - self.sun_mean_prev).abs() > 0.0004 || self.flash_tail > 0.0;
         self.sun_mean_prev = sun_mean;
+    }
+
+    /// For the README's animations (`--film` in lib.rs): the weather put
+    /// where a script wants it, instead of left to evolve. `t` runs from 0
+    /// to 1 through the film; returns the month and the hour to show.
+    ///
+    /// - `seasons`: a year from midsummer to midsummer under a sky kept
+    ///   clear throughout, at two in the afternoon. The winter comes in
+    ///   cold and dry (frost, the lake freezing), then the snow builds up
+    ///   through January, lies in February and melts in March, sooner by
+    ///   the lake than on the heights. (Snow out of a blue sky: the film
+    ///   shows the ground's year, not the weather's.)
+    /// - `weather`: a January noon, mild and clear, then rain, then the cold
+    ///   turns it to snow and a blizzard, it clears over the snow, and a thaw
+    ///   brings the first picture back.
+    /// - `day`: a June day from midnight to midnight, fair, with a little
+    ///   mist at dawn.
+    pub fn film(&mut self, which: &str, t: f32) -> (f32, f32) {
+        let ramp = |a: f32, b: f32, x: f32| ((x - a) / (b - a)).clamp(0.0, 1.0);
+        let ease = |x: f32| x * x * (3.0 - 2.0 * x);
+        let (month, hour, drift);
+        self.mist = 0.0;
+        self.fog = 0.0;
+        self.rays = 0.0;
+        self.wet = 0.0;
+        self.ice = 0.0;
+        self.snow = [0.0; BANDS];
+        self.bolt = None;
+        self.flash_tail = 0.0;
+        match which {
+            "seasons" => {
+                (month, hour, drift) = (5.5 + 12.0 * t, 14.0, 0.0);
+                self.now = 0.0;
+                let x = month - 12.0; // months since the new year
+                // Colder than the calendar's mean in the depth of winter: a dry frost.
+                self.temp = Self::mean_temp(month) - 5.0 * ease(ramp(-1.2, 0.2, x)) * (1.0 - ease(ramp(2.0, 3.2, x)));
+                for (i, s) in self.snow.iter_mut().enumerate() {
+                    let high = i as f32;
+                    let lying = ease(ramp(0.35 - 0.14 * high, 1.7 - 0.10 * high, x)) * (1.0 - ease(ramp(2.1 + 0.16 * high, 3.1 + 0.2 * high, x)));
+                    *s = (26.0 + 3.0 * high) * lying;
+                }
+                self.ice = ease(ramp(-0.5, 0.7, x)) * (1.0 - ease(ramp(2.3, 3.2, x)));
+                // The thaw leaves the ground wet.
+                self.wet = 0.7 * ease(ramp(2.0, 2.6, x)) * (1.0 - ease(ramp(3.2, 3.9, x)));
+            }
+            "weather" => {
+                // A January noon: clear and mild, cloud, rain; then the cold
+                // comes down and the rain turns to snow, to a blizzard; it
+                // clears over the snow, and a thaw takes the snow away, so
+                // the last picture is the first again and the film loops.
+                (month, hour, drift) = (0.4, 13.0, 1.0);
+                let u = t / 0.8; // the storm takes the first four fifths, the thaw the rest
+                let rain = ease(ramp(0.05, 0.24, u));
+                let worse = ease(ramp(0.47, 0.56, u));
+                let clearing = ease(ramp(0.74, 0.95, u));
+                let thaw = ease(ramp(0.80, 0.97, t));
+                self.now = (0.82 * rain + 0.18 * worse) * (1.0 - clearing);
+                self.temp = 5.0 - 12.0 * ease(ramp(0.33, 0.45, u)) * (1.0 - ease(ramp(0.76, 0.86, t)));
+                self.wet = 0.9 * ease(ramp(0.18, 0.30, u)) * (1.0 - ease(ramp(0.40, 0.50, u)))
+                    + 0.8 * ease(ramp(0.80, 0.88, t)) * (1.0 - ease(ramp(0.93, 1.0, t)));
+                let fallen = ease(ramp(0.40, 0.80, u)) * (1.0 - thaw);
+                for (i, s) in self.snow.iter_mut().enumerate() {
+                    *s = (4.0 * i as f32).min(20.0) * ease(ramp(0.0, 2.0, i as f32)) + (46.0 + 2.0 * i as f32) * fallen;
+                }
+                self.ice = ease(ramp(0.42, 0.62, u)) * (1.0 - ease(ramp(0.82, 0.96, t)));
+            }
+            _ => {
+                (month, hour, drift) = (5.5, 24.0 * t, 0.6);
+                self.now = 0.24;
+                self.temp = Self::mean_temp(month) + 4.5 * ((hour - 15.0) / 24.0 * std::f32::consts::TAU).cos();
+                self.mist = 0.55 * (1.0 - ((hour - 6.3) / 2.2).abs()).max(0.0);
+            }
+        }
+        // The clouds move on a little with every picture.
+        self.drift = DVec2::new(0.94, 0.34) * (40000.0 + 260000.0 * (t * drift) as f64 + if which == "weather" { 700000.0 * ramp(0.05, 0.95, t) as f64 } else { 0.0 });
+        self.month = month;
+        self.sun_mean_prev = self.sun_mean();
+        self.light_moving = true;
+        (month, hour)
     }
 
     /// Puts mist, fog and sun rays where they are held, if they are.

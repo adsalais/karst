@@ -633,7 +633,7 @@ fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
             // sharpening it tripled every small wobble the anti-aliasing
             // leaves there, which showed as spots flaring up and fading in
             // thin foliage. Do not sharpen strong edges again without
-            // measuring that (`--dump`, see the README).
+            // measuring that (`--dump`, see docs/TECHNICAL.md).
             let edge = (luma(hi) - luma(lo)) / (luma(hi) + luma(lo) + 0.02);
             c = clamp(c + (c - (a + b + d + e) * 0.25) * SHARPEN * (1.0 - smoothstep(0.25, 0.7, edge)), lo, hi);
         }
