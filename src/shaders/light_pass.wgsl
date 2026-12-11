@@ -157,9 +157,22 @@ fn centre_dir(px: vec2<u32>) -> vec3<f32> {
 
 // ---------------------------------------------------------------- water ---
 
-// Distance along a camera ray to the water surface, or -1 if the ray reaches
-// a solid surface (at `dist`, or none if dist <= 0) first or never gets there.
-fn water_t(rd: vec3<f32>, dist: f32) -> f32 {
+// Water is drawn as a surface of its own after the ground (mesh.wgsl:
+// `fs_water`), into a picture that says for every pixel how far off the
+// water is, if there is any in front of the ground.
+//
+// What `water_t` found, for whoever shades the water: x > 0.5 if it is a
+// river (not a lake), then its velocity (x, z; cm/s) and how far across
+// the stream the point is; and how the surface slopes there (its rise per
+// cm along x and along z: nothing in a pool, steep in a fall).
+var<private> water_flow: vec4<f32>;
+var<private> water_slope: vec2<f32>;
+
+// The lakes' level as a plane: for rays that are not the camera's (a
+// mirror's), and for the view of the bare voxels, which has no meshes.
+// Distance along the ray, or -1 if it reaches a solid surface (at `dist`,
+// or none if dist <= 0) first or never gets there.
+fn lake_t(rd: vec3<f32>, dist: f32) -> f32 {
     let wy = params.sun_dir.w;
     if (wy >= 0.0 || rd.y > -1e-4) {
         return -1.0;
@@ -169,6 +182,33 @@ fn water_t(rd: vec3<f32>, dist: f32) -> f32 {
         return -1.0;
     }
     return t;
+}
+
+// Distance along the camera's ray through pixel `px` to the water's
+// surface, or -1 if there is none before the ground.
+fn water_t(px: vec2<u32>, rd: vec3<f32>, dist: f32) -> f32 {
+    water_flow = vec4<f32>(0.0);
+    water_slope = vec2<f32>(0.0);
+    if (params.mode == 1u) {
+        return lake_t(rd, dist);
+    }
+    let p = vec2<i32>(px);
+    let w = textureLoad(water_buf, p, 0);
+    if (w.x <= 0.0) {
+        return -1.0;
+    }
+    water_flow = vec4<f32>(select(0.0, 1.0, w.w > -0.5), w.yzw);
+    // The surface's slope, from where it is in the next pixel to the right and the next one down.
+    let a = textureLoad(water_buf, p + vec2<i32>(1, 0), 0).x;
+    let b = textureLoad(water_buf, p + vec2<i32>(0, 1), 0).x;
+    if (a > 0.0 && b > 0.0 && w.w > -0.5) {
+        let here = centre_dir(px) * w.x;
+        let n = cross(centre_dir(px + vec2<u32>(1u, 0u)) * a - here, centre_dir(px + vec2<u32>(0u, 1u)) * b - here);
+        if (abs(n.y) > 1e-4 * length(n)) {
+            water_slope = clamp(-n.xz / n.y, vec2<f32>(-4.0), vec2<f32>(4.0));
+        }
+    }
+    return w.x;
 }
 
 // Ripple normal at a point on the water (position in ring-0 cells).
@@ -479,7 +519,7 @@ fn job_advance() {
             let lsf = f32(light_scale());
             let spread = (vec2<f32>(rand(), rand()) + vec2<f32>(rand(), rand()) - 1.0) * select(MIRROR_SPREAD, MIRROR_SPREAD_STILL, camera_still());
             var rdw = pixel_dir(job_lp * light_scale(), (vec2<f32>(0.5) + spread) * lsf);
-            var twj = water_t(rdw, -1.0);
+            var twj = lake_t(rdw, -1.0);
             if (params.mode == 1u || twj <= 0.0) {
                 rdw = job_cam_rd;
                 twj = job_tw;
@@ -866,7 +906,7 @@ fn pixel_surface(lp: vec2<u32>) {
     px_info = info;
     px_grass = grass_w;
     px_rd = rd;
-    px_tw = water_t(rd, dist);
+    px_tw = water_t(vec2<u32>(fpx), rd, dist);
 }
 
 // Look up what history holds for the pixel's surface point, and decide
@@ -1239,7 +1279,7 @@ fn light_store(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (s.ok) {
         px_rd = px_rel / px_dist;
     }
-    px_tw = water_t(px_rd, px_dist);
+    px_tw = water_t(light_sample_px(lp), px_rd, px_dist);
     var h: Reuse;
     h.ok = e3.y > 0.5;
     h.L = hist_cur[i];

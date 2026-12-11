@@ -45,6 +45,8 @@ pub struct ChunkData {
     pub idx: Vec<u16>,
     /// How many of `idx` (from the start) belong to one-sided triangles; see `ChunkMesh`.
     pub one_sided: u32,
+    /// How many of `idx` (at the end) are the water's surface; see `water_mesh`.
+    pub water: u32,
 }
 
 /// A chunk's smooth mesh.
@@ -627,7 +629,7 @@ fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, lat: Option<&CaveLattice>, 
 /// Pack a mesh vertex. `flags`: bit 8 = hard edge, bit 9 = blade tip / leaf
 /// card. `extra` rides in the normal's spare byte (blade height, in 32nds
 /// of a cell).
-fn pack_x(p: Vec3, n: Vec3, mat: u8, flags: u16, extra: f32) -> Vert {
+pub(crate) fn pack_x(p: Vec3, n: Vec3, mat: u8, flags: u16, extra: f32) -> Vert {
     Vert {
         pos: ((p + 4.0) * 256.0).round().clamp(Vec3::ZERO, Vec3::splat(65535.0)).as_u16vec3().to_array(),
         mat: mat as u16 | flags,
@@ -1579,11 +1581,90 @@ fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLat
 /// Generate one chunk. `mesh` = also build the smooth mesh.
 /// `detail` = also scatter real grass blades over it: 2 at full density, 1 thinned out (for further away).
 pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail: u8) -> Option<ChunkData> {
-    let Mask::Mixed(cols, lat) = timed(1, || chunk_mask(l, cc, tile, ops)) else { return None };
-    let (nodes, mats) = timed(2, || tree_build(l, cc, tile, &cols, ops)).unwrap_or_default();
-    let ChunkMesh { verts, idx, one_sided, .. } = if mesh { mesh_chunk(l, cc, tile, &cols, lat.as_ref(), ops, detail) } else { Default::default() };
-    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided })
+    // (A chunk of nothing but air may still hold the surface of a lake.)
+    let (cols, lat) = match timed(1, || chunk_mask(l, cc, tile, ops)) {
+        Mask::Mixed(cols, lat) => (Some(cols), lat),
+        Mask::Air => (None, None),
+        Mask::Solid => return None,
+    };
+    let (nodes, mats) = cols.as_ref().and_then(|cols| timed(2, || tree_build(l, cc, tile, cols, ops))).unwrap_or_default();
+    let ChunkMesh { mut verts, mut idx, one_sided, .. } = match &cols {
+        Some(cols) if mesh => mesh_chunk(l, cc, tile, cols, lat.as_ref(), ops, detail),
+        _ => Default::default(),
+    };
+    let mut water = 0;
+    if mesh {
+        let (wv, wi) = water_mesh(l, cc, cols.as_deref());
+        // (Indices are 16 bits: in the rare chunk with no room left, no water.)
+        if !wi.is_empty() && verts.len() + wv.len() <= 65535 {
+            let base = verts.len() as u16;
+            verts.extend(wv);
+            idx.extend(wi.iter().map(|i| i + base));
+            water = wi.len() as u32;
+        }
+    }
+    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided, water })
 }
+
+/// The surface of the water in a chunk, as triangles: drawn after the
+/// ground, into a picture of their own (how far off the water is in each
+/// pixel), which the lighting and shading read.
+///
+/// Where the water stands and how high is `water::top_at`. There is a
+/// surface in a column if the cell just under that height is not solid: in
+/// this column or in one beside it, so that the surface reaches a cell into
+/// the shore and the ground's own mesh, which is smooth, cuts the
+/// waterline. `cols`: the chunk's padded occupancy (none: all air).
+///
+/// A vertex carries the water's velocity and how far across a stream it
+/// is where a normal would be (see `fs_water` in mesh.wgsl).
+pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u16>) {
+    let none = (Vec::new(), Vec::new());
+    if t::scene() != t::Scene::World {
+        return none;
+    }
+    let s = t::cell_size(l);
+    let sf = s as f32;
+    let oc = cc * CHUNK;
+    let rows = oc.y..oc.y + CHUNK;
+    // The cell just under a surface at height `w`.
+    let under = |w: f32| (w / sf).ceil() as i32 - 1;
+    // (Only the lakes: running water is voxels of its own, see flow.rs.)
+    if !rows.contains(&under(t::WATER)) {
+        return none;
+    }
+    let n = CHUNK as usize + 1;
+    let top: Vec<(f32, [f32; 3])> = vec![(t::WATER, [0.0, 0.0, -1.0]); n * n];
+    let open = |i: i32, j: i32, y: i32| match cols {
+        // (Padded by a cell on every side: column (i, j) is at (i + 1, j + 1), row y at bit y + 1.)
+        Some(cols) => cols[(i + 1) as usize + (j + 1) as usize * PAD] >> (y - oc.y + 1) & 1 == 0,
+        None => true,
+    };
+    let mut id = vec![u16::MAX; n * n];
+    let (mut verts, mut idx) = (Vec::new(), Vec::new());
+    for j in 0..CHUNK {
+        for i in 0..CHUNK {
+            let k = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].map(|(a, b)| a as usize + b as usize * n);
+            let y = under(0.25 * (top[k[0]].0 + top[k[1]].0 + top[k[2]].0 + top[k[3]].0));
+            if !rows.contains(&y) || !(open(i, j, y) || open(i - 1, j, y) || open(i + 1, j, y) || open(i, j - 1, y) || open(i, j + 1, y)) {
+                continue;
+            }
+            for &v in &k {
+                if id[v] == u16::MAX {
+                    id[v] = verts.len() as u16;
+                    let (w, f) = top[v];
+                    let p = Vec3::new((v % n) as f32, w / sf - oc.y as f32, (v / n) as f32);
+                    verts.push(pack_x(p, Vec3::new((f[0] / WATER_SPEED).clamp(-1.0, 1.0), (f[1] / WATER_SPEED).clamp(-1.0, 1.0), f[2]), t::WATER_SURFACE, 0, 0.0));
+                }
+            }
+            idx.extend([id[k[0]], id[k[2]], id[k[1]], id[k[1]], id[k[2]], id[k[3]]]);
+        }
+    }
+    (verts, idx)
+}
+
+/// The fastest water a vertex can say (cm/s): mesh.wgsl has the same number.
+pub(crate) const WATER_SPEED: f32 = 508.0;
 
 /// Find the first solid cell of level `l` along a ray, using exactly the
 /// occupancy the renderer was given. Returns (hit cell, empty cell before it).

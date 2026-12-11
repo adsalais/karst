@@ -64,6 +64,24 @@ each lit point sends a ray up into the wind and averages the last 64
 answers, so nothing settles under a roof and less under a tree. It is
 6 °C colder per 100 m, so rain at the lake is snow on the mountain.
 
+## Water
+
+![A fall of the river above the lake](docs/media/river.jpg)
+
+Rivers are a pure function of position: a hashed spring per square
+kilometre, routed to the cheapest lake by Dijkstra over a 48 m grid, its
+bed carved into the terrain and never rising. Width, depth and speed come
+from Manning's formula, steep reaches are stepped into pools and falls,
+and the shader turns speed, depth and slope into a calm clear stream, a
+foaming torrent or a white fall (foam where the Froude number passes 1).
+The water's surface is part of each chunk's mesh, drawn after the ground
+into a picture of its own that the lighting and shading read.
+
+Near the camera the running water is voxels of 16 cm that pass their
+water down and sideways (a first, plainly drawn version): it backs up
+behind a boulder or a built block, fills a hole dug in its bed and runs
+down a channel dug lower.
+
 ## Destructible
 
 ![A smiling face dug into the lawn](docs/media/smiley.jpg)
@@ -113,11 +131,13 @@ of keys and options is in the [technical notes](docs/TECHNICAL.md#running-option
 
 ## Also here
 
-- `tools/textures.sh`, `tools/trees.sh`: every material and every species
-  on a test lawn, through the same renderer.
+- `tools/viewer.sh` (`.cmd` on Windows): every material and every tree on
+  a test lawn, through the same renderer. Pick one from the list on the
+  left, zoom with the wheel, turn round it with the right button held,
+  and run the year to watch a tree through the seasons.
 - `tools/readme-media.sh`: renders everything on this page from the real
   program in headless mode (needs ffmpeg).
-- `cargo test --release`: 27 unit tests; `-- --ignored` adds two picture
+- `cargo test --release`: 32 unit tests; `-- --ignored` adds two picture
   tests against stored renders.
 - [docs/TECHNICAL.md](docs/TECHNICAL.md): the world, meshing, tracing,
   denoising, weather, the night sky, measured costs, known limits.

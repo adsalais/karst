@@ -75,6 +75,10 @@ pub struct Params {
     /// The night sky (sky.rs): its three axes as world directions (with, in w: the moon's lit share,
     /// tonight's meteor shower 0 to 1, which shower), toward the moon (w: its size), toward the sky's sun.
     pub sky: [[f32; 4]; 5],
+    /// The pictures of the rivers (water.rs): for each, its corner from the camera
+    /// (x, z; cm), a texel's size (cm) and how many texels it has to a side.
+    /// The mist at the feet of waterfalls (flow.rs): each a ball, its middle from the camera (cm) and its radius (cm; 0: none).
+    pub mist: [[f32; 4]; 8],
     pub rings: [RingU; MAX_RINGS],
 }
 
@@ -107,6 +111,8 @@ pub struct Draw {
     /// The first `one_sided` of those indices are triangles that only show
     /// their outer face; the rest show both (see `ChunkMesh`).
     pub one_sided: u32,
+    /// The last `water` of them are the water's surface, drawn in a pass of their own.
+    pub water: u32,
     pub base_vertex: i32,
     /// Slot index: selects the chunk's entry in the instance buffer.
     pub instance: u32,
@@ -114,6 +120,33 @@ pub struct Draw {
 
 /// The on-screen readout: 8 lines of 20 characters, stored after the image.
 pub const OVERLAY_CHARS: usize = 220;
+/// The viewer's list of samples, down the left of the window (drawn by
+/// `menu_panel` in blit.wgsl, which has the same numbers): at most this
+/// many lines of this many characters. In the buffer: eight numbers (see
+/// `write_menu`), the characters, then one number a line (1: a heading).
+pub const MENU_ROWS: usize = 64;
+pub const MENU_COLS: usize = 16;
+/// Its measures, in dots (a dot is `height / 360` pixels): the panel's
+/// width, where the first line starts, a line's height, and the scroll
+/// bar's left and right edges.
+pub const MENU_WIDTH: u32 = 76;
+pub const MENU_TOP: u32 = 8;
+pub const MENU_LINE: u32 = 9;
+pub const MENU_BAR: (u32, u32) = (71, 74);
+
+/// The readout's and the menu's lettering: a character's place in the font of blit.wgsl.
+fn glyph_code(ch: char) -> f32 {
+    (match ch {
+        '0'..='9' => ch as u32 - '0' as u32,
+        'A'..='Z' => ch as u32 - 'A' as u32 + 10,
+        'a'..='z' => ch as u32 - 'a' as u32 + 10,
+        '.' => 36,
+        ':' => 37,
+        '/' => 39,
+        '-' => 40,
+        _ => 38,
+    }) as f32
+}
 /// The squares drawn for falling rain and snow: 2 kinds x 3 grids x 16^3 cells x 2 to a cell (see `vs_fall` in blit.wgsl).
 const FALL_INSTANCES: u32 = 2 * 3 * 16 * 16 * 16 * 2;
 
@@ -141,6 +174,10 @@ struct GBuffer {
     pos: wgpu::TextureView,
     nrm: wgpu::TextureView,
     depth: wgpu::TextureView,
+    /// The water in front of the ground, per pixel: how far off its surface
+    /// is (below 0: none), its velocity (x, z; cm/s), and how far across a
+    /// stream the point is (-1: still water). See `fs_water` in mesh.wgsl.
+    water: wgpu::TextureView,
 }
 
 pub struct Renderer {
@@ -165,11 +202,17 @@ pub struct Renderer {
     accum_buf: wgpu::Buffer,
     /// Where no rain falls (shelter.rs), for the display pass.
     shelter_buf: wgpu::Buffer,
+    /// The viewer's list of samples (see `MENU_ROWS`), for the display pass.
+    menu_buf: wgpu::Buffer,
     /// Is anything falling (and the world on show)? Then the display pass draws it.
     fall_on: bool,
     verts_buf: wgpu::Buffer,
     idx_buf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
+    /// The running water's surface (flow.rs): vertices, indices, an instance
+    /// per chunk of water, and the draws (first index, count, first vertex, instance).
+    flow_bufs: Option<[wgpu::Buffer; 3]>,
+    flow_draws: Vec<(u32, u32, i32, u32)>,
     /// One draw record per visible chunk, so all chunks go to the GPU in one
     /// call. None if the GPU cannot do that (or VOXEL_NO_BATCH is set): then
     /// each chunk is its own draw call.
@@ -178,6 +221,8 @@ pub struct Renderer {
     /// away from the camera (solid ground, rock, walls), one that draws both
     /// sides (tree crowns, skirts, blades, leaves).
     mesh_pipeline: [wgpu::RenderPipeline; 2],
+    /// The water's surface, into `GBuffer::water`.
+    water_pipeline: wgpu::RenderPipeline,
     mesh_bg: wgpu::BindGroup,
     gbuffer: GBuffer,
     max_pool_bytes: u64,
@@ -375,6 +420,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 16,
+                    visibility: cs,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let trace_module = shader_module(&device, "lighting", shader(LIGHTING_PARTS));
@@ -408,13 +463,15 @@ impl Renderer {
         let accum_buf = Self::make_accum(&device, width, height);
         let shelter_buf = buffer("shelter", (crate::shelter::N * crate::shelter::N) as u64 * 8, wgpu::BufferUsages::STORAGE | dst);
         queue.write_buffer(&shelter_buf, 0, bytemuck::cast_slice(&[vec![-1.0e9f32; (crate::shelter::N * crate::shelter::N) as usize], vec![0.0; (crate::shelter::N * crate::shelter::N) as usize]].concat()));
+        // (All zeros: no menu.)
+        let menu_buf = buffer("menu", ((8 + MENU_ROWS * MENU_COLS + MENU_ROWS) * 4) as u64, wgpu::BufferUsages::STORAGE | dst);
         let verts_buf = buffer("mesh vertices", (32u64 << 20).min(max_mesh_bytes), VERT_USAGE);
         let idx_buf = buffer("mesh indices", (16u64 << 20).min(max_mesh_bytes), IDX_USAGE);
         let inst_buf = buffer("chunk instances", slots as u64 * 16, wgpu::BufferUsages::VERTEX | dst);
         let batch = device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) && std::env::var_os("VOXEL_NO_BATCH").is_none();
         println!("chunk draws: {}", if batch { "batched into one call" } else { "one call per chunk" });
         // Room for two draws per chunk: its one-sided and its two-sided triangles.
-        let indirect_buf = batch.then(|| buffer("chunk draws", slots as u64 * 40, wgpu::BufferUsages::INDIRECT | dst));
+        let indirect_buf = batch.then(|| buffer("chunk draws", slots as u64 * 60, wgpu::BufferUsages::INDIRECT | dst));
         let gbuffer = Self::make_gbuffer(&device, width, height);
         let occl = DepthReduce::new(&device, &gbuffer.pos, width, height);
         let hist = [Self::make_hist(&device, width, height), Self::make_hist(&device, width, height)];
@@ -474,6 +531,48 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         }));
+        // The water's surface: the same vertices, seen from above only (from
+        // under water there is no surface to shade), nearest first by the
+        // ground's own depth buffer, so that it is hidden by whatever
+        // stands in front of it.
+        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("water"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &mesh_module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 12,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Uint16x4, 1 => Snorm8x4],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 16,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![2 => Sint32x4],
+                    }),
+                ],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_module,
+                entry_point: Some("fs_water"),
+                compilation_options: Default::default(),
+                targets: &[Some(GPOS_FORMAT.into())],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: CULL_FACE, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let mesh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh bg"),
             layout: &mesh_bgl,
@@ -496,7 +595,7 @@ impl Renderer {
             };
             surface.configure(&device, &config);
             let (pipeline, fall, bgl) = Self::make_blit(&device, format);
-            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf, &gbuffer, &shelter_buf);
+            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf, &gbuffer, &shelter_buf, &menu_buf);
             SurfaceState { surface, config, pipeline, fall, bgl, bg, gamma_correct: format.remove_srgb_suffix() == format }
         });
 
@@ -524,7 +623,7 @@ impl Renderer {
             });
             let view = tex.create_view(&Default::default());
             let (pipeline, fall, bgl) = Self::make_blit(&device, format);
-            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf, &gbuffer, &shelter_buf);
+            let bg = Self::make_blit_bg(&device, &bgl, &params_buf, &accum_buf, &gbuffer, &shelter_buf, &menu_buf);
             Offscreen { tex, view, pipeline, fall, bgl, bg }
         });
 
@@ -545,12 +644,16 @@ impl Renderer {
             grid_buf,
             accum_buf,
             shelter_buf,
+            menu_buf,
             fall_on: false,
             verts_buf,
             idx_buf,
             inst_buf,
+            flow_bufs: None,
+            flow_draws: Vec::new(),
             indirect_buf,
             mesh_pipeline,
+            water_pipeline,
             mesh_bg,
             gbuffer,
             max_pool_bytes,
@@ -621,7 +724,7 @@ impl Renderer {
                 })
                 .create_view(&Default::default())
         };
-        GBuffer { pos: tex("g position", GPOS_FORMAT), nrm: tex("g normal", GNRM_FORMAT), depth: tex("depth", DEPTH_FORMAT) }
+        GBuffer { pos: tex("g position", GPOS_FORMAT), nrm: tex("g normal", GNRM_FORMAT), depth: tex("depth", DEPTH_FORMAT), water: tex("water", GPOS_FORMAT) }
     }
 
     /// Uploads the fine-detail textures (see `detail.rs`: rock, grain, fibre) with all their coarser versions.
@@ -725,6 +828,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&detail.0[2]) },
                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&detail.1) },
                     wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(cloud_noise) },
+                    wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&g.water) },
                 ],
             })
         };
@@ -737,7 +841,7 @@ impl Renderer {
         let both = fs | wgpu::ShaderStages::VERTEX; // the falling rain and snow are placed by the vertex shader
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit bgl"),
-            entries: &[uniform_entry(0, both), storage_entry(1, fs, true), wgpu::BindGroupLayoutEntry { visibility: fs, ..texture_entry(2) }, storage_entry(3, both, true)],
+            entries: &[uniform_entry(0, both), storage_entry(1, fs, true), wgpu::BindGroupLayoutEntry { visibility: fs, ..texture_entry(2) }, storage_entry(3, both, true), storage_entry(4, fs, true)],
         });
         let module = shader_module(&device, "display", shader(&[include_str!("shaders/blit.wgsl")]));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -793,6 +897,7 @@ impl Renderer {
         accum: &wgpu::Buffer,
         g: &GBuffer,
         shelter: &wgpu::Buffer,
+        menu: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit bg"),
@@ -803,6 +908,7 @@ impl Renderer {
                 // (How far away each pixel's surface is: rain and snow fall in front of it or behind.)
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&g.pos) },
                 wgpu::BindGroupEntry { binding: 3, resource: shelter.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: menu.as_entire_binding() },
             ],
         })
     }
@@ -823,10 +929,10 @@ impl Renderer {
             &self.cloud_noise,
         );
         if let Some(s) = &mut self.surface {
-            s.bg = Self::make_blit_bg(&self.device, &s.bgl, &self.params_buf, &self.accum_buf, &self.gbuffer, &self.shelter_buf);
+            s.bg = Self::make_blit_bg(&self.device, &s.bgl, &self.params_buf, &self.accum_buf, &self.gbuffer, &self.shelter_buf, &self.menu_buf);
         }
         if let Some(o) = &mut self.offscreen {
-            o.bg = Self::make_blit_bg(&self.device, &o.bgl, &self.params_buf, &self.accum_buf, &self.gbuffer, &self.shelter_buf);
+            o.bg = Self::make_blit_bg(&self.device, &o.bgl, &self.params_buf, &self.accum_buf, &self.gbuffer, &self.shelter_buf, &self.menu_buf);
         }
     }
 
@@ -853,6 +959,22 @@ impl Renderer {
     pub fn write_shelter(&self, top: &[f32]) {
         self.queue.write_buffer(&self.shelter_buf, 0, bytemuck::cast_slice(top));
     }
+    /// The viewer's list: the lines in view (`heading`: not to be chosen), which
+    /// of them is chosen and which is under the mouse (if any), and the scroll
+    /// bar's top and length as parts of the panel's height (no bar if the
+    /// length is 1 or more).
+    pub fn write_menu(&self, lines: &[(&str, bool)], chosen: Option<usize>, hover: Option<usize>, bar: (f32, f32)) {
+        let mut m = vec![38.0f32; 8 + MENU_ROWS * MENU_COLS + MENU_ROWS];
+        let n = lines.len().min(MENU_ROWS);
+        m[..8].copy_from_slice(&[1.0, n as f32, chosen.map_or(-1.0, |c| c as f32), bar.0, bar.1, hover.map_or(-1.0, |c| c as f32), 0.0, 0.0]);
+        for (row, (line, heading)) in lines.iter().take(n).enumerate() {
+            for (col, ch) in line.chars().take(MENU_COLS).enumerate() {
+                m[8 + row * MENU_COLS + col] = glyph_code(ch);
+            }
+            m[8 + MENU_ROWS * MENU_COLS + row] = *heading as u32 as f32;
+        }
+        self.queue.write_buffer(&self.menu_buf, 0, bytemuck::cast_slice(&m));
+    }
     /// Set the readout text (upper-case letters, digits, ". : / -"), one string
     /// per line; `None` hides it.
     pub fn write_overlay(&self, lines: Option<&[String]>) {
@@ -862,16 +984,7 @@ impl Renderer {
             Some(lines) => {
                 for (row, line) in lines.iter().take(OVERLAY_CHARS / 20).enumerate() {
                     for (col, ch) in line.chars().take(20).enumerate() {
-                        codes[row * 20 + col] = match ch {
-                            '0'..='9' => ch as u32 - '0' as u32,
-                            'A'..='Z' => ch as u32 - 'A' as u32 + 10,
-                            'a'..='z' => ch as u32 - 'a' as u32 + 10,
-                            '.' => 36,
-                            ':' => 37,
-                            '/' => 39,
-                            '-' => 40,
-                            _ => 38,
-                        } as f32;
+                        codes[row * 20 + col] = glyph_code(ch);
                     }
                 }
             }
@@ -898,6 +1011,29 @@ impl Renderer {
             let mut v = idx.to_vec();
             v.push(0);
             self.queue.write_buffer(&self.idx_buf, first as u64 * 2, bytemuck::cast_slice(&v));
+        }
+    }
+    /// Replaces the running water's surface.
+    pub fn set_flow(&mut self, verts: &[Vert], idx: &[u16], inst: &[[i32; 4]], draws: Vec<(u32, u32, i32, u32)>) {
+        self.flow_draws = draws;
+        if self.flow_draws.is_empty() {
+            return;
+        }
+        let mut idx = idx.to_vec();
+        if idx.len() % 2 == 1 {
+            idx.push(0);
+        }
+        let data: [&[u8]; 3] = [bytemuck::cast_slice(verts), bytemuck::cast_slice(&idx), bytemuck::cast_slice(inst)];
+        let fits = self.flow_bufs.as_ref().is_some_and(|b| (0..3).all(|i| b[i].size() >= data[i].len() as u64));
+        if !fits {
+            let usage = [VERT_USAGE, IDX_USAGE, VERT_USAGE];
+            self.flow_bufs = Some(std::array::from_fn(|i| {
+                self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("running water"), size: (data[i].len() as u64 * 3 / 2).next_multiple_of(4).max(1024), usage: usage[i], mapped_at_creation: false })
+            }));
+        }
+        let bufs = self.flow_bufs.as_ref().unwrap();
+        for i in 0..3 {
+            self.queue.write_buffer(&bufs[i], 0, data[i]);
         }
     }
     pub fn write_instance(&self, slot: usize, data: [i32; 4]) {
@@ -981,6 +1117,10 @@ impl Renderer {
 
     fn encode_frame(&self, enc: &mut wgpu::CommandEncoder, params: &Params, draws: &[Draw]) {
         self.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
+        // Each chunk's water, for the pass after the ground's.
+        let wet = || draws.iter().filter(|d| d.water > 0).map(|d| (d.first_index + d.index_count - d.water, d.water, d.base_vertex, d.instance));
+        // (Where the water's records start in the buffer of draws, and how many there are.)
+        let mut wet_records = (0u64, 0u32);
         {
             // 1. Chunk meshes -> G-buffer. Position alpha < 0 marks "no geometry" (sky).
             let clear = |view| {
@@ -1005,7 +1145,7 @@ impl Renderer {
                 timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
                     query_set: &t.set,
                     beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: Some(1),
+                    end_of_pass_write_index: None,   // (the water's pass, next, ends the measure)
                 }),
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -1019,7 +1159,7 @@ impl Renderer {
                 // (first index, index count, base vertex, instance), nearest chunk first.
                 let part = |two_sided: bool| {
                     draws.iter().filter_map(move |d| {
-                        let (first, count) = if two_sided { (d.first_index + d.one_sided, d.index_count - d.one_sided) } else { (d.first_index, d.one_sided) };
+                        let (first, count) = if two_sided { (d.first_index + d.one_sided, d.index_count - d.one_sided - d.water) } else { (d.first_index, d.one_sided) };
                         (count > 0).then_some((first, count, d.base_vertex, d.instance))
                     })
                 };
@@ -1030,6 +1170,8 @@ impl Renderer {
                     let n_one = args.len() as u32 / 5;
                     args.extend(part(true).flat_map(record));
                     let n_two = args.len() as u32 / 5 - n_one;
+                    args.extend(wet().flat_map(record));
+                    wet_records = ((n_one + n_two) as u64 * 20, args.len() as u32 / 5 - n_one - n_two);
                     self.queue.write_buffer(buf, 0, bytemuck::cast_slice(&args));
                     for (pipeline, offset, n) in [(&self.mesh_pipeline[0], 0, n_one), (&self.mesh_pipeline[1], n_one as u64 * 20, n_two)] {
                         if n > 0 {
@@ -1044,6 +1186,54 @@ impl Renderer {
                             pass.draw_indexed(first..first + count, base, inst..inst + 1);
                         }
                     }
+                }
+            }
+        }
+        {
+            // 1b. The water's surface, where it is nearer than the ground.
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("water"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.gbuffer.water,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: -1.0, g: 0.0, b: 0.0, a: 0.0 }), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.gbuffer.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(1),
+                }),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if wet().next().is_some() {
+                pass.set_pipeline(&self.water_pipeline);
+                pass.set_bind_group(0, &self.mesh_bg, &[]);
+                pass.set_vertex_buffer(0, self.verts_buf.slice(..));
+                pass.set_vertex_buffer(1, self.inst_buf.slice(..));
+                pass.set_index_buffer(self.idx_buf.slice(..), wgpu::IndexFormat::Uint16);
+                if let Some(buf) = &self.indirect_buf {
+                    pass.multi_draw_indexed_indirect(buf, wet_records.0, wet_records.1);
+                } else {
+                    for (first, count, base, inst) in wet() {
+                        pass.draw_indexed(first..first + count, base, inst..inst + 1);
+                    }
+                }
+            }
+            if let Some(bufs) = self.flow_bufs.as_ref().filter(|_| !self.flow_draws.is_empty()) {
+                pass.set_pipeline(&self.water_pipeline);
+                pass.set_bind_group(0, &self.mesh_bg, &[]);
+                pass.set_vertex_buffer(0, bufs[0].slice(..));
+                pass.set_vertex_buffer(1, bufs[2].slice(..));
+                pass.set_index_buffer(bufs[1].slice(..), wgpu::IndexFormat::Uint16);
+                for &(first, count, base, inst) in &self.flow_draws {
+                    pass.draw_indexed(first..first + count, base, inst..inst + 1);
                 }
             }
         }

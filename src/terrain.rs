@@ -52,6 +52,8 @@ pub const CAMPHOR_SHADE: u8 = 27;
 pub const PINE_SHADE: u8 = 28;
 pub const FIR_SHADE: u8 = 29;
 pub const PINE_BARK: u8 = 30;
+/// Not a solid: the mark on the vertices of a water surface (see `chunk::water_mesh`).
+pub const WATER_SURFACE: u8 = 31;
 
 /// Materials that keep flat faces and sharp edges when meshed.
 pub fn is_hard(m: u8) -> bool {
@@ -233,12 +235,13 @@ pub fn base_height(x: i32, z: i32) -> f32 {
     // Level the ground under and around the house, blending out over 8 m.
     let d = ((x - HOUSE_X).abs() - 400).max((z - HOUSE_Z).abs() - 320).max(0);
     if d >= 800 {
-        return h;
+        // The rivers' beds and banks are cut into the land (water.rs).
+        return crate::water::carve(x, z, h);
     }
     lerp(natural_height(HOUSE_X, HOUSE_Z), h, smoothstep(0.0, 800.0, d as f32))
 }
 
-fn natural_height(x: i32, z: i32) -> f32 {
+pub fn natural_height(x: i32, z: i32) -> f32 {
     let b = fbm(x, z, 40960, 5, SEED);
     let hills = 7000.0 + b * 7500.0 + fbm(x, z, 6400, 3, SEED ^ 77) * 650.0;
     let mask = smoothstep(-0.12, 0.28, fbm(x.wrapping_add(137_000), z.wrapping_sub(42_000), 81920, 3, SEED ^ 0xAB));
@@ -282,15 +285,14 @@ pub fn grass_height(x: i32, z: i32, ground: f32) -> f32 {
 
 pub use crate::showcase::Scene;
 static SCENE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// Choose what the generator makes: the world, or one of the showcases
+/// Choose what the generator makes: the world, or the viewer's lawn
 /// (see showcase.rs). To be called once, before anything is generated.
 pub fn set_scene(s: Scene) {
     SCENE.store(s as u8, std::sync::atomic::Ordering::Relaxed);
 }
 pub fn scene() -> Scene {
     match SCENE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => Scene::Materials,
-        2 => Scene::Trees,
+        1 => Scene::Viewer,
         _ => Scene::World,
     }
 }
@@ -313,7 +315,7 @@ fn litter_noise(x: i32, z: i32) -> f32 {
 /// shader lets the soil's colour through: see `mark_cover` in chunk.rs).
 pub fn grass_cover(x: i32, z: i32) -> f32 {
     if scene() != Scene::World {
-        return crate::showcase::grass_cover(scene(), x, z);
+        return crate::showcase::grass_cover(x, z);
     }
     let by_soil = 1.0 - smoothstep(DIRT_AT - 0.30, DIRT_AT, dirt_noise(x, z));
     let wood = smoothstep(0.38, 0.45, forest(x, z));
@@ -438,11 +440,13 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
             let to_rock = 0.8 - 0.45 * smoothstep(19000.0, 27000.0, h) - (slope[i] + wander * 0.18);
             let rocky = to_rock < 0.0;
             let kind = if scene() != Scene::World {
-                crate::showcase::kind_at(scene(), px, pz)
+                crate::showcase::kind_at(px, pz)
             } else if h > SNOW_LINE + noise2i(px, pz, 1400, SEED ^ 0x5A0) * 1500.0 {
                 if slope[i] > 1.5 { K_ROCK } else { K_SNOW }
             } else if h < WATER + 110.0 {
                 K_SAND
+            } else if let Some(bed) = crate::water::bed_kind(px, pz) {
+                bed
             } else if rocky {
                 K_ROCK
             } else if dirt_noise(px, pz) > DIRT_AT {
@@ -806,6 +810,10 @@ fn boulder(gx: i32, gz: i32, min_r: f32, out: &mut Vec<Prim>) {
     if r < min_r {
         return;
     }
+    // None in a river's bed or reaching into it (the largest lobe ends 2.3 radii from the middle).
+    if crate::water::near_bed(x, z, r * 2.3) {
+        return;
+    }
     let ground = surface_height(x, z);
     if roll >= chance && ground > WATER + 170.0 {
         return;
@@ -841,7 +849,7 @@ pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
     let lo = Vec3::new(x0 as f32, -1e9, z0 as f32);
     let hi = Vec3::new(x1 as f32, 1e9, z1 as f32);
     if scene() != Scene::World {
-        crate::showcase::shapes(scene(), s, (x0, z0), (x1, z1), &mut out);
+        crate::showcase::shapes(s, (x0, z0), (x1, z1), &mut out);
         return out;
     }
     let mut all = Vec::new();

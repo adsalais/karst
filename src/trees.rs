@@ -776,7 +776,7 @@ pub fn spread(sp: Species) -> f32 {
 
 /// Can a tree stand here? Returns the ground height if so.
 fn ground_for_tree(x: i32, z: i32, clear_of_house: i32) -> Option<f32> {
-    if t::near_house(x, z, clear_of_house) {
+    if t::near_house(x, z, clear_of_house) || crate::water::in_bed(x, z) {
         return None;
     }
     let ground = t::surface_height(x, z);

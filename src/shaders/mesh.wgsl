@@ -490,3 +490,48 @@ fn fs(v: VOut) -> FOut {
     o.nrm = vec4<f32>(n, v.grass);
     return o;
 }
+
+// The water's surface (chunk.rs: `water_mesh`), drawn after the ground and
+// hidden by it: how far off it is, its velocity (x, z; cm/s) and how far
+// across a stream the point is (-1: still water). A water vertex carries
+// those where another has its normal.
+// Noise for the holes in a fall's sheets: smooth, 0 to 1, the same again
+// every `wrap` + 1 steps (a vertex's place in the world wraps every 20.48 m).
+fn fall_noise(p: vec3<f32>, wrap: vec3<i32>) -> f32 {
+    let i = vec3<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    var sum = 0.0;
+    for (var k = 0; k < 8; k++) {
+        let o = vec3<i32>(k & 1, (k >> 1) & 1, k >> 2);
+        let c = vec3<u32>((i + o) & wrap);
+        let h = pcg(c.x ^ pcg(c.y ^ pcg(c.z)));
+        let w = mix(1.0 - u, u, vec3<f32>(o));
+        sum += f32(h >> 8u) / 16777216.0 * w.x * w.y * w.z;
+    }
+    return sum;
+}
+
+// The sheets of a fall say something else (flow.rs, `mesh`): n.z over 0.5
+// (how far down the fall, 0.51 to 1), n.x 0 at a free side edge, n.y which
+// sheet (0 the innermost, 1 the outermost). Holes are cut in the outer
+// sheets, long ones that fall with the water, more of them in the
+// outermost and at a free side: strands of water in front of the fall.
+// (How thick the veil is, and that it thins out at its sides and its
+// foot, is the shading's work: `composite`.)
+@fragment
+fn fs_water(v: VOut) -> @location(0) vec4<f32> {
+    if (v.n.z > 0.5) {
+        // (Strands: 6 cm across and metres long, falling.)
+        let q = vec3<f32>(v.wp.x / 8.0, (v.wp.y + params.prev_right.w * 300.0) / 256.0, v.wp.z / 8.0);
+        let noise = 0.65 * fall_noise(q, vec3<i32>(255, 7, 255)) + 0.35 * fall_noise(q * 2.0 + 0.5, vec3<i32>(511, 15, 511));
+        let outer = step(0.25, v.n.y);
+        let cut = outer * (0.32 + 0.26 * v.n.y + (1.0 - v.n.x) * 0.2);
+        if (noise < cut) {
+            discard;
+        }
+        // (For the velocity: how far from a free side edge, and which sheet. The shader thins the veil by them.)
+        return vec4<f32>(length(v.rel), v.n.x, v.n.y, v.n.z);
+    }
+    return vec4<f32>(length(v.rel), v.n.xy * 508.0, v.n.z);
+}

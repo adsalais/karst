@@ -14,13 +14,14 @@ otherwise.
 5. [Shading and display](#shading-and-display)
 6. [Trees and seasons](#trees-and-seasons)
 7. [Weather](#weather)
-8. [Night sky](#night-sky)
-9. [Editing, saving, walking](#editing-saving-walking)
-10. [Keeping the picture steady](#keeping-the-picture-steady)
-11. [Cost](#cost)
-12. [Source map](#source-map)
-13. [Running, options, tests, tools](#running-options-tests-tools)
-14. [Known limits](#known-limits)
+8. [Water](#water)
+9. [Night sky](#night-sky)
+10. [Editing, saving, walking](#editing-saving-walking)
+11. [Keeping the picture steady](#keeping-the-picture-steady)
+12. [Cost](#cost)
+13. [Source map](#source-map)
+14. [Running, options, tests, tools](#running-options-tests-tools)
+15. [Known limits](#known-limits)
 
 ## Overview
 
@@ -266,9 +267,78 @@ a little into the wind and spread over some 20 degrees, and the last 64
 answers are averaged. Nothing lies or gets wet under a roof or in a cave;
 less lies under a tree.
 
-**Also**: wet ground and puddles, rings on the lake, lake ice from the
+**Also**: wet ground, rings on the lake, lake ice from the
 shallows inward, hoar frost, mist over low ground on cool mornings, fog,
 sun rays in damp air, lightning with the cloud lit from inside.
+
+## Water
+
+**Lakes** are one level (56 m): everything below it is under water.
+
+**Rivers** (`water.rs`) are a pure function of position, like the terrain.
+Each 1024 m tile may have one hashed spring on a hillside. Its course is
+the cheapest way to a lake over a 48 m grid (Dijkstra; a metre climbed
+costs as much as 30 m of detour), smoothed and made to wander. The bed
+only ever goes down, and is cut into the terrain by `base_height`, with a
+low bank either side. Discharge grows with distance from the spring;
+width, depth and speed follow from it and the slope by Manning's formula
+(n = 0.08). Reaches steeper than about 1 in 10 are stepped into pools
+1.6 m apart with falls between. Trees keep out of the bed, which is sand
+where the water is slow and rock where it is fast.
+
+**Running water** (`flow.rs`, a first version). Water is an amount, 0
+to 1, in cells of 16 cm. Each tick a cell passes it on: down, as much as
+the cell below takes; sideways, a fifth of the difference to each
+neighbour holding less; up, what is over its fill when squeezed. On a
+solid floor it goes instead towards the nearest place where the floor
+ends, if there is one within 16 cells (found once per cell from the
+voxels and kept), half of what is there each tick, so it follows the lowest line and does not spread in
+a sheet. Less than 0.004 of a cell does not enter an empty cell, so a
+film stops spreading and no water is lost at wet edges. A cell
+asks only which of its six neighbours are solid, in the voxels as they
+are (`chunk_mask` at 16 cm: boulders, trunks, caves, edits). It moves
+within 8 chunks (82 m) of the camera, at 240 ticks a second on a thread
+of its own; out to 20 chunks the generated rivers' water stands still
+and feeds the moving part at its edge; water that leaves the moving
+part or reaches the lakes' level is gone; a spring adds a fixed amount
+each tick (315 l/s for the brook by the house). Beds have banks 40 cm above the generated water and no
+boulders in them, so that cells of 16 cm can hold the stream. By the house: 15 000 cells, 2 ms a tick, 32 ms for the mesh (on the water's own thread), ten
+times a second: the tops of resting cells, carried one cell into the
+bank or under a dry floor so that the drawn ground cuts the shore, and
+for a fall three curved sheets 6 cm apart from each lip down to what
+the water lands on (a ledge it goes straight on over is part of the same
+fall; falls that meet at a corner of the grid share their edge there).
+Each corner says the water's velocity and how white it is (how steeply
+the surface drops there, where the water moves; all white within two
+cells of a lip), both taken over the 16 columns round it. The top of a pond also evens out with
+water up to 10 cells away, or a pool cannot pass on what a fall brings. Drawn in the
+water pass, tinted by its depth plus 25 cm, fading out over the last 5 cm at the shore. `KARST_WATER_LOG=1` prints its counts;
+`--water TICKS` lets it run before a picture; `--dam CM` and
+`--trench M` build and dig at the crosshair.
+
+**Drawing it.** Water is part of the chunks. Each chunk's mesh ends with
+the triangles of the water's surface in it (`chunk::water_mesh`): one quad
+per column whose cell just under the water's height is not solid, or
+whose neighbour's is not, so the surface reaches one cell into the shore
+and the ground's own smooth mesh cuts the waterline. They are drawn in a
+pass of their own after the ground, against the same depth buffer, into
+a picture that holds for each pixel the distance to the water, its
+velocity and how far across a stream it is. The lighting and shading
+passes read that picture where they used to intersect a plane; the
+surface's slope comes from neighbouring pixels. Ripples are carried by
+the flow (drawn twice, half a beat apart, cross-faded); foam appears
+where the mesh says the water is white, patterned by the clouds' 3D
+noise (carried by the stream, sliding down a fall) and shaded as relief
+by a second look-up towards the sun. A fall is a veil of strands (the
+same noise drawn out 30 times longer than wide, falling faster further
+down), thick in the middle, thin at a free side and at its foot, with
+what is behind showing between strands; `fs_water` cuts strands out of
+its outer sheets. Mist: `flow.rs` gathers where falls of half a metre
+and more land, a ball for each 1.3 m square (radius 30 to 260 cm by
+how much falls); the eight nearest go to `composite`, which works out
+how much of each a ray passes through before the ground (closed form)
+and billows it with the clouds' noise rising. Mirror rays and the view of
+the bare voxels still use the lakes' level as a plane.
 
 ## Night sky
 
@@ -355,6 +425,7 @@ window about 1270x720: 66 frames a second; mesh pass 6.4 ms, lighting
 | temporal anti-aliasing | 0.35 ms |
 | mesh pass in a wood | 5.4 ms (9.9 before foliage masses were coarsened) |
 | a dig or a block | 24 to 31 ms to rebuild all rings |
+| water surfaces | 3.5 M triangles and 45 MB at the default view distance; no measurable time |
 | `--ring 16` | a quarter of the memory and load time, fine detail to 12 m |
 
 Tried and dropped for no measured gain: low-discrepancy sequences for the
@@ -365,7 +436,7 @@ lighting rays, coarser voxels for bounce rays, link-time optimisation.
 | file | what it holds |
 |---|---|
 | `src/lib.rs` | the program: window, input, settings, headless modes, the frame's parameters |
-| `src/main.rs`, `src/bin/` | three `main`s of a few lines: the world, `textures`, `trees` |
+| `src/main.rs`, `src/bin/` | two `main`s of a few lines: the world and the `viewer` |
 | `src/terrain.rs` | the generator |
 | `src/trees.rs` | species and how they grow |
 | `src/chunk.rs` | a chunk: occupancy, exposed voxels, 64-tree, mesh; picking |
@@ -377,8 +448,9 @@ lighting rays, coarser voxels for bounce rays, link-time optimisation.
 | `src/weather.rs` | the weather's state and rules; the scripts of the README's animations |
 | `src/clouds.rs`, `src/detail.rs` | noise textures made at start-up |
 | `src/shelter.rs` | the map of cover round the camera |
+| `src/water.rs` | rivers: springs, courses, beds, and where the water's surface stands |
 | `src/sky.rs` | stars' rotation, moon, meteor showers |
-| `src/showcase.rs` | the scenes of `textures` and `trees` |
+| `src/showcase.rs` | the viewer's lawn: one plot per material and per tree |
 | `src/gpu.rs` | wgpu: pipelines, buffers, passes, timing |
 | `shaders/common.wgsl` | the frame's parameters and the season curves, prepended to every shader |
 | `shaders/mesh.wgsl` | meshes to G-buffer; sprigs, blades, snow displacement |
@@ -393,11 +465,21 @@ lighting rays, coarser voxels for bounce rays, link-time optimisation.
 
 ```
 cargo run --release                 # the world (or ./karst.sh, karst.cmd)
-cargo run --release --bin textures  # a gallery of the materials (tools/textures.sh)
-cargo run --release --bin trees     # every species at a few ages (tools/trees.sh)
-cargo test --release                # 27 unit tests, no GPU needed
+cargo run --release --bin viewer    # every material and tree, one at a time (tools/viewer.sh)
+cargo test --release                # 32 unit tests, no GPU needed
 cargo test --release -- --ignored   # 2 picture tests against tests/ref (UPDATE_REF=1 stores new ones)
 ```
+
+The viewer is the same program with another scene (`showcase.rs`): a flat
+lawn with one plot per sample, built, meshed and lit like the world. A
+list down the left chooses the sample (it scrolls when it is longer than
+the window: wheel, or drag its bar); the wheel elsewhere zooms; the right
+button held turns the camera round the sample; PageDown / PageUp step
+through the list. The DATE slider, `M` / `L` or the list's PLAY THE YEAR
+(twelve months in 40 seconds) show a tree through the seasons. To add a
+sample, add a line to `MATERIALS` or `TREES` in `showcase.rs`. `--plot N`
+starts at sample N and `--orbit " metres,yaw,pitch"` sets the view; both
+work with `--screenshot`.
 
 Keys beyond those in the README: arrows place the sun by hand; `G` wind;
 `T` pause time (paused and still, the picture refines); `N` denoiser; `B`
@@ -421,7 +503,8 @@ Headless: `--screenshot out.png` with `--width --height --spp N`, or
 `--moving N` frames of a moving camera (prints GPU time per pass) with
 `--settle --hold --freeze --strafe --turn --dump --dump-last`. For
 pictures: `--flash --mist --fog --rays --ui --voxel-view --dig N --radius
---build --smiley CM`. `--film seasons|weather|day --dump DIR --frames N
+--build --smiley CM`. `--river-map out.png`
+draws the rivers of the region at 8 m a pixel and lists them. `--film seasons|weather|day --dump DIR --frames N
 --sub K` renders a scripted animation (`Weather::film`).
 
 `tools/readme-media.sh` makes the README's animations and stills with
@@ -438,8 +521,13 @@ those options and ffmpeg.
 - **Ring seams** are covered by skirts, which can show as shards at very
   sharp lips. Stitching (Transvoxel) would be the fix.
 - **Sharp edges only for built blocks**, on the grid.
-- **Water is a level, not a fluid**: it does not flow into holes, and
-  under the surface the camera sees no water.
+- **Water**: running water is thin and slow for a stream (it spreads
+  like syrup, having no momentum), is drawn as plain faces lifted to at
+  least half a cell, and exists only within 205 m. Leaving and coming
+  back puts the generated rivers' water there again. Walking does not
+  know it. Anything dug below the lakes' level fills, joined to a lake
+  or not. Rivers do not join. Under the surface the camera sees no water,
+  and a mirror shows lakes but not rivers.
 - **Snow and ice are drawn, not built**: you walk at the old ground level
   through deep snow and swim through the ice. The ground is raised by
   height alone, also under cover where no snow is then drawn. Twigs,

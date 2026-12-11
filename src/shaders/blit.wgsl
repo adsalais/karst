@@ -4,6 +4,7 @@
 @group(0) @binding(1) var<storage, read> accum: array<vec4<f32>>;
 @group(0) @binding(2) var gpos: texture_2d<f32>;   // each pixel's surface, from the camera (cm); w < 0: sky
 @group(0) @binding(3) var<storage, read> shelter: array<f32>;   // where no rain falls: see `sheltered`
+@group(0) @binding(4) var<storage, read> menu: array<f32>;      // the viewer's list of samples: see `menu_panel`
 
 // 3x5 pixel font: digits, A-Z, ". : space / -". 15 bits per glyph, top row first.
 const FONT: array<u32, 41> = array<u32, 41>(31599u, 11415u, 29671u, 29647u, 23497u, 31183u, 31215u, 29257u, 31727u, 31695u, 11245u, 27566u, 14627u, 27502u, 31143u, 31140u, 14699u, 23533u, 29847u, 4714u, 23469u, 18727u, 24557u, 27501u, 11114u, 27556u, 11123u, 27565u, 14478u, 29842u, 23407u, 23402u, 23549u, 23213u, 23186u, 29351u, 2u, 1040u, 0u, 4772u, 448u);
@@ -11,7 +12,7 @@ const FONT: array<u32, 41> = array<u32, 41>(31599u, 11415u, 29671u, 29647u, 2349
 // The readout in the top-left corner: 10 lines of 20 characters, stored after
 // the image in the work buffer. Returns 1 on a glyph pixel, 0 on the panel
 // behind it, -1 outside.
-fn overlay(x: u32, y: u32) -> f32 {
+fn overlay(x0: u32, y: u32) -> f32 {
     let at = 3u * params.width * params.height;
     let first = accum[at];
     if (first.x < 0.0) {
@@ -19,9 +20,12 @@ fn overlay(x: u32, y: u32) -> f32 {
     }
     let sc = max(params.height / 360u, 1u);
     let m = 6u * sc;
-    if (x < m || y < m) {
+    // (To the right of the viewer's list, where there is one.)
+    let aside = select(0u, MENU_WIDTH * sc, menu[0] > 0.5);
+    if (x0 < m + aside || y < m) {
         return -1.0;
     }
+    let x = x0 - aside;
     let col = (x - m) / (4u * sc);
     let row = (y - m) / (7u * sc);
     if (col >= 20u || row >= 11u) {
@@ -35,6 +39,64 @@ fn overlay(x: u32, y: u32) -> f32 {
         return 1.0;
     }
     return 0.0;
+}
+
+// The viewer's list of samples, a panel down the left of the window: up to
+// 64 lines of 16 characters, with a scroll bar when they do not all fit.
+// lib.rs lays it out and reads the mouse (`Menu`), with the same measures
+// (gpu.rs, `MENU_WIDTH` and the rest). Returns 1 on lettering, 0.55 on a
+// heading's lettering and on the scroll bar, 0.3 behind the chosen line,
+// 0.12 behind the line under the mouse, 0 on the panel, -1 outside.
+const MENU_ROWS: u32 = 64u;
+const MENU_COLS: u32 = 16u;
+const MENU_WIDTH: u32 = 76u;
+const MENU_TOP: u32 = 8u;
+const MENU_LINE: u32 = 9u;
+const MENU_LEFT: u32 = 5u;
+fn menu_panel(x: u32, y: u32) -> f32 {
+    if (menu[0] < 0.5) {
+        return -1.0;
+    }
+    let sc = max(params.height / 360u, 1u);
+    if (x >= MENU_WIDTH * sc) {
+        return -1.0;
+    }
+    if (x >= (MENU_WIDTH - 1u) * sc) {
+        return 0.3; // the panel's edge
+    }
+    // The scroll bar: a track, and on it the part of the list in view.
+    if (menu[4] < 1.0 && x >= 71u * sc && x < 74u * sc) {
+        let along = f32(y) / f32(params.height);
+        return select(0.08, 0.55, along >= menu[3] && along < menu[3] + menu[4]);
+    }
+    if (y < MENU_TOP * sc) {
+        return 0.0;
+    }
+    let row = (y - MENU_TOP * sc) / (MENU_LINE * sc);
+    if (row >= u32(menu[1])) {
+        return 0.0;
+    }
+    let heading = menu[8u + MENU_ROWS * MENU_COLS + row] > 0.5;
+    var back = 0.0;
+    if (f32(row) == menu[2]) {
+        back = 0.3;
+    } else if (f32(row) == menu[5] && !heading) {
+        back = 0.12;
+    }
+    let gy = ((y - MENU_TOP * sc) % (MENU_LINE * sc)) / sc;
+    if (x < MENU_LEFT * sc || gy < 2u || gy >= 7u) {
+        return back;
+    }
+    let col = (x - MENU_LEFT * sc) / (4u * sc);
+    let gx = ((x - MENU_LEFT * sc) % (4u * sc)) / sc;
+    if (col >= MENU_COLS || gx >= 3u) {
+        return back;
+    }
+    let code = u32(menu[8u + row * MENU_COLS + col]);
+    if (code < 41u && ((FONT[code] >> (14u - ((gy - 2u) * 3u + gx))) & 1u) == 1u) {
+        return select(1.0, 0.55, heading);
+    }
+    return back;
 }
 
 // Is (x, y), counted from the top-left corner of a glyph drawn `sc` pixels
@@ -470,6 +532,23 @@ fn vs_fall(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         out.shape = vec4<f32>(0.5 * len * la, wide, 0.0, strength * 0.5 * clamp(0.07 / wide, 0.3, 1.0));
         out.more = vec4<f32>(0.0, 0.0, dist, 0.0);
     }
+    // Not one whose streak reaches back to the lens. A drop 6 to 9 cm ahead
+    // has a streak 13 cm long, and seen nearly end-on (looking up into the
+    // rain) one end of it is beside or behind the eye: projected, that
+    // corner went off to anywhere, and for one frame the streak was a pale
+    // sheet over a third of the picture. A white flash, a few times a
+    // second. (Measured with a still camera in a shower, 900 frames: the
+    // picture's mean brightness jumped by up to 38 of 255 from one frame to
+    // the next before, 0.4 after.) So a drop is left out if any
+    // corner is within 4 cm of the eye's plane, and fades in over the next
+    // 8 cm so that none appears at a stroke. Clamping the corner instead
+    // would bend the streak.
+    let fwd = params.cam_fwd.xyz;
+    let nearest = dot(rel, fwd) - abs(half.x * dot(ax, fwd)) - abs(half.y * dot(ay, fwd));
+    if (nearest < 4.0) {
+        return out;
+    }
+    out.shape.w *= smoothstep(4.0, 12.0, nearest);
     let d = corner * half;
     let at = on_screen(rel + ax * d.x + ay * d.y);
     out.clip = vec4<f32>(at.x / f32(params.width) * 2.0 - 1.0, 1.0 - at.y / f32(params.height) * 2.0, 0.5, 1.0);
@@ -488,7 +567,7 @@ fn fs_fall(v: FallOut) -> @location(0) vec4<f32> {
         discard;
     }
     // Not over the readout, the clock and the sliders.
-    if (overlay(x, y) >= 0.0 || ((params.gamma_correct & 6u) == 0u && clock(x, y) >= 0.0)) {
+    if (overlay(x, y) >= 0.0 || menu_panel(x, y) >= 0.0 || ((params.gamma_correct & 6u) == 0u && clock(x, y) >= 0.0)) {
         discard;
     }
     var hit: f32;
@@ -677,12 +756,16 @@ fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let dx = abs(i32(x) - i32(params.width / 2u));
     let dy = abs(i32(y) - i32(params.height / 2u));
     // Crosshair (not in saved images).
-    if ((params.gamma_correct & 6u) == 0u && ((dx < 1 && dy > 2 && dy < 9) || (dy < 1 && dx > 2 && dx < 9))) {
+    if ((params.gamma_correct & 70u) == 0u && ((dx < 1 && dy > 2 && dy < 9) || (dy < 1 && dx > 2 && dx < 9))) {
         c = vec3<f32>(1.0) - c;
     }
     let ov = overlay(x, y);
     if (ov >= 0.0) {
         c = mix(c * 0.3, vec3<f32>(1.0, 0.95, 0.8), ov);
+    }
+    let mn = menu_panel(x, y);
+    if (mn >= 0.0) {
+        c = mix(c * 0.12 + vec3<f32>(0.035, 0.04, 0.05), vec3<f32>(1.0, 0.95, 0.8), mn);
     }
     if ((params.gamma_correct & 6u) == 0u) {
         let ck = clock(x, y);

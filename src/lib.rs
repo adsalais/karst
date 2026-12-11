@@ -36,12 +36,13 @@
 //!
 //! Headless screenshot:
 //!   voxel_terrain --screenshot out.png [--width 1280 --height 720 --spp 64]
-//!                 [--dig N --radius cm --build] [--smiley cm] [--fly metres] [--voxel-view]
+//!                 [--dig N --radius cm --build] [--smiley cm] [--dam cm] [--trench M] [--fly metres] [--voxel-view]
 //!                 [--film seasons|weather|day --dump DIR --frames N --sub K]   (see tools/readme-media.sh)
 //!                 [--moving N] [--no-denoise]   (N frames with a moving camera; saves the last one)
 //!                 [--settle M]                  (the camera stands still for the last M of them)
 //!                 [--strafe CM | --turn RAD]    (per frame: step sideways only, or look around on the spot)
-//!                 [--plot N]                    (the showcases `textures` and `trees`: start at sample N)
+//!                 [--plot N]                    (the `viewer`: start at sample N;
+//!                 [--orbit " m,yaw,pitch"]       seen from this far, in this direction)
 //!                 [--dump DIR --dump-last K]    (also save the last K frames, 24 if not said, as DIR/f0000.png ...:
 //!                                                for measuring what flickers from frame to frame)
 
@@ -49,6 +50,7 @@ mod chunk;
 mod clouds;
 mod detail;
 mod edits;
+mod flow;
 mod gpu;
 mod occlusion;
 mod showcase;
@@ -59,6 +61,7 @@ mod stream;
 mod terrain;
 mod trees;
 mod walk;
+mod water;
 mod weather;
 
 use chunk::Op;
@@ -273,7 +276,8 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
         samples,
         // bit 0: target needs gamma applied by the shader, bit 1: hide the crosshair,
         // bit 2: loading screen, with its progress in bits 8-15 and its strength in bits 16-23,
-        // bit 5: the mouse is free, so show the time and date sliders
+        // bit 5: the mouse is free, so show the time and date sliders,
+        // bit 6: no crosshair (the viewer)
         gamma_correct: display_flags,
         exposure: s.exposure,
         num_rings: st.num_rings as u32,
@@ -299,6 +303,7 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
         wx,
         snow,
         sky,
+        mist: flow::mist(cam.pos),
         rings: st.ring_uniforms(cam.pos),
     }
 }
@@ -398,12 +403,138 @@ fn click_op(st: &Streamer, cam: &Camera, brush: f32, build: bool) -> Option<Op> 
     })
 }
 
+// --------------------------------------------------------------- viewer ---
+
+/// The viewer (`Scene::Viewer`): a list of the samples down the left of the
+/// window, and a camera that turns round the chosen one in the rest of it.
+/// (blit.wgsl draws the list: `menu_panel`.)
+struct Viewer {
+    /// The sample looked at (see showcase.rs).
+    plot: usize,
+    /// The camera looks at the sample from this far (cm), in this direction.
+    dist: f32,
+    yaw: f32,
+    pitch: f32,
+    /// The list's first line in view.
+    scroll: usize,
+    /// The year is running (a line of the list switches it).
+    playing: bool,
+}
+
+/// What a line of the viewer's list does when clicked.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Heading,
+    Play,
+    Sample(usize),
+}
+
+impl Viewer {
+    fn new(plot: usize) -> Viewer {
+        let mut v = Viewer { plot: 0, dist: 0.0, yaw: 0.0, pitch: 0.0, scroll: 0, playing: false };
+        v.choose(plot);
+        v
+    }
+
+    /// Look at sample `plot`, from the front and a little above.
+    fn choose(&mut self, plot: usize) {
+        self.plot = plot;
+        (self.dist, self.yaw, self.pitch) = (showcase::subject(plot).1, 0.0, -0.12);
+    }
+
+    /// The whole list, top to bottom.
+    fn lines(&self) -> Vec<(String, Line)> {
+        let mut out = vec![(if self.playing { "STOP THE YEAR" } else { "PLAY THE YEAR" }.to_string(), Line::Play), (String::new(), Line::Heading)];
+        let mut i = 0;
+        for (heading, n) in showcase::GROUPS {
+            out.push((heading.to_string(), Line::Heading));
+            for _ in 0..n {
+                out.push((format!(" {}", showcase::name(i)), Line::Sample(i)));
+                i += 1;
+            }
+            out.push((String::new(), Line::Heading));
+        }
+        out.pop();
+        out
+    }
+
+    /// A dot of the lettering in pixels, and how many lines fit in a window `h` pixels high.
+    fn measure(h: u32) -> (f64, usize) {
+        let sc = (h / 360).max(1);
+        (sc as f64, ((h / sc).saturating_sub(gpu::MENU_TOP) / gpu::MENU_LINE).min(gpu::MENU_ROWS as u32) as usize)
+    }
+
+    /// The panel's width in pixels.
+    fn width(h: u32) -> f64 {
+        Self::measure(h).0 * gpu::MENU_WIDTH as f64
+    }
+
+    /// Keeps the scrolling within the list, and returns the scroll bar's
+    /// top and length as parts of the panel's height (length 1: all in view).
+    fn bar(&mut self, h: u32) -> (f32, f32) {
+        let (all, fit) = (self.lines().len(), Self::measure(h).1);
+        self.scroll = self.scroll.min(all.saturating_sub(fit));
+        if all <= fit { (0.0, 1.0) } else { (self.scroll as f32 / all as f32, fit as f32 / all as f32) }
+    }
+
+    /// The line of the list under the mouse (counted from the top of the
+    /// whole list), if the mouse is on one.
+    fn line_at(&self, h: u32, x: f64, y: f64) -> Option<usize> {
+        let (sc, fit) = Self::measure(h);
+        let row = ((y / sc - gpu::MENU_TOP as f64) / gpu::MENU_LINE as f64).floor();
+        (x < Self::width(h) && row >= 0.0 && (row as usize) < fit && row as usize + self.scroll < self.lines().len()).then(|| row as usize + self.scroll)
+    }
+
+    /// Is the mouse on the scroll bar (when there is one)?
+    fn on_bar(&mut self, h: u32, x: f64) -> bool {
+        let sc = Self::measure(h).0;
+        self.bar(h).1 < 1.0 && x >= (gpu::MENU_BAR.0 as f64 - 3.0) * sc && x < Self::width(h)
+    }
+
+    /// The scroll bar is dragged: its middle goes to the mouse.
+    fn drag_bar(&mut self, h: u32, y: f64) {
+        let (all, fit) = (self.lines().len(), Self::measure(h).1);
+        self.scroll = ((y / h as f64 * all as f64 - fit as f64 / 2.0).round().max(0.0) as usize).min(all.saturating_sub(fit));
+    }
+
+    /// Hands the list to the renderer.
+    fn draw(&mut self, r: &Renderer, h: u32, mouse: Option<(f64, f64)>) {
+        let bar = self.bar(h);
+        let lines = self.lines();
+        let fit = Self::measure(h).1;
+        let shown: Vec<(&str, bool)> = lines.iter().skip(self.scroll).take(fit).map(|(t, l)| (t.as_str(), *l == Line::Heading)).collect();
+        let chosen = lines.iter().position(|(_, l)| *l == Line::Sample(self.plot)).and_then(|k| k.checked_sub(self.scroll)).filter(|k| *k < fit);
+        let hover = mouse.and_then(|(x, y)| self.line_at(h, x, y)).map(|k| k - self.scroll);
+        r.write_menu(&shown, chosen, hover, bar);
+    }
+
+    /// Where the camera is: turned about the sample, and stepped aside so
+    /// that the sample stands in the middle of the part of the window the
+    /// list leaves free. It stays above the lawn.
+    fn camera(&mut self, cam: &mut Camera, w: u32, h: u32) {
+        let (target, _) = showcase::subject(self.plot);
+        self.dist = self.dist.clamp(40.0, 60000.0);
+        // (Looking down at it from above is a negative pitch; looking up
+        // from below, only as far as the lawn allows.)
+        let lowest = ((target.y as f32 - showcase::GROUND - 15.0) / self.dist).clamp(-1.0, 1.0).asin();
+        self.pitch = self.pitch.clamp(-1.5, lowest.min(1.5));
+        (cam.yaw, cam.pitch) = (self.yaw, self.pitch);
+        let (fwd, right, _) = cam.basis();
+        let aside = Self::width(h) as f32 / w as f32 * (cam.fov_y * 0.5).tan() * w as f32 / h as f32 * self.dist;
+        cam.pos = target - (fwd * self.dist + right * aside).as_dvec3();
+    }
+}
+
 // ------------------------------------------------------------------ app ---
 
 struct App {
-    /// The world, or a showcase and the sample being looked at (see showcase.rs).
+    /// The world, or the viewer of materials and trees.
     scene: Scene,
-    plot: usize,
+    viewer: Viewer,
+    /// (Viewer) the right button is held: the mouse turns the camera round
+    /// the sample. The scroll bar of the list is being dragged.
+    turning: bool,
+    bar_drag: bool,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     streamer: Option<Streamer>,
@@ -519,6 +650,55 @@ impl App {
         println!("mouse look {}", if grab { "ON (Esc or Tab to release)" } else { "off (click or Tab to turn on)" });
     }
 
+    /// (Viewer) show sample `plot`, and bring its line of the list into view.
+    fn choose(&mut self, plot: usize) {
+        self.viewer.choose(plot);
+        if let Some(w) = &self.window {
+            let fit = Viewer::measure(w.inner_size().height).1;
+            let at = self.viewer.lines().iter().position(|(_, l)| *l == Line::Sample(plot)).unwrap_or(0);
+            if at < self.viewer.scroll + 1 {
+                self.viewer.scroll = at.saturating_sub(1);
+            } else if at + 1 >= self.viewer.scroll + fit {
+                self.viewer.scroll = at + 2 - fit.min(at + 2);
+            }
+        }
+        self.place();
+        // (The sample's surroundings are new to the lighting.)
+        self.light_changed = true;
+        println!("{} ({} of {})", showcase::name(plot), plot + 1, showcase::count());
+    }
+
+    /// (Viewer) put the camera where the viewer has it.
+    fn place(&mut self) {
+        let Some(w) = &self.window else { return };
+        let size = w.inner_size();
+        self.viewer.camera(&mut self.cam, size.width.max(1), size.height.max(1));
+        self.samples = 0;
+    }
+
+    /// (Viewer) the left button went down on the list. Returns whether it did.
+    fn menu_click(&mut self) -> bool {
+        let (Some(w), Some((x, y))) = (&self.window, self.last_cursor) else { return false };
+        let h = w.inner_size().height;
+        if x >= Viewer::width(h) {
+            return false;
+        }
+        if self.viewer.on_bar(h, x) {
+            self.bar_drag = true;
+            self.viewer.drag_bar(h, y);
+        } else if let Some(k) = self.viewer.line_at(h, x, y) {
+            match self.viewer.lines()[k].1 {
+                Line::Sample(i) => self.choose(i),
+                Line::Play => {
+                    self.viewer.playing = !self.viewer.playing;
+                    println!("the year is {}", if self.viewer.playing { "running: twelve months in 40 seconds (the DATE slider, or M / L, set it by hand)" } else { "stopped" });
+                }
+                Line::Heading => {}
+            }
+        }
+        true
+    }
+
     fn look(&mut self, dx: f32, dy: f32) {
         self.cam.yaw -= dx * 0.0025;
         self.cam.pitch = (self.cam.pitch - dy * 0.0025).clamp(-1.55, 1.55);
@@ -564,7 +744,15 @@ impl App {
         if k(KeyCode::ShiftLeft) { speed *= if self.settings.walk { 2.4 } else { 10.0 }; }
         if k(KeyCode::ControlLeft) && !self.settings.walk { speed *= 100.0; }
         let mut changed = false;
-        if self.settings.walk {
+        if self.scene == Scene::Viewer {
+            if self.viewer.playing {
+                // The year runs: twelve months in 40 seconds.
+                self.settings.month = (self.settings.month + dt * 12.0 / 40.0).rem_euclid(12.0);
+                self.settings.month_target = self.settings.month;
+                self.light_changed = true;
+                changed = true;
+            }
+        } else if self.settings.walk {
             // On foot: gravity, collision, Space jumps.
             let wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * speed;
             let before = self.cam.pos;
@@ -614,11 +802,17 @@ impl App {
             // The loading screen: only Space does anything, once it is ready.
             if code == KeyCode::Space && !self.loading {
                 self.entered = true;
-                self.set_grab(true);
+                if self.scene == Scene::Viewer {
+                    self.place();
+                } else {
+                    self.set_grab(true);
+                }
             }
             return;
         }
         match code {
+            // The viewer: the mouse stays free, and there is no walking.
+            KeyCode::Tab | KeyCode::Escape | KeyCode::KeyF if self.scene == Scene::Viewer => {}
             KeyCode::Tab => self.set_grab(!self.grabbed),
             KeyCode::Escape => self.set_grab(false),
             KeyCode::KeyF => {
@@ -637,12 +831,10 @@ impl App {
                 self.light_changed = true;
                 println!("time of day: {:.1} h", h % 24.0);
             }
-            KeyCode::PageDown | KeyCode::PageUp | KeyCode::Enter | KeyCode::Backspace if self.scene != Scene::World => {
-                // A showcase: on to the next sample, or back.
-                let n = showcase::count(self.scene);
-                self.plot = (self.plot + if matches!(code, KeyCode::PageDown | KeyCode::Enter) { 1 } else { n - 1 }) % n;
-                (self.cam.pos, self.cam.yaw, self.cam.pitch) = showcase::view(self.scene, self.plot);
-                println!("{} ({} of {n})", showcase::name(self.scene, self.plot), self.plot + 1);
+            KeyCode::PageDown | KeyCode::PageUp | KeyCode::Enter | KeyCode::Backspace if self.scene == Scene::Viewer => {
+                // On to the next sample, or back.
+                let n = showcase::count();
+                self.choose((self.viewer.plot + if matches!(code, KeyCode::PageDown | KeyCode::Enter) { 1 } else { n - 1 }) % n);
             }
             KeyCode::KeyO | KeyCode::KeyP => {
                 let w = &mut self.settings.weather;
@@ -742,8 +934,7 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title("voxel terrain")
-            // (A showcase: a small window.)
-            .with_inner_size(if self.scene == Scene::World { winit::dpi::LogicalSize::new(1280, 720) } else { winit::dpi::LogicalSize::new(800, 520) });
+            .with_inner_size(winit::dpi::LogicalSize::new(1280, 720));
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         let size = window.inner_size();
         let instance = make_instance(|| wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(el.owned_display_handle())));
@@ -774,6 +965,9 @@ impl ApplicationHandler for App {
                     r.resize(s.width, s.height);
                 }
                 self.samples = 0;
+                if self.scene == Scene::Viewer {
+                    self.place();
+                }
             }
             WindowEvent::Focused(false) => self.keys.clear(),
             WindowEvent::KeyboardInput { event, .. } => {
@@ -797,6 +991,16 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => match button {
                 // The first click only turns mouse look on.
                 _ if !self.entered => {}
+                // The viewer: the left button chooses from the list and moves the
+                // sliders; held, the right button turns the camera round the sample.
+                _ if self.scene == Scene::Viewer => {
+                    let on_list = self.last_cursor.is_some_and(|(x, _)| self.window.as_ref().is_some_and(|w| x < Viewer::width(w.inner_size().height)));
+                    if button == MouseButton::Left {
+                        let _ = self.menu_click() || self.slide(true);
+                    } else if button == MouseButton::Right && !on_list {
+                        self.turning = true;
+                    }
+                }
                 // With the mouse free, the sliders can be dragged.
                 _ if !self.grabbed && button == MouseButton::Left && self.slide(true) => {}
                 _ if !self.grabbed => self.set_grab(true),
@@ -804,12 +1008,26 @@ impl ApplicationHandler for App {
                 MouseButton::Right => self.edit(true),
                 _ => {}
             },
-            WindowEvent::MouseInput { state: ElementState::Released, .. } => self.drag = None,
+            WindowEvent::MouseInput { state: ElementState::Released, .. } => {
+                self.drag = None;
+                self.turning = false;
+                self.bar_drag = false;
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 // Fallback for systems that don't deliver raw mouse motion.
                 if self.grabbed && !self.raw_motion
                     && let Some((lx, ly)) = self.last_cursor {
                         self.look((position.x - lx) as f32, (position.y - ly) as f32);
+                    }
+                if self.turning
+                    && let Some((lx, ly)) = self.last_cursor {
+                        self.viewer.yaw += (position.x - lx) as f32 * 0.006;
+                        self.viewer.pitch += (position.y - ly) as f32 * 0.006;
+                        self.place();
+                    }
+                if self.bar_drag
+                    && let Some(w) = &self.window {
+                        self.viewer.drag_bar(w.inner_size().height, position.y);
                     }
                 self.last_cursor = Some((position.x, position.y));
                 if self.drag.is_some() && !self.grabbed {
@@ -821,6 +1039,18 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
+                if self.scene == Scene::Viewer {
+                    // Over the list the wheel scrolls it; elsewhere it brings
+                    // the sample nearer or takes it further off.
+                    let on_list = self.last_cursor.is_some_and(|(x, _)| self.window.as_ref().is_some_and(|w| x < Viewer::width(w.inner_size().height)));
+                    if on_list {
+                        self.viewer.scroll = (self.viewer.scroll as f32 - d.signum() * 3.0).max(0.0) as usize;
+                    } else if self.entered {
+                        self.viewer.dist *= 0.88f32.powf(d.clamp(-4.0, 4.0));
+                        self.place();
+                    }
+                    return;
+                }
                 self.brush = (self.brush * if d > 0.0 { 1.25 } else { 0.8 }).clamp(3.0, 400.0);
             }
             WindowEvent::RedrawRequested => {
@@ -892,7 +1122,10 @@ impl ApplicationHandler for App {
                 if !camera_still(&self.cam, &self.prev_cam) {
                     self.motion = self.motion.wrapping_add(1);
                 }
-                let p = make_params(&self.cam, &self.prev_cam, history, self.time as f32, &self.settings, st, r.width, r.height, self.frame, self.motion, out_samples, r.gamma_correct() as u32 | load_flags | if self.entered && !self.grabbed { 32 } else { 0 });
+                let p = make_params(&self.cam, &self.prev_cam, history, self.time as f32, &self.settings, st, r.width, r.height, self.frame, self.motion, out_samples, r.gamma_correct() as u32 | load_flags | if self.entered && !self.grabbed { 32 } else { 0 } | if self.scene == Scene::Viewer { 64 } else { 0 });
+                if self.scene == Scene::Viewer && self.entered {
+                    self.viewer.draw(r, r.height, self.last_cursor);
+                }
                 if self.loading {
                     // Only the sky, behind the loading screen: drawing and
                     // lighting a half-built world took time from building it.
@@ -973,10 +1206,6 @@ impl ApplicationHandler for App {
                         let wz = &self.settings.weather;
                         let above = (p.y - terrain::WATER as f64) as f32;
                         lines.push(format!("{} {} {:.0}C", month_name(self.settings.month), weather::name(wz.now, wz.precip(), wz.snowing_at(above), wz.fog()), wz.temp - weather::LAPSE * above));
-                        if self.scene != Scene::World {
-                            // (In place of the frame times: the sample's name.)
-                            lines[0] = showcase::name(self.scene, self.plot).to_string();
-                        }
                         r.write_overlay(Some(&lines));
                     } else {
                         r.write_overlay(None);
@@ -1032,7 +1261,7 @@ fn floats(args: &[String], name: &str) -> Option<Vec<f64>> {
     args.get(i + 1)?.split(',').map(|s| s.trim().parse().ok()).collect()
 }
 
-/// Run the program: the world, or one of the two showcases (see showcase.rs).
+/// Run the program: the world, or the viewer of materials and trees (see showcase.rs).
 pub fn run(scene: Scene) {
     env_logger::init();
     let args: Vec<String> = std::env::args().collect();
@@ -1050,10 +1279,15 @@ pub fn run(scene: Scene) {
         }
     let ground = terrain::column_tile(0, ((x * 100.0) as i32).div_euclid(64), ((z * 100.0) as i32).div_euclid(64)).hmax as f64;
     cam.pos = DVec3::new(x * 100.0, ground + above * 100.0, z * 100.0);
-    // A showcase starts in front of its first sample (or of sample `--plot N`).
-    let plot = arg::<usize>(&args, "--plot").unwrap_or(0).min(showcase::count(scene).saturating_sub(1));
-    if scene != Scene::World && floats(&args, "--cam").is_none() {
-        (cam.pos, cam.yaw, cam.pitch) = showcase::view(scene, plot);
+    // The viewer starts at its first sample (or at sample `--plot N`); `--orbit
+    // " distance,yaw,pitch"` (metres, radians) says from where it is seen.
+    let plot = arg::<usize>(&args, "--plot").unwrap_or(0).min(showcase::count() - 1);
+    if scene == Scene::Viewer {
+        let mut v = Viewer::new(plot);
+        if let Some(o) = floats(&args, "--orbit").filter(|o| o.len() == 3) {
+            (v.dist, v.yaw, v.pitch) = (o[0] as f32 * 100.0, o[1] as f32, o[2] as f32);
+        }
+        v.camera(&mut cam, arg(&args, "--width").unwrap_or(1280), arg(&args, "--height").unwrap_or(720));
     }
 
     let mut settings = Settings {
@@ -1109,6 +1343,45 @@ pub fn run(scene: Scene) {
             settings.sun_el = s[1] as f32;
         }
 
+    if let Some(out) = arg::<String>(&args, "--river-map") {
+        // A map of the land round the camera with its rivers, 8 m to the
+        // pixel (north-up as x right, z down): for placing and judging them.
+        let (n, px) = (1024i32, 800i32);
+        let (cx, cz) = (cam.pos.x as i32, cam.pos.z as i32);
+        let mut img = vec![0u8; (n * n * 3) as usize];
+        for j in 0..n {
+            for i in 0..n {
+                let (x, z) = (cx + (i - n / 2) * px, cz + (j - n / 2) * px);
+                let h = terrain::natural_height(x, z);
+                let v = ((h - terrain::WATER) / 30000.0).clamp(0.0, 1.0).sqrt();
+                let c = if h < terrain::WATER { [20, 60, 140] } else { [(60.0 + 190.0 * v) as u8, (90.0 + 150.0 * v) as u8, (50.0 + 190.0 * v) as u8] };
+                img[((j * n + i) * 3) as usize..][..3].copy_from_slice(&c);
+            }
+        }
+        for r in water::courses_near(cx, cz, 5) {
+            let (a, b) = (r[0], r[r.len() - 1]);
+            let fastest = r.iter().map(|k| k.speed).fold(0.0, f32::max);
+            println!("river from ({:.0}, {:.0}) m at {:.0} m to ({:.0}, {:.0}) at {:.0} m: {:.0} m long, {:.1} to {:.1} m wide, up to {:.1} m/s",
+                a.x / 100.0, a.z / 100.0, (a.top - terrain::WATER) / 100.0, b.x / 100.0, b.z / 100.0, (b.top - terrain::WATER) / 100.0, r.len() as f32 * 4.0, a.half / 50.0, r.iter().map(|k| k.half).fold(0.0, f32::max) / 50.0, fastest / 100.0);
+            if args.iter().any(|a| a == "--river-nodes") {
+                // (Every fifth point: where it is, the water's height above the lake, width, depth, speed.)
+                for k in r.iter().step_by(5) {
+                    println!("   {:7.1} {:7.1}   {:5.1} m up, {:4.1} m wide, {:3.0} cm deep, {:3.1} m/s", k.x / 100.0, k.z / 100.0, (k.top - terrain::WATER) / 100.0, k.half / 50.0, k.top - k.bed, k.speed / 100.0);
+                }
+            }
+            for k in &r {
+                let (i, j) = (((k.x as i32 - cx) / px + n / 2), ((k.z as i32 - cz) / px + n / 2));
+                if i >= 0 && j >= 0 && i < n && j < n {
+                    img[((j * n + i) * 3) as usize..][..3].copy_from_slice(&[255, (k.speed * 0.6).min(255.0) as u8, 0]);
+                }
+            }
+        }
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&out).expect("create the map")), n as u32, n as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.write_header().unwrap().write_image_data(&img).unwrap();
+        println!("wrote {out}: {} m across, the camera in the middle", n * px / 100);
+        return;
+    }
     if let Some(out) = arg::<String>(&args, "--screenshot") {
         screenshot(cam, settings, &args, &out);
         return;
@@ -1123,7 +1396,9 @@ pub fn run(scene: Scene) {
         renderer: None,
         streamer: None,
         scene,
-        plot,
+        viewer: Viewer::new(plot),
+        turning: false,
+        bar_drag: false,
         cam,
         prev_cam: cam,
         light_changed: true,
@@ -1307,6 +1582,33 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
         wait_loaded(&mut st, &mut r);
         println!("dug a smiley of radius {size:.0} cm at {:?}", first.c);
     }
+    // Optional, for trying what a river does: `--dam CM` builds a block of
+    // that half-size at the crosshair; `--trench M` digs a channel M metres
+    // long from the crosshair straight away from the camera, its bottom
+    // `--radius` cm under the ground there and falling steadily from it.
+    if let Some(half) = arg::<f32>(args, "--dam") {
+        let Some(first) = click_op(&st, &cam, 10.0, false) else { panic!("--dam: no ground at the crosshair") };
+        st.edit(Op { c: first.c, r: half, mat: terrain::STONE, shape: chunk::BOX });
+        wait_loaded(&mut st, &mut r);
+        println!("built a block of half-size {half:.0} cm at {:?}", first.c);
+    }
+    if let Some(long) = arg::<f32>(args, "--trench") {
+        let Some(first) = click_op(&st, &cam, 10.0, false) else { panic!("--trench: no ground at the crosshair") };
+        let (fwd, _, _) = cam.basis();
+        let away = Vec3::new(fwd.x, 0.0, fwd.z).normalize();
+        let deep = arg::<f32>(args, "--radius").unwrap_or(70.0);
+        let mut along = 0.0;
+        while along <= long * 100.0 {
+            let at = first.c.as_vec3() + away * along;
+            // The bottom falls 6 cm in a metre, whatever the ground does: water will run down it.
+            let bottom = first.c.y as f32 - deep - along * 0.06;
+            let r = ((terrain::surface_height(at.x as i32, at.z as i32) - bottom) * 0.75).clamp(deep, 400.0);
+            st.edit(Op { c: IVec3::new(at.x as i32, (bottom + r) as i32, at.z as i32), r, mat: terrain::AIR, shape: chunk::SPHERE });
+            along += r * 0.5;
+        }
+        wait_loaded(&mut st, &mut r);
+        println!("dug a trench of {long:.0} m from {:?}", first.c);
+    }
     if digs > 0 {
         let ops = st.ops.read().unwrap().all().to_vec();
         let path = std::env::temp_dir().join("vx_edits_check.bin");
@@ -1320,6 +1622,10 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
     } else {
         r.write_overlay(None);
     }
+    // The running water is given time to find its level (`--water TICKS`, 240 to a second).
+    st.set_camera(cam.pos);
+    flow::run(arg(args, "--water").unwrap_or(2400));
+    st.pump(&mut r, Duration::from_millis(2));
     let t0 = Instant::now();
     let mut draws = Vec::new();
     let mut hidden = 0usize;
@@ -1327,6 +1633,14 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
     let time: f32 = arg(args, "--time").unwrap_or(0.0);
     // (Display flags: 2 hides the clock and the crosshair; 32 draws the sliders.)
     let ui: u32 = if args.iter().any(|a| a == "--ui") { 32 } else { 2 };
+    if ui == 32 && terrain::scene() == Scene::Viewer {
+        // The viewer's list, as on screen (`--scroll N`: from its line N on).
+        let mut v = Viewer::new(arg::<usize>(args, "--plot").unwrap_or(0).min(showcase::count() - 1));
+        v.scroll = arg(args, "--scroll").unwrap_or(0);
+        v.draw(&r, h, None);
+    }
+    // (64: no crosshair, as in the viewer's window.)
+    let ui = ui | if terrain::scene() == Scene::Viewer { 64 } else { 0 };
     let mut shelter = shelter::Shelter::new(settings.base, st.ops.clone());
     shelter.update(cam.pos, None);
     r.write_shelter(&shelter.for_gpu());

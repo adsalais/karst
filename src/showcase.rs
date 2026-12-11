@@ -1,11 +1,13 @@
-//! The two showcases (`textures` and `trees`, see src/bin): instead of the
-//! generated world, a flat lawn with one sample per plot, in a row along x.
-//! Everything else is the real thing: the same chunks, meshes, lighting and
-//! shaders draw them, so what you see here is what the world shows.
+//! The viewer (`viewer`, see src/bin): instead of the generated world, a
+//! flat lawn with one sample per plot: the materials in a row along x, and
+//! the trees in a second row 300 m behind it. Everything else is the real
+//! thing: the same chunks, meshes, lighting and shaders draw them, so what
+//! you see here is what the world shows.
 //!
 //! The terrain generator asks here what the ground is made of and what
 //! stands on it whenever a scene other than the world is chosen
-//! (`terrain::set_scene`).
+//! (`terrain::set_scene`). lib.rs lists the samples down the left of the
+//! window and turns the camera round the one that is chosen.
 
 use crate::terrain::{self as t, Prim};
 use crate::trees::{self, Species};
@@ -15,8 +17,7 @@ use glam::{DVec3, Vec3};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Scene {
     World = 0,
-    Materials = 1,
-    Trees = 2,
+    Viewer = 1,
 }
 
 /// The lawn's height, cm: well above the water line.
@@ -69,33 +70,42 @@ const TREES: [(&str, Species, f32, u32); 12] = [
     ("OAK ANOTHER", Species::Oak, 0.9, 0xBF9),
 ];
 const TREE_PLOT: i32 = 4200;
+/// The row of trees is this far behind the row of materials, cm.
+const TREE_ROW: i32 = 30000;
 
-/// How many samples the scene has.
-pub fn count(scene: Scene) -> usize {
-    match scene {
-        Scene::World => 0,
-        Scene::Materials => MATERIALS.len(),
-        Scene::Trees => TREES.len(),
-    }
+/// The samples come in groups, listed one after the other: each group's
+/// heading and how many samples it has.
+pub const GROUPS: [(&str, usize); 2] = [("TEXTURES", MATERIALS.len()), ("TREES", TREES.len())];
+
+/// How many samples there are.
+pub fn count() -> usize {
+    MATERIALS.len() + TREES.len()
 }
 
-pub fn name(scene: Scene, i: usize) -> &'static str {
-    match scene {
-        Scene::World => "",
-        Scene::Materials => MATERIALS[i].name,
-        Scene::Trees => TREES[i].0,
-    }
+pub fn name(i: usize) -> &'static str {
+    if i < MATERIALS.len() { MATERIALS[i].name } else { TREES[i - MATERIALS.len()].0 }
 }
 
-/// Where to stand to look at sample `i`: position (cm), yaw, pitch.
-pub fn view(scene: Scene, i: usize) -> (DVec3, f32, f32) {
-    match scene {
-        Scene::Trees => {
-            let (_, sp, age, _) = TREES[i];
-            let back = trees::spread(sp) as f64 * age as f64 * 0.85 + 450.0;
-            (DVec3::new((i as i32 * TREE_PLOT) as f64, GROUND as f64 + 170.0, -back), 0.0, 0.26)
+/// How to look at sample `i` to begin with: the point the camera turns
+/// round (cm), and how far from it the camera starts.
+pub fn subject(i: usize) -> (DVec3, f32) {
+    if let Some(k) = i.checked_sub(MATERIALS.len()) {
+        // The tree's own size: its shapes are grown (coarsely) and measured.
+        let (_, sp, age, seed) = TREES[k];
+        let x = k as i32 * TREE_PLOT;
+        let mut shapes = Vec::new();
+        trees::grow(sp, Vec3::new(x as f32, GROUND, TREE_ROW as f32), seed, age, 16, &mut shapes);
+        let (mut top, mut wide) = (GROUND + 100.0, 100.0f32);
+        for p in &shapes {
+            let (c, m) = p.bounds();
+            top = top.max(c.y + m.y);
+            wide = wide.max((c.x - x as f32).abs() + m.x).max((c.z - TREE_ROW as f32).abs() + m.z);
         }
-        _ => (DVec3::new((i as i32 * PLOT) as f64, GROUND as f64 + 150.0, -330.0), 0.0, -0.22),
+        let tall = top - GROUND;
+        // (Far enough for the whole of it to stand in the window.)
+        (DVec3::new(x as f64, (GROUND + tall * 0.5) as f64, TREE_ROW as f64), tall.max(wide * 1.4) * 1.05 + 150.0)
+    } else {
+        (DVec3::new((i as i32 * PLOT) as f64, GROUND as f64 + 75.0, 70.0), 430.0)
     }
 }
 
@@ -111,20 +121,13 @@ fn sample_at(x: i32, z: i32) -> Option<(&'static Sample, f32)> {
 }
 
 /// What the ground is at (x, z): a `terrain::K_*`.
-pub fn kind_at(scene: Scene, x: i32, z: i32) -> u8 {
-    if scene == Scene::Materials
-        && let Some((s, _)) = sample_at(x, z) {
-            return s.kind;
-        }
-    t::K_GRASS
+pub fn kind_at(x: i32, z: i32) -> u8 {
+    sample_at(x, z).map_or(t::K_GRASS, |(s, _)| s.kind)
 }
 
 /// How well the grass grows at (x, z) (see `terrain::grass_cover`): it thins
 /// out toward the discs of bare soil, of leaf litter and of rock, as it does in the world.
-pub fn grass_cover(scene: Scene, x: i32, z: i32) -> f32 {
-    if scene != Scene::Materials {
-        return 1.0;
-    }
+pub fn grass_cover(x: i32, z: i32) -> f32 {
     let i = (x + PLOT / 2).div_euclid(PLOT);
     if i < 0 || i as usize >= MATERIALS.len() || !matches!(MATERIALS[i as usize].kind, t::K_DIRT | t::K_LITTER | t::K_ROCK) {
         return 1.0;
@@ -134,41 +137,36 @@ pub fn grass_cover(scene: Scene, x: i32, z: i32) -> f32 {
 }
 
 /// The shapes that stand on the lawn and reach into the box (x0, z0)..(x1, z1), for cells of `s` cm.
-pub fn shapes(scene: Scene, s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<Prim>) {
+pub fn shapes(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<Prim>) {
     let (lo, hi) = (Vec3::new(x0 as f32, -1e9, z0 as f32), Vec3::new(x1 as f32, 1e9, z1 as f32));
     let mut all = Vec::new();
-    match scene {
-        Scene::World => {}
-        Scene::Materials => {
-            for (i, m) in MATERIALS.iter().enumerate() {
-                let cx = (i as i32 * PLOT) as f32;
-                if cx + 400.0 < lo.x || cx - 400.0 > hi.x {
-                    continue;
-                }
-                if m.form & 1 != 0 {
-                    // A ball, half a metre high, standing a little into the ground.
-                    let r = 55.0;
-                    all.push(Prim { c: Vec3::new(cx - if m.form == 3 { 105.0 } else { 0.0 }, GROUND + r * 0.8, 20.0), h: Vec3::splat(r), mat: m.mat, shape: t::SPHERE, r: 0.0 });
-                }
-                if m.form & 2 != 0 {
-                    // A wall two metres high: a face seen square on, an edge, a top.
-                    all.push(Prim { c: Vec3::new(cx + if m.form == 3 { 60.0 } else { 0.0 }, GROUND + 95.0, 170.0), h: Vec3::new(120.0, 105.0, 22.0), mat: m.mat, shape: t::BOX, r: 0.0 });
-                }
-                if m.form == 4 {
-                    all.push(Prim::capsule(Vec3::new(cx, GROUND - 30.0, 60.0), Vec3::new(cx, GROUND + 330.0, 60.0), 40.0, m.mat));
-                }
+    if z0 <= 400 && z1 >= -400 {
+        for (i, m) in MATERIALS.iter().enumerate() {
+            let cx = (i as i32 * PLOT) as f32;
+            if cx + 400.0 < lo.x || cx - 400.0 > hi.x {
+                continue;
+            }
+            if m.form & 1 != 0 {
+                // A ball, half a metre high, standing a little into the ground.
+                let r = 55.0;
+                all.push(Prim { c: Vec3::new(cx - if m.form == 3 { 105.0 } else { 0.0 }, GROUND + r * 0.8, 20.0), h: Vec3::splat(r), mat: m.mat, shape: t::SPHERE, r: 0.0 });
+            }
+            if m.form & 2 != 0 {
+                // A wall two metres high: a face seen square on, an edge, a top.
+                all.push(Prim { c: Vec3::new(cx + if m.form == 3 { 60.0 } else { 0.0 }, GROUND + 95.0, 170.0), h: Vec3::new(120.0, 105.0, 22.0), mat: m.mat, shape: t::BOX, r: 0.0 });
+            }
+            if m.form == 4 {
+                all.push(Prim::capsule(Vec3::new(cx, GROUND - 30.0, 60.0), Vec3::new(cx, GROUND + 330.0, 60.0), 40.0, m.mat));
             }
         }
-        Scene::Trees => {
-            for (i, &(_, sp, age, seed)) in TREES.iter().enumerate() {
-                let x = i as i32 * TREE_PLOT;
-                let m = (trees::spread(sp) * 1.4) as i32 + 64;
-                if x + m < x0 || x - m > x1 || m < z0 || -m > z1 {
-                    continue;
-                }
-                trees::grow(sp, Vec3::new(x as f32, t::surface_height(x, 0), 0.0), seed, age, s, &mut all);
-            }
+    }
+    for (i, &(_, sp, age, seed)) in TREES.iter().enumerate() {
+        let x = i as i32 * TREE_PLOT;
+        let m = (trees::spread(sp) * 1.4) as i32 + 64;
+        if x + m < x0 || x - m > x1 || TREE_ROW + m < z0 || TREE_ROW - m > z1 {
+            continue;
         }
+        trees::grow(sp, Vec3::new(x as f32, t::surface_height(x, TREE_ROW), TREE_ROW as f32), seed, age, s, &mut all);
     }
     out.extend(all.into_iter().filter(|p| p.overlaps(lo, hi)));
 }
