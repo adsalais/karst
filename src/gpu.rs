@@ -220,6 +220,8 @@ pub struct Renderer {
     vol_pipeline: wgpu::RenderPipeline,
     vol_boxes: Option<wgpu::Buffer>,
     vol_count: u32,
+    /// The rows and slices of the water's volume that were last sent (all of it, before any was).
+    vol_used: [[u32; 2]; 2],
     /// One draw record per visible chunk, so all chunks go to the GPU in one
     /// call. None if the GPU cannot do that (or VOXEL_NO_BATCH is set): then
     /// each chunk is its own draw call.
@@ -753,6 +755,7 @@ impl Renderer {
             vol_pipeline,
             vol_boxes: None,
             vol_count: 0,
+            vol_used: [[0, crate::flow::VOL[1] as u32], [0, crate::flow::VOL[2] as u32]],
             indirect_buf,
             mesh_pipeline,
             water_pipeline,
@@ -1116,15 +1119,25 @@ impl Renderer {
         }
     }
     /// Replaces the running water: how full the cells are, what the water in them is like, and the boxes to draw.
-    pub fn set_volume(&mut self, fill: &[u8], kind: &[u8], boxes: &[[f32; 4]]) {
+    /// `used`: the rows and the slices of the volume that hold water. Only those are sent, and
+    /// those that held some last time (to empty them): all 50 MB of it took 5 ms of the frame
+    /// it came in, ten times a second, and most of it is air.
+    pub fn set_volume(&mut self, fill: &[u8], kind: &[u8], boxes: &[[f32; 4]], used: [[i32; 2]; 2]) {
         let n = crate::flow::VOL.map(|n| n as u32);
-        for (tex, data, n, bytes) in [(&self.vol_tex[0], fill, n, 1), (&self.vol_tex[1], kind, n.map(|n| n / 2), 4)] {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n[0] * bytes), rows_per_image: Some(n[1]) },
-                wgpu::Extent3d { width: n[0], height: n[1], depth_or_array_layers: n[2] },
-            );
+        let now = used.map(|r| r.map(|v| v as u32));
+        let was = std::mem::replace(&mut self.vol_used, now);
+        let both = |a: [u32; 2], b: [u32; 2]| if a[0] >= a[1] { b } else if b[0] >= b[1] { a } else { [a[0].min(b[0]), a[1].max(b[1])] };
+        let (y, z) = (both(now[0], was[0]), both(now[1], was[1]));
+        if y[0] < y[1] && z[0] < z[1] {
+            // (The coarser picture has half the cells each way: the ranges are even numbers.)
+            for (tex, data, n, y, z, bytes) in [(&self.vol_tex[0], fill, n, y, z, 1), (&self.vol_tex[1], kind, n.map(|n| n / 2), y.map(|v| v / 2), z.map(|v| v / 2), 4)] {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y[0], z: z[0] }, aspect: wgpu::TextureAspect::All },
+                    data,
+                    wgpu::TexelCopyBufferLayout { offset: ((y[0] + n[1] * z[0]) * n[0] * bytes) as u64, bytes_per_row: Some(n[0] * bytes), rows_per_image: Some(n[1]) },
+                    wgpu::Extent3d { width: n[0], height: y[1] - y[0], depth_or_array_layers: z[1] - z[0] },
+                );
+            }
         }
         self.vol_count = boxes.len() as u32;
         if boxes.is_empty() {
