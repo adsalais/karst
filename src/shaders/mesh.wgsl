@@ -23,6 +23,8 @@ struct VOut {
     @location(7) canopy: f32,                     // ground: how far under a broadleaf crown it lies (0 to 1)
 };
 
+const RIVER_NEARER: f32 = 1.0;
+
 @vertex
 fn vs(v: VIn) -> VOut {
     let ring = u32(v.inst.w) & 255u;
@@ -68,6 +70,15 @@ fn vs(v: VIn) -> VOut {
         rel.y += lying * smoothstep(0.45, 0.9, v.n.y) * smoothstep(0.0, 40.0, alt);
     }
 
+    if (mat == 31u && v.n.z > -0.5) {
+        // A river's surface (chunk.rs: `water_mesh`) is brought RIVER_NEARER of its ring's
+        // cells nearer the camera, along the line of sight. It is the generated surface, and
+        // the ground it lies on is this ring's, evened out over cells of 16 cm, 64 cm or more:
+        // in a thin stream or down a fall the two are within centimetres of each other, and
+        // which was in front changed from one frame to the next with the camera's shift
+        // inside the pixel. A far fall was there in one frame and gone in the next.
+        rel -= normalize(rel) * min(RIVER_NEARER * r.cell, 0.5 * length(rel));
+    }
     let w = dot(params.cam_fwd.xyz, rel);
     let t = params.cam_fwd.w;
     let aspect = f32(params.width) / f32(params.height);
@@ -98,6 +109,10 @@ fn vs(v: VIn) -> VOut {
     o.tm = 0.0;
     // (On ground vertices bits 14 and 15 are not the kind of leaf: see `mark_canopy` in chunk.rs.)
     o.canopy = select(f32((v.pm.w >> 14u) & 3u) / 3.0, 0.0, mat == 14u || mat == 15u);
+    if (mat == 31u) {
+        // (Water: how far across a stream, 0.5 at its edge. See `fs_water`.)
+        o.tm = v.n.w;
+    }
     if (mat == 14u) {
         o.tm = tree_month(v.inst.xz * (64 * cell_cm), local.xz * r.cell);
     }
@@ -491,11 +506,21 @@ fn fs(v: VOut) -> FOut {
     return o;
 }
 
-// The lakes' surface (chunk.rs: `water_mesh`), drawn after the ground and
-// hidden by it: how far off it is, its velocity (x, z; cm/s; none) and -1,
-// for still water. A water vertex carries those where another has its
-// normal. (Running water is drawn from a volume: water_vol.wgsl.)
+// The water's surface (chunk.rs: `water_mesh`), drawn after the ground and
+// hidden by it: how far off it is, its velocity (x, z; cm/s) and what it is
+// like: -1 for still water (a lake); for a river 0, or from 0.5 to 1 as it
+// is a fall. A water vertex carries those where another has its normal.
+// A river ends at its own edge (`v.tm`), not where the ground hides it: its squares reach a
+// cell beyond the stream and it is drawn a cell nearer than it is (see `vs`), so that at
+// each coarser level it was wider, by a metre and more from one ring to the next, and
+// changed width all at once as the camera came a step nearer.
+// A river is not drawn where the running water's volume has it (water_vol.wgsl):
+// there the water is the simulated one, and this is the generated river. Where the
+// one gives way to the other, see `water_far`.
 @fragment
 fn fs_water(v: VOut) -> @location(0) vec4<f32> {
+    if (v.n.z > -0.5 && (water_mix(v.clip.xy) >= water_far(v.rel) || v.tm > 0.5)) {
+        discard;
+    }
     return vec4<f32>(length(v.rel), v.n.xy * 508.0, v.n.z);
 }
