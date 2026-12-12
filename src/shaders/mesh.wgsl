@@ -109,6 +109,10 @@ fn vs(v: VIn) -> VOut {
     o.tm = 0.0;
     // (On ground vertices bits 14 and 15 are not the kind of leaf: see `mark_canopy` in chunk.rs.)
     o.canopy = select(f32((v.pm.w >> 14u) & 3u) / 3.0, 0.0, mat == 14u || mat == 15u);
+    if (mat == 31u) {
+        // (Water: how far across a stream, 0.5 at its edge. See `fs_water`.)
+        o.tm = v.n.w;
+    }
     if (mat == 14u) {
         o.tm = tree_month(v.inst.xz * (64 * cell_cm), local.xz * r.cell);
     }
@@ -506,12 +510,16 @@ fn fs(v: VOut) -> FOut {
 // hidden by it: how far off it is, its velocity (x, z; cm/s) and what it is
 // like: -1 for still water (a lake); for a river 0, or from 0.5 to 1 as it
 // is a fall. A water vertex carries those where another has its normal.
+// A river ends at its own edge (`v.tm`), not where the ground hides it: its squares reach a
+// cell beyond the stream and it is drawn a cell nearer than it is (see `vs`), so that at
+// each coarser level it was wider, by a metre and more from one ring to the next, and
+// changed width all at once as the camera came a step nearer.
 // A river is not drawn where the running water's volume has it (water_vol.wgsl):
 // there the water is the simulated one, and this is the generated river. Where the
 // one gives way to the other, see `water_far`.
 @fragment
 fn fs_water(v: VOut) -> @location(0) vec4<f32> {
-    if (v.n.z > -0.5 && water_mix(v.clip.xy) >= water_far(v.rel)) {
+    if (v.n.z > -0.5 && (water_mix(v.clip.xy) >= water_far(v.rel) || v.tm > 0.5)) {
         discard;
     }
     return vec4<f32>(length(v.rel), v.n.xy * 508.0, v.n.z);
