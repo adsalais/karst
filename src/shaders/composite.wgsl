@@ -463,7 +463,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         // ---- What the weather has left on it: snow, frost, rain.
         var snowy = 0.0;
         // Only where it can fall: a ray from the point up into the weather
-        // says how much of it arrives (none under a roof or in a cave, part
+        // says how much of it arrives (none under a roof, part
         // of it under a tree). Crowns are not asked: snow lies on their tops.
         let rained = select(open_seen, 1.0, foliage);
         if (params.mode == 0u && mat != 21u && mat != 6u && above > 0.0) {

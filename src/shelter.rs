@@ -1,7 +1,7 @@
 //! Where rain and snow cannot fall: a small map, kept round the camera, of
 //! how high the topmost solid thing stands in each 32 cm column (a roof,
 //! rock, the ground). The display shader draws no drop or flake below it,
-//! so it stays dry inside the house, in a cave and under a built shelter.
+//! so it stays dry inside the house and under a built shelter.
 //!
 //! Trees are not such cover. A tree lets some of the snow through, and
 //! what it keeps off it keeps off gradually: under a crown the map says

@@ -11,7 +11,7 @@ A destructible voxel world with a hybrid renderer, in Rust on
   compute shaders, one sample a pixel, and cleaned with temporal reuse and
   an edge-stopping blur. Nothing is baked: dig a hole and the light
   follows.
-- **All procedural.** Terrain, caves, six species of tree, materials,
+- **All procedural.** Terrain, six species of tree, materials,
   volumetric clouds, the moon and the stars are functions of position,
   date and hour. The only file read is the list of your edits.
 - **A year of it**: seasons, weather that evolves by itself, snow that
