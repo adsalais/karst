@@ -784,7 +784,7 @@ impl Renderer {
     }
 
     /// Per-pixel history: 5 vec4 per pixel (light + shadow, position, normal + material,
-    /// count + reflection, sun shafts).
+    /// count + reflection, grass + lamp).
     fn make_hist(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("history"),
