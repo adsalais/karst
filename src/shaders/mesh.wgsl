@@ -418,7 +418,14 @@ fn fs(v: VOut) -> FOut {
         // where its leaves are drawn instead; it fades in over the distance
         // at which they fade out, and is solid from there on. (The cheapest
         // test, so it comes first: up close it throws every pixel away.)
-        if (((v.info >> 13u) & 1u) != 0u && pattern >= smoothstep(2.5, 5.5, px_cm)) {
+        // (Not in a coarser chunk that stands in for the finest ring, near the camera, until
+        // the fine chunks round it have loaded: its leaves are not there to be drawn. They
+        // are made for cells of 4 cm only (`twig_leaves` in chunk.rs). By the size of a pixel
+        // alone its crowns were thrown away with nothing to take their place, and running
+        // through a wood the trees stood bare to the twigs until their chunks came. Where
+        // the finest ring is loaded, and beyond its reach, nothing is changed.)
+        let stands_in = ring > 0u && ((v.info >> 12u) & 1u) == 0u && far < params.rings[ring - 1u].fade;
+        if (((v.info >> 13u) & 1u) != 0u && !stands_in && pattern >= smoothstep(2.5, 5.5, px_cm)) {
             discard;
         }
         if (mat == 14u && leaf_cover(v.tm) < 1.0) {
