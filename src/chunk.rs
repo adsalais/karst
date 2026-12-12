@@ -1433,6 +1433,84 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
     (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided, water })
 }
 
+/// The generated river over one column of chunks, at the corners of its
+/// cells: the surface's height and what the water is like there (none: no
+/// river near), and whether the corner is in the water.
+///
+/// It is the same for every chunk of the column, and a column is some
+/// thirty chunks high, made one after the other by one thread. Each of them
+/// used to work it out again (4225 look-ups of the river, three times that
+/// where it is in reach), to find in most cases that the river runs at some
+/// other height: 27 s of the 200 s of work of a load at the start, which the
+/// load profile did not count. So the last column is kept, per thread.
+struct RiverTop {
+    top: Vec<Option<(f32, [f32; 4])>>,
+    inside: Vec<bool>,
+    /// `top` with how much it is a fall (see `with_falls`): worked out when first wanted.
+    falls: std::cell::OnceCell<Vec<Option<(f32, [f32; 4])>>>,
+}
+
+fn river_of_column(l: u32, cx: i32, cz: i32) -> std::rc::Rc<RiverTop> {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<((u32, i32, i32), std::rc::Rc<RiverTop>)>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((key, river)) = last.as_ref()
+            && *key == (l, cx, cz)
+        {
+            return river.clone();
+        }
+        let s = t::cell_size(l);
+        let n = CHUNK as usize + 1;
+        let (x0, z0) = (cx * CHUNK * s, cz * CHUNK * s);
+        let mut inside = vec![false; n * n];
+        let top = (0..n * n)
+            .map(|v| {
+                let (x, z) = ((x0 + (v % n) as i32 * s) as f64, (z0 + (v / n) as i32 * s) as f64);
+                let a = crate::water::at(x, z)?;
+                // (Where it has reached the lake, the lake's surface is the water.)
+                if a.top <= t::WATER + 2.0 {
+                    return None;
+                }
+                inside[v] = a.r < a.half;
+                // (Last: how far across the stream, 0.5 at the water's edge. See `fs_water`.)
+                Some((a.top, [a.dir.0 * a.speed, a.dir.1 * a.speed, 0.0, (a.r / (2.0 * a.half)).min(1.0)]))
+            })
+            .collect();
+        let river = std::rc::Rc::new(RiverTop { top, inside, falls: Default::default() });
+        *last = Some(((l, cx, cz), river.clone()));
+        river
+    })
+}
+
+impl RiverTop {
+    /// How much it is a fall: by how steeply the surface drops the way the water runs.
+    fn with_falls(&self, s: i32, x0: i32, z0: i32) -> &[Option<(f32, [f32; 4])>] {
+        let n = CHUNK as usize + 1;
+        let sf = s as f32;
+        self.falls.get_or_init(|| {
+            self.top
+                .iter()
+                .enumerate()
+                .map(|(v, t)| {
+                    let (w, f) = (*t)?;
+                    let (x, z) = ((x0 + (v % n) as i32 * s) as f64, (z0 + (v / n) as i32 * s) as f64);
+                    let speed = (f[0] * f[0] + f[1] * f[1]).sqrt().max(1e-3);
+                    let d = sf.max(48.0);
+                    let (dx, dz) = ((f[0] / speed * d) as f64, (f[1] / speed * d) as f64);
+                    let drop = match (crate::water::at(x - dx, z - dz), crate::water::at(x + dx, z + dz)) {
+                        (Some(up), Some(down)) => (up.top - down.top) / (2.0 * d),
+                        _ => 0.0,
+                    };
+                    let fall = t::smoothstep(0.5, 1.2, drop);
+                    Some((w, [f[0], f[1], if fall > 0.0 { 0.5 + 0.5 * fall } else { 0.0 }, f[3]]))
+                })
+                .collect()
+        })
+    }
+}
+
 /// The surface of the water in a chunk, as triangles: drawn after the
 /// ground, into a picture of their own (how far off the water is in each
 /// pixel), which the lighting and shading read.
@@ -1502,42 +1580,13 @@ pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u
     // The rivers. (Not at the coarsest levels, whose cells are wider than a stream.)
     let (x0, z0) = (oc.x * s, oc.z * s);
     if s <= RIVER_CELL && crate::water::near_box(x0 - s, z0 - s, x0 + (CHUNK + 1) * s, z0 + (CHUNK + 1) * s) {
-        let mut inside = vec![false; n * n];
-        let mut any = false;
-        let top: Vec<Option<(f32, [f32; 4])>> = (0..n * n)
-            .map(|v| {
-                let (x, z) = ((x0 + (v % n) as i32 * s) as f64, (z0 + (v / n) as i32 * s) as f64);
-                let a = crate::water::at(x, z)?;
-                // (Where it has reached the lake, the lake's surface is the water.)
-                if a.top <= t::WATER + 2.0 {
-                    return None;
-                }
-                inside[v] = a.r < a.half;
-                any |= inside[v] && a.top >= (rows.start * s) as f32 - sf && a.top <= (rows.end * s) as f32 + sf;
-                // (Last: how far across the stream, 0.5 at the water's edge. See `fs_water`.)
-                Some((a.top, [a.dir.0 * a.speed, a.dir.1 * a.speed, 0.0, (a.r / (2.0 * a.half)).min(1.0)]))
-            })
-            .collect();
+        let river = river_of_column(l, cc.x, cc.z);
+        let inside = &river.inside;
+        let (lo, hi) = ((rows.start * s) as f32 - sf, (rows.end * s) as f32 + sf);
+        let any = river.top.iter().zip(inside).any(|(t, &inside)| inside && t.is_some_and(|(w, _)| w >= lo && w <= hi));
         if any {
-            // How much it is a fall: by how steeply the surface drops the way the water runs.
-            let top: Vec<_> = top
-                .iter()
-                .enumerate()
-                .map(|(v, t)| {
-                    let (w, f) = (*t)?;
-                    let (x, z) = ((x0 + (v % n) as i32 * s) as f64, (z0 + (v / n) as i32 * s) as f64);
-                    let speed = (f[0] * f[0] + f[1] * f[1]).sqrt().max(1e-3);
-                    let d = sf.max(48.0);
-                    let (dx, dz) = ((f[0] / speed * d) as f64, (f[1] / speed * d) as f64);
-                    let drop = match (crate::water::at(x - dx, z - dz), crate::water::at(x + dx, z + dz)) {
-                        (Some(up), Some(down)) => (up.top - down.top) / (2.0 * d),
-                        _ => 0.0,
-                    };
-                    let fall = t::smoothstep(0.5, 1.2, drop);
-                    Some((w, [f[0], f[1], if fall > 0.0 { 0.5 + 0.5 * fall } else { 0.0 }, f[3]]))
-                })
-                .collect();
-            lay(&top, &|i, j, h| {
+            let top = river.with_falls(s, x0, z0);
+            lay(top, &|i, j, h| {
                 let k = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].map(|(a, b)| a as usize + b as usize * n);
                 if !k.iter().any(|&v| inside[v]) || !rows.contains(&under(0.25 * (h[0] + h[1] + h[2] + h[3]))) {
                     return false;
