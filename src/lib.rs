@@ -1689,6 +1689,9 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
     // The running water is given time to find its level (`--water TICKS`, 240 to a second).
     st.set_camera(cam.pos);
     flow::run(arg(args, "--water").unwrap_or(2400));
+    // (Where a lake has gone on into a hole, its surface is the chunks': made again.)
+    st.reflood(true);
+    wait_loaded(&mut st, &mut r);
     st.pump(&mut r, Duration::from_millis(2));
     let t0 = Instant::now();
     let mut draws = Vec::new();

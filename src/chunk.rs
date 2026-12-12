@@ -1694,7 +1694,20 @@ pub fn water_mesh(l: u32, cc: IVec3, tile: &Tile, cols: Option<&[u128]>) -> (Vec
         }
     };
     // The lakes.
-    let level = |i: i32, j: i32| t::lake_level(tile.h[(i + 1) as usize + (j + 1) as usize * PAD]);
+    // (As they were made, and where they have gone since: the holes opened to a lake that have filled, see flow.rs.)
+    let mut flooded = vec![false; PAD * PAD];
+    let cell = crate::flow::FLOOD_CELL;
+    for (x, z) in crate::flow::flooded_in((oc.x - 1) * s, (oc.z - 1) * s, (oc.x + CHUNK + 1) * s, (oc.z + CHUNK + 1) * s) {
+        for j in (z.div_euclid(s) - oc.z + 1).max(0)..=((z + cell - 1).div_euclid(s) - oc.z + 1).min(PAD as i32 - 1) {
+            for i in (x.div_euclid(s) - oc.x + 1).max(0)..=((x + cell - 1).div_euclid(s) - oc.x + 1).min(PAD as i32 - 1) {
+                flooded[i as usize + j as usize * PAD] = true;
+            }
+        }
+    }
+    let level = |i: i32, j: i32| {
+        let at = (i + 1) as usize + (j + 1) as usize * PAD;
+        t::lake_level(tile.h[at]).or(flooded[at].then_some(t::WATER))
+    };
     let levels: Vec<Option<f32>> = (0..n * n).map(|v| [(0, 0), (-1, 0), (0, -1), (-1, -1)].iter().find_map(|(a, b)| level((v % n) as i32 + a, (v / n) as i32 + b))).collect();
     if levels.iter().flatten().any(|w| rows.contains(&under(*w))) {
         let top: Vec<Option<(f32, [f32; 4])>> = (0..n * n)
