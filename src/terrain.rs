@@ -74,6 +74,18 @@ pub const K_LITTER: u8 = 6;
 /// Water surface height (cm). Everything lower is lake bed.
 pub const WATER: f32 = 5600.0;
 
+/// The height a lake stands at over a column whose generated ground (not
+/// counting what has been dug or built) is at `ground`, if the column is a
+/// lake's: where the land was made lower than the water.
+///
+/// Only such columns hold a lake. Whatever is dug below that height
+/// elsewhere is a dry hole, until it is opened to a lake and the water runs
+/// in (flow.rs). Everything that asks where the lakes are asks here: the
+/// surface that is drawn, the running water, the swimmer.
+pub fn lake_level(ground: f32) -> Option<f32> {
+    (ground < WATER).then_some(WATER)
+}
+
 /// Chunk edge in cells, and padded edge (1 cell border on each side).
 // These two are close to sqrt(2) and 2 pi on purpose, not by mistake: the
 // terrain is defined by these exact numbers, and "correcting" them would move

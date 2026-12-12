@@ -21,7 +21,7 @@
 //!   stream a point is, which composite.wgsl shades;
 //! - walking asks how high the water stands (`level_at`).
 //!
-//! The lakes are not here: they are still everything below `terrain::WATER`.
+//! The lakes are not here: see `terrain::lake_level`.
 
 use crate::terrain as t;
 use std::collections::HashMap;

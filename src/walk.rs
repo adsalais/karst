@@ -152,7 +152,9 @@ impl Walker {
         // (The water is the lake's level, or a river's where one stands higher.)
         // (Rivers are voxel water now, see flow.rs: not swum in yet.)
         let river: Option<(f32, (f32, f32))> = None;
-        let water = river.map_or(t::WATER, |(top, _)| top) as f64;
+        // (Only in a lake: a hole dug lower than the lakes stand is dry.)
+        let lake = t::lake_level(t::surface_height(feet.x.floor() as i32, feet.z.floor() as i32));
+        let water = river.map(|(top, _)| top).or(lake).unwrap_or(f32::MIN) as f64;
         let swimming = feet.y + 125.0 < water;
         let speed_scale = if swimming { 0.55 } else { 1.0 };
         // A river carries you along: with all its speed when you swim, less

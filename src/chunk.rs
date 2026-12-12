@@ -1506,7 +1506,7 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
     let blades = grass.as_ref().map(|g| timed(7, || blades(g, detail))).unwrap_or_default();
     let mut water = 0;
     if mesh {
-        let (wv, wi) = water_mesh(l, cc, cols.as_deref());
+        let (wv, wi) = water_mesh(l, cc, tile, cols.as_deref());
         // (Indices are 16 bits: in the rare chunk with no room left, no water.)
         if !wi.is_empty() && verts.len() + wv.len() <= 65535 {
             let base = verts.len() as u16;
@@ -1600,7 +1600,12 @@ impl RiverTop {
 /// ground, into a picture of their own (how far off the water is in each
 /// pixel), which the lighting and shading read.
 ///
-/// The lakes stand at `t::WATER`. A river's surface is the generated one
+/// A lake's surface is over the columns that are a lake's (`t::lake_level`)
+/// and one column into its shore; not over a hole dug lower than the lake
+/// somewhere else. (It used to be wherever a cell just under the lakes'
+/// height was open: a pit dug anywhere down to that height had water in it.
+/// A pit opened to a lake does fill: with running water, see flow.rs.)
+/// A river's surface is the generated one
 /// (`water::at`): near the camera the running water is voxels of its own,
 /// drawn from a volume (flow.rs), and there these triangles are not drawn
 /// (`fs_water` in mesh.wgsl); beyond it they are the river, at every level
@@ -1615,7 +1620,7 @@ impl RiverTop {
 /// would be (see `fs_water` in mesh.wgsl): -1 for still water; for a river
 /// 0, or from 0.5 to 1 as it is a fall; and for a river how far across the
 /// stream it is, from the middle (0) to the water's edge (0.5) and beyond.
-pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u16>) {
+pub fn water_mesh(l: u32, cc: IVec3, tile: &Tile, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u16>) {
     let none = (Vec::new(), Vec::new());
     if t::scene() != t::Scene::World {
         return none;
@@ -1658,9 +1663,22 @@ pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u
         }
     };
     // The lakes.
-    if rows.contains(&under(t::WATER)) {
-        let y = under(t::WATER);
-        lay(&vec![Some((t::WATER, [0.0, 0.0, -1.0, 0.0])); n * n], &|i, j, _| beside(i, j, y));
+    let level = |i: i32, j: i32| t::lake_level(tile.h[(i + 1) as usize + (j + 1) as usize * PAD]);
+    let levels: Vec<Option<f32>> = (0..n * n).map(|v| [(0, 0), (-1, 0), (0, -1), (-1, -1)].iter().find_map(|(a, b)| level((v % n) as i32 + a, (v / n) as i32 + b))).collect();
+    if levels.iter().flatten().any(|w| rows.contains(&under(*w))) {
+        let top: Vec<Option<(f32, [f32; 4])>> = (0..n * n)
+            .map(|v| {
+                // (A corner one column into the shore has the level of the lake beside it.)
+                let (i, j) = ((v % n) as i32, (v / n) as i32);
+                let w = levels[v].or_else(|| [(-2, -1), (1, -1), (-2, 0), (1, 0), (-1, -2), (-1, 1), (0, -2), (0, 1)].iter().find_map(|(a, b)| level((i + a).clamp(-1, CHUNK), (j + b).clamp(-1, CHUNK))))?;
+                Some((w, [0.0, 0.0, -1.0, 0.0]))
+            })
+            .collect();
+        let is_lake = |i: i32, j: i32| level(i, j).is_some();
+        lay(&top, &|i, j, h| {
+            let y = under(h[0]);
+            rows.contains(&y) && beside(i, j, y) && (is_lake(i, j) || is_lake(i - 1, j) || is_lake(i + 1, j) || is_lake(i, j - 1) || is_lake(i, j + 1))
+        });
     }
     // The rivers. (Not at the coarsest levels, whose cells are wider than a stream.)
     let (x0, z0) = (oc.x * s, oc.z * s);
