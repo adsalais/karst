@@ -784,7 +784,7 @@ fn ground_for_tree(x: i32, z: i32, clear_of_house: i32) -> Option<f32> {
         return None;
     }
     let slope = (t::base_height(x + 80, z) - t::base_height(x - 80, z)).abs().max((t::base_height(x, z + 80) - t::base_height(x, z - 80)).abs()) / 160.0;
-    if slope > 0.55 || (t::CAVES && t::cave_field(x, ground as i32 - 60, z, false).0 < 0.001) {
+    if slope > 0.55 {
         return None;
     }
     Some(ground)

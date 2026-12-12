@@ -81,7 +81,7 @@ impl Walker {
         match mask {
             Mask::Air => false,
             Mask::Solid => true,
-            Mask::Mixed(cols, _) => {
+            Mask::Mixed(cols) => {
                 let q = v - cc * CHUNK + IVec3::ONE;
                 (cols[q.x as usize + q.z as usize * PAD] >> q.y) & 1 == 1
             }

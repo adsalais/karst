@@ -267,7 +267,6 @@ struct Reuse {
     ok: bool,
     L: vec4<f32>,   // bounce light, sun visibility
     count: f32,     // samples behind it
-    shaft: f32,
     lamp: f32,      // lamp visibility
     busy: f32,      // this pixel: 1 = a sample disagreed with history, 2+ = the light changed here
     near: f32,      // 2+ = the light changed within two pixels of here
@@ -319,7 +318,6 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
     let f = fp - base;
     var sum = vec4<f32>(0.0);
     var csum = 0.0;
-    var ssum = 0.0;
     var lsum = 0.0;
     var osum = vec2<f32>(0.0);
     var wsum = 0.0;
@@ -355,7 +353,6 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
             let bw = select(0.0, (1.0 - abs(fo.x - f.x)) * (1.0 - abs(fo.y - f.y)), near4) + select(1e-4, 0.02, leafy);
             sum += hist_prev[j] * bw;
             csum += hist_prev[j + 3u].x * bw;
-            ssum += hist_prev[j + 4u].x * bw;
             lsum += hist_prev[j + 4u].w * bw;
             osum += hist_prev[j + 5u].xy * bw;
             wsum += bw;
@@ -367,7 +364,6 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
     out.ok = true;
     out.L = sum / wsum;
     out.count = csum / wsum;
-    out.shaft = ssum / wsum;
     out.lamp = lsum / wsum;
     out.open = osum.x / wsum;
     out.open_n = osum.y / wsum;
@@ -713,7 +709,7 @@ fn job_advance() {
     // Can rain and snow get here? One ray from the surface up toward where
     // they come from: straight up in calm air, leaning a little into the
     // wind when it blows. So floors under a roof,
-    // caves and the lee of a wall stay dry and bare at any distance, and
+    // sheds and the lee of a wall stay dry and bare at any distance, and
     // a little less lies in the lee of things. The ray is aimed
     // anywhere within some 20 degrees of that: what falls does not come
     // down in one line, and where a roof ends the snow thins out over a
@@ -721,7 +717,7 @@ fn job_advance() {
     // Leaves let half of it through; a bare bough stops the rays that meet
     // it, so that less lies under a tree, by how much wood is overhead.
     // (Before this the snow went by height alone and lay on the floor of
-    // any cave or shed; only floorboards were left out, by name.)
+    // any shed; only floorboards were left out, by name.)
     if (job_state == J_BOUNCE && !ray_on && job_open_ask) {
         job_open_ask = false;
         let alt = job_rel_y - params.sun_dir.w;
@@ -947,7 +943,7 @@ fn pixel_history(lp: vec2<u32>) -> bool {
         hist_cur[i + 1u] = vec4<f32>(rel, dist);
         hist_cur[i + 2u] = vec4<f32>(s.n, f32(info));
         hist_cur[i + 3u] = vec4<f32>(h.count, 0.0, 0.0, 0.0);
-        hist_cur[i + 4u] = vec4<f32>(h.shaft, grass_w, -1.0, h.lamp); // z = -1: skipped this frame
+        hist_cur[i + 4u] = vec4<f32>(0.0, grass_w, -1.0, h.lamp); // z = -1: skipped this frame
         hist_cur[i + 5u] = vec4<f32>(h.open, h.open_n, 0.0, 0.0);
         return true;
     }
@@ -1019,27 +1015,12 @@ fn pixel_store(lp: vec2<u32>, light: Light, refl_in: vec3<f32>) {
         }
     }
 
-    var shaft = 1.0;   // (the sun-lit mist that used this is gone: it showed as white grain toward the sun)
-
     if (!s.ok) {
-        // Sky: shafts are reused by view direction (the sky has no position).
-        let w = dot(params.prev_fwd.xyz, rd);
-        if (params.cam_delta.w > 0.0 && w > 0.05) {
-            let t = params.prev_fwd.w;
-            let ndc = vec2<f32>(dot(params.prev_right.xyz, rd) / (res.x / res.y * t * w), dot(params.prev_up.xyz, rd) / (t * w));
-            let pc = vec2<i32>(floor(vec2<f32>((ndc.x * 0.5 + 0.5) * res.x, (0.5 - ndc.y * 0.5) * res.y) / lsf));
-            if (pc.x >= 0 && pc.y >= 0 && pc.x < i32(ld.x) && pc.y < i32(ld.y)) {
-                let j = (u32(pc.y) * ld.x + u32(pc.x)) * HS;
-                if (hist_prev[j + 1u].w < 0.0) {
-                    shaft = mix(hist_prev[j + 4u].x, shaft, 0.1);
-                }
-            }
-        }
         hist_cur[i] = vec4<f32>(0.0);
         hist_cur[i + 1u] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
         hist_cur[i + 2u] = vec4<f32>(0.0);
         hist_cur[i + 3u] = vec4<f32>(0.0, refl);
-        hist_cur[i + 4u] = vec4<f32>(shaft, 0.0, 0.0, 0.0);
+        hist_cur[i + 4u] = vec4<f32>(0.0);
         hist_cur[i + 5u] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -1079,7 +1060,6 @@ fn pixel_store(lp: vec2<u32>, light: Light, refl_in: vec3<f32>) {
             L = vec4<f32>(min(L.rgb, h.L.rgb * 4.0 + vec3<f32>(0.02)), L.w);
         }
         L = mix(h.L, L, 1.0 / count);
-        shaft = mix(h.shaft, shaft, max(1.0 / count, 0.04));
         lamp = mix(h.lamp, lamp, 1.0 / count);
     }
     hist_cur[i] = L;
@@ -1104,14 +1084,14 @@ fn pixel_store(lp: vec2<u32>, light: Light, refl_in: vec3<f32>) {
         open_n = min(open_n, 63.0) + 1.0;
         open = mix(open, px_open, 1.0 / open_n);
     }
-    hist_cur[i + 4u] = vec4<f32>(shaft, grass_w, busy, lamp);
+    hist_cur[i + 4u] = vec4<f32>(0.0, grass_w, busy, lamp);
     hist_cur[i + 5u] = vec4<f32>(open, open_n, 0.0, 0.0);
 }
 
 // Between `light_find` and `light_store`, a queued pixel's history entry
 // holds what `pixel_store` will need: (history's light), (position), (normal,
 // material), (history's count, has history, settled, 1 = queued), (history's
-// shaft, grass, busy, lamp). Its rays' findings go to `job_out`, three
+// nothing, grass, busy, lamp). Its rays' findings go to `job_out`, three
 // entries per pixel: (bounce light, sun), (mirror image, lamp), (mirror depth).
 
 // Queue the pixel for `light_rays`, and keep what `light_store` will need.
@@ -1126,7 +1106,7 @@ fn pixel_keep(pixel: u32) {
     hist_cur[i + 1u] = vec4<f32>(px_rel, px_dist);
     hist_cur[i + 2u] = vec4<f32>(px_s.n, f32(px_info));
     hist_cur[i + 3u] = vec4<f32>(px_h.count, f32(px_h.ok), f32(px_settled), 1.0);
-    hist_cur[i + 4u] = vec4<f32>(px_h.shaft, px_grass, px_h.busy, px_h.lamp);
+    hist_cur[i + 4u] = vec4<f32>(0.0, px_grass, px_h.busy, px_h.lamp);
     hist_cur[i + 5u] = vec4<f32>(px_h.open, px_h.open_n, 0.0, 0.0);
 }
 
@@ -1189,7 +1169,7 @@ fn light_find(@builtin(global_invocation_id) gid: vec3<u32>) {
     hist_cur[i + 1u] = vec4<f32>(px_rel, px_dist);
     hist_cur[i + 2u] = vec4<f32>(px_s.n, f32(px_info));
     hist_cur[i + 3u] = vec4<f32>(px_h.count, f32(px_h.ok), f32(px_settled), 1.0);
-    hist_cur[i + 4u] = vec4<f32>(px_h.shaft, px_grass, px_h.busy, px_h.lamp);
+    hist_cur[i + 4u] = vec4<f32>(0.0, px_grass, px_h.busy, px_h.lamp);
     hist_cur[i + 5u] = vec4<f32>(px_h.open, px_h.open_n, 0.0, 0.0);
     let k = atomicAdd(&jobs[0], 1u);
     atomicStore(&jobs[4u + k], pixel);
@@ -1284,7 +1264,6 @@ fn light_store(@builtin(global_invocation_id) gid: vec3<u32>) {
     h.ok = e3.y > 0.5;
     h.L = hist_cur[i];
     h.count = e3.x;
-    h.shaft = e4.x;
     h.busy = e4.z;
     h.lamp = e4.w;
     let e5 = hist_cur[i + 5u];

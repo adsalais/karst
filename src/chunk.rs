@@ -163,10 +163,10 @@ pub struct Vert {
 pub enum Mask {
     /// Nothing solid in the padded chunk.
     Air,
-    /// Entirely solid and hidden (underground, no cave).
+    /// Entirely solid and hidden (underground).
     Solid,
-    /// Padded occupancy columns (index x + z * 66, bit y), plus the cave field if one was evaluated.
-    Mixed(Vec<u128>, Option<CaveLattice>),
+    /// Padded occupancy columns (index x + z * 66, bit y).
+    Mixed(Vec<u128>),
 }
 
 #[inline]
@@ -180,47 +180,7 @@ fn low_bits(n: i32) -> u128 {
     }
 }
 
-/// Spacing (in cells) of the lattice the cave field is evaluated on.
-fn cave_lattice(l: u32) -> i32 {
-    if l == 0 { 8 } else { 4 }
-}
-
-/// Rings 3+ (beyond ~160 m) only carve caves this close (cm) to the surface.
-const FAR_CAVE_DEPTH: f32 = 2500.0;
-
-/// Should this chunk evaluate caves at all?
-fn wants_caves(l: u32, cc: IVec3, tile: &Tile) -> bool {
-    if !t::CAVES {
-        return false;
-    }
-    let s = t::cell_size(l);
-    let top_cm = ((cc.y * CHUNK + CHUNK + 1) * s) as f32;
-    let bot_cm = ((cc.y * CHUNK - 1) * s) as f32;
-    if l >= 5 || top_cm < 300.0 || bot_cm >= tile.hmax {
-        return false;
-    }
-    if l >= 3 {
-        // Far rings: only caves near the surface (entrances) can be seen.
-        return top_cm >= tile.hmin - FAR_CAVE_DEPTH;
-    }
-    // Near rings: bound the cave noise over sub-boxes; most rock has no cave.
-    let n = [1, 2, 8][l as usize];
-    let sub = CHUNK / n;
-    let r = (sub / 2 + 4 + cave_lattice(l)) as f32 * s as f32 * 1.7321;
-    for j in 0..n {
-        for k in 0..n {
-            for i in 0..n {
-                let c = (cc * CHUNK + IVec3::new(i, j, k) * sub + IVec3::splat(sub / 2)) * s;
-                if t::cave_possible(c.x, c.y, c.z, r) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Padded occupancy of a chunk: terrain, minus caves, with edits applied.
+/// Padded occupancy of a chunk: terrain, with edits applied.
 pub fn chunk_mask(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Mask {
     mask_of(l, cc, tile, &local_prims(l, cc, tile, ops))
 }
@@ -252,8 +212,7 @@ fn mask_of(l: u32, cc: IVec3, tile: &Tile, my_ops: &[Prim]) -> Mask {
         && o.y >= top_of(tile.hmax) + tuft_max {
             return Mask::Air;
         }
-    let caves = wants_caves(l, cc, tile);
-    if my_ops.is_empty() && !caves && o.y + (PAD as i32) <= top_of(tile.hmin) {
+    if my_ops.is_empty() && o.y + (PAD as i32) <= top_of(tile.hmin) {
         return Mask::Solid;
     }
 
@@ -269,13 +228,7 @@ fn mask_of(l: u32, cc: IVec3, tile: &Tile, my_ops: &[Prim]) -> Mask {
         *c = low_bits(top_of(tile.h[i]) - o.y) & low_bits(rows);
     }
 
-    // 2. Caves.
-    let lattice = caves.then(|| CaveLattice::new(l, o, IVec3::new(PAD as i32, rows, PAD as i32)));
-    if let Some(lat) = &lattice {
-        carve(l, o, rows, lat, tile, &mut cols);
-    }
-
-    // 3. Features and edits, in order, as vertical spans per column.
+    // 2. Features and edits, in order, as vertical spans per column.
     for op in my_ops {
         let c = op.c;
         let (bc, bh) = op.bounds();
@@ -319,129 +272,7 @@ fn mask_of(l: u32, cc: IVec3, tile: &Tile, my_ops: &[Prim]) -> Mask {
         *c = (*c >> ext) & low_bits(PAD as i32);
         any |= *c != 0;
     }
-    if any { Mask::Mixed(cols, lattice) } else { Mask::Air }
-}
-
-/// The cave field sampled on a coarse lattice covering a padded chunk.
-pub struct CaveLattice {
-    l0: IVec3,
-    n: IVec3,
-    g: i32,
-    tun: Vec<f32>,
-    cav: Vec<f32>,
-}
-
-impl CaveLattice {
-    fn new(l: u32, o: IVec3, ext: IVec3) -> Self {
-        let s = t::cell_size(l);
-        let g = cave_lattice(l);
-        let l0 = o.div_euclid(IVec3::splat(g));
-        let l1 = (o + ext - IVec3::ONE).div_euclid(IVec3::splat(g)) + IVec3::ONE;
-        let n = l1 - l0 + IVec3::ONE;
-        let mut tun = vec![0f32; (n.x * n.y * n.z) as usize];
-        let mut cav = vec![0f32; (n.x * n.y * n.z) as usize];
-        for j in 0..n.y {
-            for k in 0..n.z {
-                for i in 0..n.x {
-                    let q = (l0 + IVec3::new(i, j, k)) * g * s;
-                    let (a, b) = t::cave_field(q.x, q.y, q.z, l <= 1);
-                    let idx = (i + n.x * (k + n.z * j)) as usize;
-                    tun[idx] = a;
-                    cav[idx] = b;
-                }
-            }
-        }
-        CaveLattice { l0, n, g, tun, cav }
-    }
-
-    #[inline]
-    fn at(&self, i: i32, j: i32, k: i32) -> usize {
-        (i + self.n.x * (k + self.n.z * j)) as usize
-    }
-
-    /// Interpolated (tunnel, cavern) at the centre of cell `p`.
-    fn sample(&self, p: IVec3) -> (f32, f32) {
-        let b = p.div_euclid(IVec3::splat(self.g));
-        let f = ((p - b * self.g).as_vec3() + 0.5) / self.g as f32;
-        let b = (b - self.l0).clamp(IVec3::ZERO, self.n - IVec3::splat(2));
-        let tri = |v: &[f32]| {
-            let c = |dx: i32, dy: i32, dz: i32| v[self.at(b.x + dx, b.y + dy, b.z + dz)];
-            let y0 = t::lerp(t::lerp(c(0, 0, 0), c(1, 0, 0), f.x), t::lerp(c(0, 0, 1), c(1, 0, 1), f.x), f.z);
-            let y1 = t::lerp(t::lerp(c(0, 1, 0), c(1, 1, 0), f.x), t::lerp(c(0, 1, 1), c(1, 1, 1), f.x), f.z);
-            t::lerp(y0, y1, f.y)
-        };
-        (tri(&self.tun), tri(&self.cav))
-    }
-}
-
-/// Remove cave cells. Lattice cells that are entirely rock are skipped outright
-/// (interpolated values stay within the corner values).
-fn carve(l: u32, o: IVec3, rows: i32, lat: &CaveLattice, tile: &Tile, cols: &mut [u128]) {
-    let sf = t::cell_size(l) as f32;
-    let (g, l0, n) = (lat.g, lat.l0, lat.n);
-    let (tun, cav) = (&lat.tun, &lat.cav);
-    let at = |i: i32, j: i32, k: i32| lat.at(i, j, k);
-    let ext = IVec3::new(PAD as i32, rows, PAD as i32);
-    let inv = 1.0 / g as f32;
-    for j in 0..n.y - 1 {
-        for k in 0..n.z - 1 {
-            for i in 0..n.x - 1 {
-                let mut tc = [0f32; 8];
-                let mut cc = [0f32; 8];
-                let (mut tmin, mut cmax) = (f32::MAX, f32::MIN);
-                for c in 0..8 {
-                    let idx = at(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1));
-                    tc[c as usize] = tun[idx];
-                    cc[c as usize] = cav[idx];
-                    tmin = tmin.min(tun[idx]);
-                    cmax = cmax.max(cav[idx]);
-                }
-                if tmin >= 0.0 && cmax <= 0.0 {
-                    continue; // interpolated values stay within the corner values: solid rock
-                }
-                let b0 = (l0 + IVec3::new(i, j, k)) * g;
-                let lo = b0.max(o);
-                let hi = (b0 + IVec3::splat(g)).min(o + ext);
-                if lo.cmpge(hi).any() {
-                    continue;
-                }
-                let range = low_bits(hi.y - o.y) & !low_bits(lo.y - o.y);
-                for z in lo.z..hi.z {
-                    let fz = (z - b0.z) as f32 * inv + 0.5 * inv;
-                    for x in lo.x..hi.x {
-                        let ci = (x - o.x) as usize + (z - o.z) as usize * PAD;
-                        if cols[ci] & range == 0 {
-                            continue;
-                        }
-                        let fx = (x - b0.x) as f32 * inv + 0.5 * inv;
-                        let bil = |v: &[f32; 8], top: usize| {
-                            t::lerp(t::lerp(v[top], v[top + 1], fx), t::lerp(v[top + 4], v[top + 5], fx), fz)
-                        };
-                        let (t0, t1, c0, c1) = (bil(&tc, 0), bil(&tc, 2), bil(&cc, 0), bil(&cc, 2));
-                        let h = tile.h[ci];
-                        let mut col = cols[ci];
-                        for y in lo.y..hi.y {
-                            let bit = 1u128 << (y - o.y);
-                            if col & bit == 0 {
-                                continue;
-                            }
-                            let yc = (y as f32 + 0.5) * sf;
-                            if yc < 300.0 || (l >= 3 && h - yc > FAR_CAVE_DEPTH) {
-                                continue;
-                            }
-                            let fy = (y - b0.y) as f32 * inv + 0.5 * inv;
-                            let tv = t::lerp(t0, t1, fy);
-                            let cv = t::lerp(c0, c1, fy);
-                            if tv < 0.0 || (cv > 0.0 && h - yc > 1400.0) {
-                                col &= !bit;
-                            }
-                        }
-                        cols[ci] = col;
-                    }
-                }
-            }
-        }
-    }
+    if any { Mask::Mixed(cols) } else { Mask::Air }
 }
 
 /// Material of a solid cell: the last build edit covering it, else natural.
@@ -491,7 +322,7 @@ pub fn exposed_columns(cols: &[u128]) -> Option<Vec<u64>> {
 pub fn stored_columns(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim]) -> Option<(Vec<u64>, Vec<u64>, Vec<Prim>)> {
     let mut ex = exposed_columns(cols)?;
     if let Some(bare) = bare_prims(my_ops)
-        && let Mask::Mixed(bare_cols, _) = mask_of(l, cc, tile, &bare)
+        && let Mask::Mixed(bare_cols) = mask_of(l, cc, tile, &bare)
         && let Some(wood) = exposed_columns(&bare_cols) {
             for (e, w) in ex.iter_mut().zip(&wood) {
                 *e |= w;
@@ -586,9 +417,6 @@ pub fn tree_build(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> 
 
 // ------------------------------------------------------------- smooth mesh ---
 
-/// Rough conversion of the cave fields to centimetres.
-const TUNNEL_CM: f32 = 18000.0;
-const CAVERN_CM: f32 = 8000.0;
 /// Vertices may move this far (in cells) off the true surface when merged.
 const SIMPLIFY_TOLERANCE: f32 = 0.3;
 /// How far (in cells) chunk-border skirts reach into the ground.
@@ -597,16 +425,11 @@ const SKIRT: f32 = 1.5;
 /// Signed "how solid" value at the centre of cell `p`, in cm: positive inside
 /// the ground. Its zero crossing is the smooth surface; its sign matches the
 /// occupancy bits.
-fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, lat: Option<&CaveLattice>, ops: &[Prim], near: &[u32]) -> f32 {
+fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, ops: &[Prim], near: &[u32]) -> f32 {
     let sf = t::cell_size(l) as f32;
     let c = (p.as_vec3() + 0.5) * sf;
     let depth = tile.h[ci] - c.y;
     let mut d = depth;
-    if let Some(lat) = lat
-        && c.y >= 300.0 && !(l >= 3 && depth > FAR_CAVE_DEPTH) {
-            let (tv, cv) = lat.sample(p);
-            d = d.min(tv * TUNNEL_CM).min((-cv * CAVERN_CM).max(1400.0 - depth));
-        }
     for op in near.iter().map(|&i| &ops[i as usize]) {
         // A shape only counts within two cells of its bounding box. Without
         // a limit, a shape a chunk never hears of (it lies outside the
@@ -737,7 +560,7 @@ fn shapes_on_gpu(l: u32, o: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], 
         shape_mat[di] = a[1] as u8;
         if check {
             let near = bins.at(x, y, z);
-            let diff = (density(l, p, tile, x + z * N, None, my_ops, near) - d).abs() / sf;
+            let diff = (density(l, p, tile, x + z * N, my_ops, near) - d).abs() / sf;
             off += (diff > 0.01) as u64;
             worst = worst.max(diff);
             let cpu_mat = near.iter().rev().map(|&i| &my_ops[i as usize]).find(|op| op.mat != t::AIR && op.dist((p.as_vec3() + 0.5) * sf) <= 0.0).map_or(0, |op| op.mat);
@@ -754,7 +577,7 @@ fn shapes_on_gpu(l: u32, o: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], 
 }
 
 /// Step 1: one vertex per grid cube the surface passes through.
-fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, my_ops: &[Prim]) -> Net {
+fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim]) -> Net {
     const EDGES: [(usize, usize); 12] =
         [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
     let o = cc * CHUNK - IVec3::ONE;
@@ -763,7 +586,7 @@ fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Cave
     let mut dens = vec![f32::NAN; N * N * N];
     // Material of the solid shape covering each point (0: none), when the GPU worked them out.
     let mut shape_mat: Vec<u8> = Vec::new();
-    if lat.is_none() && !my_ops.is_empty() && crate::shapes_gpu::running() {
+    if !my_ops.is_empty() && crate::shapes_gpu::running() {
         shapes_on_gpu(l, o, tile, cols, my_ops, &bins, &mut dens, &mut shape_mat);
     }
     let mut vid = vec![u32::MAX; C * C * C];
@@ -791,7 +614,7 @@ fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&Cave
                     solid[k] = (cols[x + z * N] >> y) & 1 == 1;
                     let di = x + N * (z + N * y);
                     if dens[di].is_nan() {
-                        dens[di] = density(l, o + IVec3::new(x as i32, y as i32, z as i32), tile, x + z * N, lat, my_ops, bins.at(x, y, z));
+                        dens[di] = density(l, o + IVec3::new(x as i32, y as i32, z as i32), tile, x + z * N, my_ops, bins.at(x, y, z));
                     }
                     dv[k] = dens[di];
                 }
@@ -1549,18 +1372,18 @@ fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
-pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, ops: &[Op], blades_wanted: u8) -> ChunkMesh {
+pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op], blades_wanted: u8) -> ChunkMesh {
     let my_ops = timed(3, || local_prims(l, cc, tile, ops));
     // Where there are masses of broadleaf foliage, the mesh is made in two
     // parts: everything without them (so that the trunk, boughs and twigs
     // they hide have a surface of their own, to be seen when the leaves have
     // fallen), then the masses.
-    let Some(bare) = bare_prims(&my_ops) else { return mesh_part(l, cc, tile, cols, lat, &my_ops, &my_ops, blades_wanted, false) };
+    let Some(bare) = bare_prims(&my_ops) else { return mesh_part(l, cc, tile, cols, &my_ops, &my_ops, blades_wanted, false) };
     let mut mesh = match mask_of(l, cc, tile, &bare) {
-        Mask::Mixed(bare_cols, bare_lat) => mesh_part(l, cc, tile, &bare_cols, bare_lat.as_ref(), &bare, &my_ops, blades_wanted, false),
+        Mask::Mixed(bare_cols) => mesh_part(l, cc, tile, &bare_cols, &bare, &my_ops, blades_wanted, false),
         _ => ChunkMesh::default(),
     };
-    let leaves = mesh_part(l, cc, tile, cols, lat, &my_ops, &my_ops, 0, true);
+    let leaves = mesh_part(l, cc, tile, cols, &my_ops, &my_ops, 0, true);
     // Indices are 16 bits: leaves that would not fit are left out.
     let mut new_id = vec![u32::MAX; leaves.verts.len()];
     for tri in leaves.idx.chunks_exact(3) {
@@ -1650,8 +1473,8 @@ fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
 /// foliage. `card_ops`: the shapes that carry leaf cards (twigs, and all
 /// masses of foliage, whether `my_ops` has them or not).
 #[allow(clippy::too_many_arguments)]
-fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLattice>, my_ops: &[Prim], card_ops: &[Prim], blades_wanted: u8, leaves_only: bool) -> ChunkMesh {
-    let mut net = timed(4, || net_vertices(l, cc, tile, cols, lat, my_ops));
+fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], card_ops: &[Prim], blades_wanted: u8, leaves_only: bool) -> ChunkMesh {
+    let mut net = timed(4, || net_vertices(l, cc, tile, cols, my_ops));
     if net.verts.is_empty() {
         return ChunkMesh::default();
     }
@@ -1708,14 +1531,14 @@ fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], lat: Option<&CaveLat
 /// `detail` = also scatter real grass blades over it: 2 at full density, 1 thinned out (for further away).
 pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail: u8) -> Option<ChunkData> {
     // (A chunk of nothing but air may still hold the surface of a lake.)
-    let (cols, lat) = match timed(1, || chunk_mask(l, cc, tile, ops)) {
-        Mask::Mixed(cols, lat) => (Some(cols), lat),
-        Mask::Air => (None, None),
+    let cols = match timed(1, || chunk_mask(l, cc, tile, ops)) {
+        Mask::Mixed(cols) => Some(cols),
+        Mask::Air => None,
         Mask::Solid => return None,
     };
     let (nodes, mats) = cols.as_ref().and_then(|cols| timed(2, || tree_build(l, cc, tile, cols, ops))).unwrap_or_default();
     let ChunkMesh { mut verts, mut idx, one_sided, .. } = match &cols {
-        Some(cols) if mesh => mesh_chunk(l, cc, tile, cols, lat.as_ref(), ops, detail),
+        Some(cols) if mesh => mesh_chunk(l, cc, tile, cols, ops, detail),
         _ => Default::default(),
     };
     let mut water = 0;
@@ -1880,7 +1703,7 @@ pub fn pick(l: u32, ro_cm: DVec3, rd: Vec3, max_cm: f32, ops: &[Op]) -> Option<(
         let solid = match mask {
             Mask::Air => false,
             Mask::Solid => true,
-            Mask::Mixed(cols, _) => {
+            Mask::Mixed(cols) => {
                 let q = v - cc * CHUNK + IVec3::ONE;
                 (cols[q.x as usize + q.z as usize * PAD] >> q.y) & 1 == 1
             }
@@ -1943,7 +1766,7 @@ mod tests {
     fn cols_of(l: u32, cc: IVec3, ops: &[Op]) -> Vec<u128> {
         let tile = t::column_tile(l, cc.x, cc.z);
         match chunk_mask(l, cc, &tile, ops) {
-            Mask::Mixed(c, _) => c,
+            Mask::Mixed(c) => c,
             Mask::Air => vec![0; PAD * PAD],
             Mask::Solid => vec![low_bits(PAD as i32); PAD * PAD],
         }
@@ -2002,7 +1825,7 @@ mod tests {
             for dy in [0, -1, -3] {
                 let cc = base + IVec3::new(0, dy, 0);
                 let tile = t::column_tile(l, cc.x, cc.z);
-                let Mask::Mixed(cols, _) = chunk_mask(l, cc, &tile, &[]) else { continue };
+                let Mask::Mixed(cols) = chunk_mask(l, cc, &tile, &[]) else { continue };
                 let ex = stored_columns(l, cc, &tile, &cols, &local_prims(l, cc, &tile, &[])).map(|s| s.0);
                 let tree = tree_build(l, cc, &tile, &cols, &[]);
                 assert_eq!(ex.is_some(), tree.is_some());
@@ -2067,8 +1890,8 @@ mod tests {
             for (dx, dy, dz) in [(0, 0, 0), (-1, 0, 0), (0, 0, 1), (3, -1, 5)] {
                 let border = |cc: IVec3, lo: f32, hi: f32, shift: f32| {
                     let tile = t::column_tile(l, cc.x, cc.z);
-                    let Mask::Mixed(cols, lat) = chunk_mask(l, cc, &tile, &ops) else { return Vec::new() };
-                    let ChunkMesh { verts, idx, n_base, .. } = mesh_chunk(l, cc, &tile, &cols, lat.as_ref(), &ops, 2);
+                    let Mask::Mixed(cols) = chunk_mask(l, cc, &tile, &ops) else { return Vec::new() };
+                    let ChunkMesh { verts, idx, n_base, .. } = mesh_chunk(l, cc, &tile, &cols, &ops, 2);
                     assert!(idx.iter().all(|&i| (i as usize) < verts.len()));
                     let mut v: Vec<[i32; 3]> = verts[..n_base]
                         .iter()

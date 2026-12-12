@@ -135,24 +135,6 @@ fn grad2(h: u32, x: f32, y: f32) -> f32 {
     [a + b, a, b][GRAD2_KIND[i] as usize]
 }
 
-#[inline]
-fn grad3(h: u32, x: f32, y: f32, z: f32) -> f32 {
-    match h & 15 {
-        0 | 12 => x + y,
-        1 | 13 => -x + y,
-        2 => x - y,
-        3 => -x - y,
-        4 => x + z,
-        5 => -x + z,
-        6 => x - z,
-        7 => -x - z,
-        8 => y + z,
-        9 | 14 => -y + z,
-        10 => y - z,
-        _ => -y - z,
-    }
-}
-
 /// 2D gradient noise with an integer period (cm). Roughly in [-1, 1].
 pub fn noise2i(x: i32, z: i32, period: i32, seed: u32) -> f32 {
     let (xi, zi) = (x.div_euclid(period), z.div_euclid(period));
@@ -161,24 +143,6 @@ pub fn noise2i(x: i32, z: i32, period: i32, seed: u32) -> f32 {
     let (u, v) = (fade(fx), fade(fz));
     let g = |dx: i32, dz: i32| grad2(hash3(xi + dx, zi + dz, 0, seed), fx - dx as f32, fz - dz as f32);
     lerp(lerp(g(0, 0), g(1, 0), u), lerp(g(0, 1), g(1, 1), u), v) * 0.7
-}
-
-/// 3D gradient noise with integer periods (horizontal, vertical).
-pub fn noise3i(x: i32, y: i32, z: i32, pxz: i32, py: i32, seed: u32) -> f32 {
-    let (xi, yi, zi) = (x.div_euclid(pxz), y.div_euclid(py), z.div_euclid(pxz));
-    let (ih, iv) = (1.0 / pxz as f32, 1.0 / py as f32);
-    let fx = x.rem_euclid(pxz) as f32 * ih;
-    let fy = y.rem_euclid(py) as f32 * iv;
-    let fz = z.rem_euclid(pxz) as f32 * ih;
-    let (u, v, w) = (fade(fx), fade(fy), fade(fz));
-    let g = |dx: i32, dy: i32, dz: i32| {
-        grad3(hash3(xi + dx, yi + dy, zi + dz, seed), fx - dx as f32, fy - dy as f32, fz - dz as f32)
-    };
-    let x00 = lerp(g(0, 0, 0), g(1, 0, 0), u);
-    let x10 = lerp(g(0, 1, 0), g(1, 1, 0), u);
-    let x01 = lerp(g(0, 0, 1), g(1, 0, 1), u);
-    let x11 = lerp(g(0, 1, 1), g(1, 1, 1), u);
-    lerp(lerp(x00, x10, v), lerp(x01, x11, v), w)
 }
 
 /// Three independent smooth noises at once, each in -1..1, for the price of
@@ -559,53 +523,6 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
     t
 }
 
-// ------------------------------------------------------------------- caves ---
-
-/// The cave system is switched off for now (to be reworked): no tunnels or
-/// caverns are carved, and nothing is spent looking for them.
-pub const CAVES: bool = false;
-
-/// Raw cave noises (a, b, c). Tunnels are where a and b are both near zero;
-/// caverns where c is high.
-#[inline]
-pub fn cave_raw(x: i32, y: i32, z: i32) -> (f32, f32, f32) {
-    let a = noise3i(x, y, z, 7000, 4200, SEED ^ 0x1111);
-    let b = noise3i(x, y, z, 7000, 4200, SEED ^ 0x2222);
-    let c = noise3i(x, y, z, 11000, 7000, SEED ^ 0x3333) * 0.75 + noise3i(x, y, z, 4500, 3000, SEED ^ 0x4444) * 0.25;
-    (a, b, c)
-}
-
-const TUNNEL: f32 = 0.0085;
-const CAVERN: f32 = 0.30;
-const DETAIL_A: f32 = 0.0012;
-const DETAIL_B: f32 = 0.0005;
-
-/// Cave fields at a point: (tunnel, cavern). Rock is carved where tunnel < 0,
-/// or cavern > 0 deep enough below the surface. `detail` roughens the walls.
-pub fn cave_field(x: i32, y: i32, z: i32, detail: bool) -> (f32, f32) {
-    let (a, b, c) = cave_raw(x, y, z);
-    let mut tunnel = a * a + b * b - TUNNEL;
-    let mut cavern = c - CAVERN;
-    if detail {
-        let d = noise3i(x, y, z, 96, 96, SEED ^ 0x5555) * DETAIL_A + noise3i(x, y, z, 40, 40, SEED ^ 0x6666) * DETAIL_B;
-        tunnel += d;
-        cavern += d * 3.0;
-    }
-    (tunnel, cavern)
-}
-
-/// Conservative test: can any cave surface exist within `r` cm of this point?
-/// Uses a bound on how fast the noises can change (see `noise_gradient_bound` test).
-pub fn cave_possible(x: i32, y: i32, z: i32, r: f32) -> bool {
-    const K: f32 = 3.6; // measured max |d noise / d lattice unit| is ~3.0
-    const GA: f32 = K * 3.12e-4; // max gradient of a, b per cm
-    const GC: f32 = K * 2.59e-4; // max gradient of c per cm
-    let ta = (TUNNEL + DETAIL_A + DETAIL_B).sqrt();
-    let tc = CAVERN - 3.0 * (DETAIL_A + DETAIL_B);
-    let (a, b, c) = cave_raw(x, y, z);
-    (a.abs() - GA * r < ta && b.abs() - GA * r < ta) || c + GC * r > tc
-}
-
 // --------------------------------------------------------------- materials ---
 
 /// Natural material of the solid cell (x, y, z) at level `l`, given its column data.
@@ -814,7 +731,7 @@ impl Prim {
     }
 }
 
-/// Where the demo house stands (cm): a gentle slope above a lake, with no cave below.
+/// Where the demo house stands (cm): a gentle slope above a lake.
 pub const HOUSE_X: i32 = -10800;
 pub const HOUSE_Z: i32 = 47600;
 
@@ -974,25 +891,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// Measures the steepest change of the 3D noise per lattice unit, to
-    /// validate the constant K used by `cave_possible`.
-    #[test]
-    fn noise_gradient_bound() {
-        let p = 1000;
-        let mut max = 0f32;
-        for i in 0..400_000 {
-            let h = hash3(i, 1, 2, 3);
-            let (x, y, z) = ((h % 50_000) as i32, ((h >> 7) % 50_000) as i32, ((h >> 13) % 50_000) as i32);
-            let n0 = noise3i(x, y, z, p, p, 9);
-            for (dx, dy, dz) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
-                let n1 = noise3i(x + dx, y + dy, z + dz, p, p, 9);
-                max = max.max((n1 - n0).abs() * p as f32);
-            }
-        }
-        println!("max |dn/du| = {max}");
-        assert!(max < 3.6 / 1.15, "raise K in cave_possible: measured {max}");
     }
 }
 
