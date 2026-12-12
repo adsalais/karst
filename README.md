@@ -78,9 +78,12 @@ The water's surface is part of each chunk's mesh, drawn after the ground
 into a picture of its own that the lighting and shading read.
 
 Near the camera the running water is voxels of 16 cm that pass their
-water down and sideways (a first, plainly drawn version): it backs up
-behind a boulder or a built block, fills a hole dug in its bed and runs
-down a channel dug lower.
+water down and sideways: it backs up behind a boulder or a built block,
+fills a hole dug in its bed and runs down a channel dug lower. It is
+drawn without a mesh: the cells fill a 3D texture with their distance to
+the water's surface, and the shader follows each pixel's ray to where it
+enters the water, so the surface is smooth at any angle and falls are
+curtains frayed into strands.
 
 ## Destructible
 

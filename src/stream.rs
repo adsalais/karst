@@ -509,7 +509,7 @@ impl Streamer {
     pub fn set_camera(&mut self, cam: DVec3) {
         self.cam = cam;
         if self.mesh && self.base <= crate::flow::L {
-            crate::flow::camera(cam, &self.ops, crate::flow::L - self.base);
+            crate::flow::camera(cam, &self.ops);
         }
         let mut moved = false;
         for ring in 0..self.num_rings {
@@ -711,7 +711,7 @@ impl Streamer {
     /// Returns true if the scene changed.
     pub fn pump(&mut self, gpu: &mut Renderer, budget: Duration) -> bool {
         // The running water's surface, when the simulation has a new one (flow.rs).
-        if let Some(m) = crate::flow::take_mesh() {
+        if let Some(m) = crate::flow::take_volume() {
             gpu.set_volume(&m.fill, &m.kind, &m.boxes);
         }
         let t0 = Instant::now();

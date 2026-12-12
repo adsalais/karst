@@ -17,8 +17,11 @@
 //! water that reaches the lakes' level. A spring is cells that are always
 //! full.
 //!
-//! It runs on a thread of its own, 240 ticks to a second, and hands the
-//! renderer a mesh of its surface (see `Sim::mesh`) ten times a second.
+//! It runs on a thread of its own, 240 ticks to a second, looking each
+//! tick only at the cells that have something to do (see `Sim::wake`),
+//! and ten times a second hands the renderer a picture of the water round
+//! the camera: a volume of cells whose values say where the surface is
+//! (see `Sim::volume`, and water_vol.wgsl, which draws it).
 
 use crate::chunk::{self, Mask, Op};
 use crate::edits::OpLog;
@@ -45,6 +48,10 @@ const TICKS: f32 = 240.0;
 const FILM: f32 = 0.004;
 const MIN: f32 = 0.00002;
 const SHOW: f32 = 0.05;
+/// Less than this is not passed on at all (a hundredth of a millimetre of water over a cell):
+/// or water at rest would go on evening itself out for ever in amounts that mean nothing,
+/// and no cell would ever have nothing to do (see `Sim::wake`).
+const TRICKLE: f32 = 0.00005;
 /// How much more than its fill a cell holds for each cell of water on top of it.
 const SQUEEZE: f32 = 0.02;
 
@@ -75,7 +82,7 @@ struct Cell {
     /// What it passed on sideways lately, cells of water a tick (x, z): for the look of the surface.
     fx: f32,
     fz: f32,
-    /// For drawing (see `Sim::mesh`): the amount as it is shown, which follows `m` over about a
+    /// For drawing (see `Sim::volume`): the amount as it is shown, which follows `m` over about a
     /// third of a second, and whether the cell is drawn at all.
     seen: f32,
     vis: bool,
@@ -83,6 +90,13 @@ struct Cell {
     /// out of the ground (or out of the water under it) over a second and a half, and
     /// one that ceases sinks back as slowly. Popping in and out, it flickered.
     grow: f32,
+    /// Its amount when its neighbours were last woken for it, and the tick it is next looked at in (see `Sim::wake`).
+    /// Is it in a chunk column where water moves (`Sim::cols`)?
+    runs: bool,
+    last: f32,
+    woke: u32,
+    /// The tick it was last looked at in.
+    done: u32,
 }
 
 #[derive(Default)]
@@ -122,15 +136,15 @@ enum Solid {
     Some(Vec<u128>),
 }
 
-/// What the renderer draws: vertices as a chunk's, one instance (chunk
-/// coordinate, ring) per chunk of water, and for each draw its first index,
-/// index count, first vertex and instance.
+/// What the renderer draws (water_vol.wgsl): a volume of cells round the camera, and
+/// a box for each cell of it that holds a piece of the water's surface.
+/// (The two pictures are shared with the simulation, which keeps them to steady the next ones.)
 #[derive(Default)]
-pub struct FlowMesh {
+pub struct Volume {
     /// How full each cell of the volume is (0 to 255), x first, then y, then z.
-    pub fill: Vec<u8>,
+    pub fill: Arc<Vec<u8>>,
     /// For each 2 x 2 x 2 cells: the water's velocity (x, z; 128 is none), how white, how much a fall.
-    pub kind: Vec<u8>,
+    pub kind: Arc<Vec<u8>>,
     /// The boxes to draw: the middle of each, in cells from the volume's corner.
     pub boxes: Vec<[f32; 4]>,
     /// The volume's corner, in cells of the world.
@@ -143,36 +157,38 @@ pub const VOL: [i32; 3] = [256, 128, 256];
 pub struct Sim {
     ops: Arc<RwLock<OpLog>>,
     cells: Map<Cell>,
+    /// The cells to look at in the next tick (see `wake`), and the number of the tick that was last done.
+    awake: Vec<u64>,
+    now: u32,
     /// The chunk columns that hold water: do they move?
     cols: Map<bool>,
     masks: HashMap<IVec3, Solid>,
-    /// How far each fall has come into view (by the cell it leaves and the side), 0 to 1: see `mesh`.
+    /// How far each fall has come into view (by the cell it leaves and the side), 0 to 1: see `volume`.
     fades: HashMap<(u64, usize), f32>,
-    /// How white the water was drawn at each corner of the grid last time: see `mesh`.
+    /// How white the water was drawn in each column last time: see `volume`.
     whites: Map<f32>,
     /// The volume as it was last given for drawing (its corner, how full, what like), and the
     /// cells a box is drawn round with how many more pictures each is kept for.
-    shown: Option<(IVec3, Vec<u8>, Vec<u8>)>,
+    shown: Option<(IVec3, Arc<Vec<u8>>, Arc<Vec<u8>>)>,
     boxed: Map<u8>,
     /// What `geo` found for a cell: open sides, and the sides towards the nearest drop << 8.
     geos: Map<u16>,
     /// The cell the camera is in.
     eye: IVec3,
-    /// For the mesh: the floor in a column near a row, if there is one within two rows (see `mesh`). Kept
-    /// from one mesh to the next and forgotten with `geos`: asking the ground anew each time took 40 ms.
-    floors: Map<Option<i32>>,
     tiles: HashMap<(i32, i32), t::Tile>,
     centre: Option<(i32, i32)>,
     /// Cells below this row are under the lakes' level: water that comes there is the lake's.
     lake: i32,
-    /// How long the last tick and the last mesh took, ms.
+    /// How long the last tick and the last volume took, ms.
     pub tick_ms: f32,
-    /// Ticks since the mesh was last made.
+    /// How many cells the last tick looked at.
+    pub looked: usize,
+    /// Ticks since the volume was last made.
     since: u32,
     /// Water (cells of it) since the start: from springs, from standing water at the edge,
     /// and lost: dried up, into a lake, over the edge of what moves.
     pub tally: [f32; 5],
-    pub mesh_ms: f32,
+    pub volume_ms: f32,
 }
 
 /// How much of `total` (the water of a cell and of the one above it) the lower one holds at rest.
@@ -188,7 +204,7 @@ fn stable(total: f32) -> f32 {
 
 impl Sim {
     pub fn new(ops: Arc<RwLock<OpLog>>) -> Self {
-        Sim { ops, cells: Map::default(), cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), shown: None, boxed: Map::default(), floors: Map::default(), eye: IVec3::ZERO, geos: Map::default(), tiles: HashMap::new(), centre: None, lake: (t::WATER as i32).div_euclid(S), tick_ms: 0.0, since: 24, tally: [0.0; 5], mesh_ms: 0.0 }
+        Sim { ops, cells: Map::default(), awake: Vec::new(), now: 0, cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), shown: None, boxed: Map::default(), eye: IVec3::ZERO, geos: Map::default(), tiles: HashMap::new(), centre: None, lake: (t::WATER as i32).div_euclid(S), tick_ms: 0.0, looked: 0, since: 24, tally: [0.0; 5], volume_ms: 0.0 }
     }
 
     pub fn cells(&self) -> usize {
@@ -287,6 +303,14 @@ impl Sim {
         self.cols.get(&col(v.x >> 6, v.z >> 6)).copied().unwrap_or(false)
     }
 
+    /// The water in a cell, if the cell is where water moves (one look where `moving` and `mass` are two).
+    fn there(&self, v: IVec3) -> Option<f32> {
+        match self.cells.get(&key(v)) {
+            Some(c) => c.runs.then_some(c.m),
+            None => self.moving(v).then_some(0.0),
+        }
+    }
+
     fn mass(&self, v: IVec3) -> f32 {
         self.cells.get(&key(v)).map_or(0.0, |c| c.m)
     }
@@ -309,7 +333,6 @@ impl Sim {
         });
         self.masks.retain(|k, _| within(&(k.x, k.z), FAR + 1));
         self.geos.retain(|k, _| { let v = unkey(*k); within(&(v.x >> 6, v.z >> 6), FAR + 1) });
-        self.floors.retain(|k, _| { let v = unkey(*k); within(&(v.x >> 6, v.z >> 6), FAR + 1) });
         self.tiles.retain(|k, _| within(k, FAR + 1));
         for cz in c.1 - FAR..=c.1 + FAR {
             for cx in c.0 - FAR..=c.0 + FAR {
@@ -319,6 +342,8 @@ impl Sim {
                 self.cols.insert(col(cx, cz), within(&(cx, cz), ACTIVE));
             }
         }
+        // (Which water moves has changed: every cell looks again.)
+        self.wake_all();
     }
 
     /// The generated rivers' water in one chunk column: every cell between
@@ -342,7 +367,7 @@ impl Sim {
                         // A spring is the lowest cell of each column of the river's first stretch.
                         let src = if a.k == 0 && lowest { SPRING } else { 0.0 };
                         lowest = false;
-                        self.cells.insert(key(v), Cell { m, open, dirs, src, fx: 0.0, fz: 0.0, seen: m, vis: true, grow: 1.0 });
+                        self.cells.insert(key(v), Cell { m, open, dirs, src, fx: 0.0, fz: 0.0, seen: m, vis: true, grow: 1.0, runs: false, last: -1.0, woke: 0, done: 0 });
                     }
                 }
             }
@@ -357,7 +382,6 @@ impl Sim {
         let (clo, chi) = ((lo - 1).div_euclid(IVec3::splat(t::CHUNK)), (hi + 1).div_euclid(IVec3::splat(t::CHUNK)));
         self.masks.retain(|k, _| !(k.cmpge(clo).all() && k.cmple(chi).all()));
         self.geos.retain(|k, _| { let v = unkey(*k); !(v.cmpge(lo).all() && v.cmple(hi).all()) });
-        self.floors.retain(|k, _| { let v = unkey(*k); !(v.cmpge(lo - 4).all() && v.cmple(hi + 4).all()) });
         let near: Vec<u64> = self.cells.keys().copied().filter(|k| { let v = unkey(*k); v.cmpge(lo).all() && v.cmple(hi).all() }).collect();
         for k in near {
             let v = unkey(k);
@@ -367,6 +391,7 @@ impl Sim {
                 let (open, dirs) = self.geo(v);
                 let c = self.cells.get_mut(&k).unwrap();
                 (c.open, c.dirs) = (open, dirs);
+                self.wake(k);
             }
         }
     }
@@ -374,50 +399,114 @@ impl Sim {
     /// Every edit may have changed (a save was loaded): the water starts again from the generated rivers.
     pub fn reset(&mut self) {
         self.cells.clear();
+        self.awake.clear();
         self.cols.clear();
         self.masks.clear();
         self.geos.clear();
-        self.floors.clear();
         let c = self.centre.take();
         if let Some(c) = c {
             self.camera(DVec3::new(((c.0 << 6) * S) as f64, 0.0, ((c.1 << 6) * S) as f64));
         }
     }
 
+    /// Has a cell looked at again in the next tick.
+    ///
+    /// Most cells have nothing to do most of the time: the film a stream left on a
+    /// bank, the inside of a pool, the standing water beyond what moves. A cell that
+    /// passed nothing on, with neighbours whose amounts have not changed, would pass
+    /// nothing on the next tick either, so it is left alone (asleep) until one of them
+    /// changes: whatever gives it water wakes it, and a cell whose amount has changed
+    /// since its neighbours were last told wakes all six. (A cell in a steady stream
+    /// passes water on every tick and so never sleeps: asleep, what it is owed and what
+    /// it owes would have to be remembered for it, which costs what looking at it does.)
+    fn wake(&mut self, k: u64) {
+        if let Some(c) = self.cells.get_mut(&k) {
+            if c.woke != self.now + 1 {
+                c.woke = self.now + 1;
+                self.awake.push(k);
+            }
+        }
+    }
+
+    /// Every cell looks again, and at whether it is where water moves.
+    fn wake_all(&mut self) {
+        self.awake.clear();
+        for (k, c) in &mut self.cells {
+            let v = unkey(*k);
+            c.runs = self.cols.get(&col(v.x >> 6, v.z >> 6)).copied().unwrap_or(false);
+            c.woke = self.now + 1;
+            self.awake.push(*k);
+        }
+    }
+
     pub fn tick(&mut self) {
         self.since += 1;
+        self.now += 1;
         let began = std::time::Instant::now();
-        // What each cell gains or loses, and what it passed sideways.
-        let mut gain: Vec<(u64, f32)> = Vec::with_capacity(self.cells.len() * 3);
-        let mut went: Vec<(u64, f32, f32)> = Vec::with_capacity(self.cells.len());
-        for (&k, c) in &self.cells {
+        // Only the cells that are awake are looked at: see `wake`.
+        let list = std::mem::take(&mut self.awake);
+        // What each cell gains or loses.
+        self.looked = 0;
+        let mut gain: Vec<(u64, f32)> = Vec::with_capacity(list.len() * 3);
+        for &k in &list {
+            // (Once: a cell that went and came back in one tick is in the list twice.)
+            let Some(c) = self.cells.get_mut(&k).filter(|c| c.done != self.now) else { continue };
+            c.done = self.now;
+            self.looked += 1;
+            // (Its neighbours go by its amount: when that has changed, they look again.)
+            let changed = (c.m - c.last).abs() > TRICKLE * 4.0;
+            if changed {
+                c.last = c.m;
+            }
+            let c = *c;
             let v = unkey(k);
-            if !self.moving(v) {
+            if changed {
+                for d in DIRS {
+                    self.wake(key(v + d));
+                }
+            }
+            if !c.runs {
                 // Standing water at the edge of what moves: it feeds its moving neighbours.
+                let mut fed = false;
                 for n in 0..4 {
                     let q = v + DIRS[n];
-                    if c.open >> n & 1 == 1 && self.moving(q) {
-                        let f = (c.m.min(1.0) - self.mass(q)) / 5.0;
-                        if f > 0.0 {
+                    if let Some(there) = self.there(q).filter(|_| c.open >> n & 1 == 1) {
+                        let f = (c.m.min(1.0) - there) / 5.0;
+                        if f > TRICKLE {
                             self.tally[1] += f;
                             gain.push((key(q), f));
+                            fed = true;
                         }
                     }
                 }
+                if fed {
+                    self.wake(k);
+                }
                 continue;
             }
+            // A cell that has run dry goes, once it is no longer drawn (see `volume`).
+            if c.m < MIN && c.grow <= 0.0 && c.src == 0.0 {
+                self.tally[2] += c.m;
+                self.cells.remove(&k);
+                for d in DIRS {
+                    self.wake(key(v + d));
+                }
+                continue;
+            }
+            let sent = gain.len();
             let mut rem = c.m;
             if c.open & DOWN != 0 {
                 let below = self.mass(v - IVec3::Y);
                 let f = (stable(rem + below) - below).clamp(0.0, rem.min(1.0));
                 // (Never less than a cell can hold into an empty one: it would be lost there.
                 // Every edge of every wet patch leaked that way, a third of what the spring gave.)
-                if f > if below > 0.0 { 0.0 } else { FILM } {
+                if f > if below > 0.0 { TRICKLE } else { FILM } {
                     gain.push((key(v - IVec3::Y), f));
                     rem -= f;
                 }
             }
             let (mut fx, mut fz) = (0.0, 0.0);
+            let mut pond = false;
             if rem > 0.0 {
                 let had = rem;
                 // On a floor with a drop near it runs towards the drop: half of what
@@ -434,12 +523,12 @@ impl Sim {
                             continue;
                         }
                         let q = v + DIRS[n];
-                        let there = if self.moving(q) { self.mass(q) } else { 0.0 };
+                        let there = self.there(q).unwrap_or(0.0);
                         if there > had + 0.05 {
                             continue;
                         }
                         let f = (had * share).min(1.0 - there).min(rem);
-                        if f > if there > 0.0 { 0.0 } else { FILM } {
+                        if f > if there > 0.0 { TRICKLE } else { FILM } {
                             gain.push((key(q), f));
                             rem -= f;
                             fx += f * DIRS[n].x as f32;
@@ -453,7 +542,7 @@ impl Sim {
                 // `FAR_SIDE` cells away along its surface: next cell to next cell, a pond passes
                 // on so little that the pool under the first fall rose over its banks before
                 // its outlet took what the fall brought.
-                let pond = c.open & DOWN != 0 && self.mass(v - IVec3::Y) >= 0.9;
+                pond = c.open & DOWN != 0 && self.mass(v - IVec3::Y) >= 0.9;
                 let part = if pond { 9.0 } else { 5.0 };
                 for n in 0..4 {
                     if went || c.open >> n & 1 == 0 {
@@ -461,9 +550,9 @@ impl Sim {
                     }
                     let q = v + DIRS[n];
                     // (Past the edge of what moves the water is taken as gone.)
-                    let there = if self.moving(q) { self.mass(q) } else { 0.0 };
+                    let there = self.there(q).unwrap_or(0.0);
                     let f = ((had - there) / part).min(rem);
-                    if f > if there > 0.0 { 0.0 } else { FILM } {
+                    if f > if there > 0.0 { TRICKLE } else { FILM } {
                         gain.push((key(q), f));
                         rem -= f;
                         fx += f * DIRS[n].x as f32;
@@ -484,7 +573,7 @@ impl Sim {
                     if far != q {
                         let there = self.mass(far);
                         let f = ((had - there) / part).min(rem);
-                        if f > if there > 0.0 { 0.0 } else { FILM } {
+                        if f > if there > 0.0 { TRICKLE } else { FILM } {
                             gain.push((key(far), f));
                             rem -= f;
                             fx += f * DIRS[n].x as f32;
@@ -496,26 +585,46 @@ impl Sim {
             if rem > 1.0 && c.open & UP != 0 {
                 let above = self.mass(v + IVec3::Y);
                 let f = (rem - stable(rem + above)).clamp(0.0, rem.min(1.0));
-                if f > 0.0 {
+                if f > TRICKLE {
                     gain.push((key(v + IVec3::Y), f));
                     rem -= f;
                 }
             }
-            gain.push((k, rem - c.m));
-            went.push((k, fx, fz));
-        }
-        for (k, fx, fz) in went {
-            let c = self.cells.get_mut(&k).unwrap();
-            (c.fx, c.fz) = (c.fx * 0.9 + fx * 0.1, c.fz * 0.9 + fz * 0.1);
+            // It stays awake if it passed anything on, or is the top of a pond (which looks
+            // further than its neighbours), or a spring, or has not yet forgotten what it passed.
+            let still = gain.len() == sent;
+            if !still {
+                gain.push((k, rem - c.m));
+            }
+            // (By what is left after it has passed water on: by what it had before, a spring
+            // rose only every other tick, full after one and emptied by the next.)
+            if c.src > 0.0 && rem < 1.0 {
+                self.tally[0] += c.src;
+                gain.push((k, c.src));
+            }
+            let e = self.cells.get_mut(&k).unwrap();
+            (e.fx, e.fz) = (e.fx * 0.9 + fx * 0.1, e.fz * 0.9 + fz * 0.1);
+            if still && e.fx.abs() + e.fz.abs() < 1e-6 {
+                (e.fx, e.fz) = (0.0, 0.0);
+                if !pond && c.src == 0.0 {
+                    continue;
+                }
+            }
+            self.wake(k);
         }
         let mut new: Map<f32> = Map::default();
         for (k, dm) in gain {
             // (Standing water stays as it is: what is pushed at it has left what moves.
             // Added to it, it grew without end and would have burst out when it came to move.)
-            let moving = self.moving(unkey(k));
             match self.cells.get_mut(&k) {
-                Some(_) if !moving => self.tally[4] += dm,
-                Some(c) => c.m += dm,
+                Some(c) if !c.runs => self.tally[4] += dm,
+                Some(c) => {
+                    c.m += dm;
+                    if c.woke != self.now + 1 {
+                        c.woke = self.now + 1;
+                        self.awake.push(k);
+                    }
+                }
                 None => *new.entry(k).or_insert(0.0) += dm,
             }
         }
@@ -525,44 +634,29 @@ impl Sim {
             self.tally[if v.y < self.lake { 3 } else if !self.moving(v) { 4 } else if m <= MIN { 2 } else { 0 }] += if v.y >= self.lake && self.moving(v) && m > MIN { 0.0 } else { m };
             if m > MIN && v.y >= self.lake && self.moving(v) {
                 let (open, dirs) = self.geo(v);
-                self.cells.insert(k, Cell { m, open, dirs, src: 0.0, fx: 0.0, fz: 0.0, seen: 0.0, vis: false, grow: 0.0 });
+                self.cells.insert(k, Cell { m, open, dirs, src: 0.0, fx: 0.0, fz: 0.0, seen: 0.0, vis: false, grow: 0.0, runs: true, last: -1.0, woke: self.now + 1, done: 0 });
+                self.awake.push(k);
             }
         }
-        let (cols, lake) = (&self.cols, self.lake);
-        let tally = &mut self.tally;
-        self.cells.retain(|k, c| {
-            let v = unkey(*k);
-            if !cols.get(&col(v.x >> 6, v.z >> 6)).copied().unwrap_or(false) {
-                return true;
-            }
-            if c.src > 0.0 && c.m < 1.0 {
-                tally[0] += c.src;
-                c.m += c.src;
-            }
-            // (A cell that has run dry stays while it is still drawn: see `mesh`.)
-            let stays = (c.m >= MIN || c.grow > 0.0) && v.y >= lake;
-            if c.m < MIN && !stays {
-                tally[2] += c.m;
-            }
-            stays
-        });
         self.tick_ms = began.elapsed().as_secs_f32() * 1000.0;
     }
 
-    /// The surface to draw.
+    /// The water round the camera, to draw (water_vol.wgsl).
     ///
-    /// - Every cell of resting water (on rock, or on water) with none above
-    ///   it has a face on top, at the water's height, smoothed over the
-    ///   columns round each corner.
-    /// - Where rock stands beside it, the face goes on one cell into the
-    ///   rock; where a dry floor lies beside it, it goes on one cell and
-    ///   dips under the floor. Either way it is the drawn ground that cuts
-    ///   the water's edge, not the squares of the cells.
-    /// - Where the floor ends beside it and water goes over, a sheet hangs
-    ///   from the lip down to the water or the rock below: a fall. (The
-    ///   falling water itself is a little in each cell on the way down, too
-    ///   little to draw, which left a fall as a few squares at its top.)
-    pub fn mesh(&mut self, _ring: u32) -> FlowMesh {
+    /// - Every column of resting water (on rock, or on water) has a height:
+    ///   its top cell's, steadied in time and evened out with the columns
+    ///   round it. The volume holds, in the cells near that height, how far
+    ///   under it each is: the shader finds the surface where that passes
+    ///   nil. One column beyond the water the surface goes on, a little
+    ///   lower: it is the drawn ground that cuts the water's edge, not the
+    ///   squares of the cells.
+    /// - Where the floor ends beside a column and water goes over, by more
+    ///   than two cells, the cells from the lip down to the water or the
+    ///   rock below hold a curtain: a fall. (The falling water itself is a
+    ///   little in each cell on the way down, too little to draw.)
+    /// - A second, coarser volume says what the water is like: its velocity,
+    ///   how white, how much a fall.
+    pub fn volume(&mut self) -> Volume {
         let began = std::time::Instant::now();
         // (Lent to the closures below, so that `solid` can be asked meanwhile.)
         let mut cells = std::mem::take(&mut self.cells);
@@ -579,11 +673,11 @@ impl Sim {
         // (On a floor near a drop, in a cascade, thinner water is drawn than elsewhere: or a fall
         // down a flight of ledges showed as pieces, the water on each ledge being too thin to draw.)
         let follow = 1.0 - 0.85f32.powf(self.since as f32 / 24.0);
-        // (How far something comes into view or goes out of it between two meshes: all the way in a second and a half.)
+        // (How far something comes into view or goes out of it between two volumes: all the way in a second and a half.)
         let step = (self.since as f32 / 24.0 * 0.067).min(1.0);
         let fades = std::cell::RefCell::new(std::mem::take(&mut self.fades));
-        // (The foam at a corner follows what the surface there calls for over about half a second.
-        // A pool under a fall heaves, and its foam, redone ten times a second, flickered in triangles.)
+        // (The foam in a column follows what the surface there calls for over about half a second.
+        // A pool under a fall heaves, and its foam, redone ten times a second, flickered.)
         let was_white = std::mem::take(&mut self.whites);
         let whiten = 1.0 - 0.8f32.powf(self.since as f32 / 24.0);
         let whites: std::cell::RefCell<Map<f32>> = Default::default();
@@ -610,6 +704,8 @@ impl Sim {
         for c in cells.values_mut() {
             c.grow = (c.grow + if c.vis { step } else { -step }).clamp(0.0, 1.0);
         }
+        // (A dry cell was kept while it was still drawn, sinking out of view; it is asleep, so it goes here.)
+        cells.retain(|_, c| c.m >= MIN || c.grow > 0.0 || c.src > 0.0);
         let cells = cells;
         let mass = |v: IVec3| cells.get(&key(v)).map_or(0.0, |c| c.m);
         let shown = |v: IVec3| cells.get(&key(v)).filter(|c| c.grow > 0.0 && (c.open & DOWN == 0 || mass(v - IVec3::Y) >= 0.5));
@@ -645,18 +741,27 @@ impl Sim {
             let off = (1..=2i32).find(|&d| (-d..=d).any(|i: i32| (-d..=d).any(|j: i32| (i.abs() == d || j.abs() == d) && deep.contains_key(&key(v + IVec3::new(i, 0, j)))))).unwrap_or(3);
             -0.35 + (c.seen.clamp(0.25 * (off - 1) as f32, 1.0) + 0.35) * g
         };
-        // (Worked out once for every cell that has a surface: it is asked for many times.)
+        // The volume that is drawn: round the camera, its corner on a multiple of 8 cells.
+        let size = IVec3::from_array(VOL);
+        let origin = (self.eye - size / 2).div_euclid(IVec3::splat(8)) * 8;
+        // (Worked out once for every cell that has a surface: it is asked for many times.
+        // And only for the cells in the volume and up to 8 cells round it, which is as far as
+        // anything below looks: the water moves out to 80 m from the camera, the volume is
+        // 20 m of that, and all the rest was worked out ten times a second to be thrown away.)
         let mut tops: Map<f32> = Map::default();
         for (&k, c) in &cells {
             let v = unkey(k);
+            if (v - origin).cmplt(IVec3::splat(-8)).any() || (v - origin - size).cmpge(IVec3::splat(8)).any() {
+                continue;
+            }
             if shown(v).is_some() && shown(v + IVec3::Y).is_none() {
                 tops.insert(k, v.y as f32 + level(v, c));
             }
         }
         let top = |v: IVec3| tops.get(&key(v)).copied();
-        // The water's height in a column near row y, if it has a surface there; and its velocity there (x, z; cm/s).
+        // The water's height in a column, if it has a surface within `rows` rows of row y.
         // (By column, the rows that have a surface, up to four: asked for by far the most often, and
-        // row by row it took most of the time the mesh takes.)
+        // row by row it took most of the time.)
         let mut rows_of: Map<[i32; 4]> = Map::default();
         for &k in tops.keys() {
             let v = unkey(k);
@@ -667,14 +772,10 @@ impl Sim {
         }
         let within = |x: i32, y: i32, z: i32, rows: i32| {
             let yy = rows_of.get(&key(IVec3::new(x, 0, z)))?.iter().copied().filter(|r| (r - y).abs() <= rows).max()?;
-            let k = key(IVec3::new(x, yy, z));
-            let c = &cells[&k];
-            let per = S as f32 * TICKS / c.m.clamp(0.2, 1.0);
-            Some((tops[&k], c.fx * per, c.fz * per, c.grow))
+            Some(tops[&key(IVec3::new(x, yy, z))])
         };
-        // (Near: within one row, for whether the water goes on to the next column or falls there.)
-        let near = |x: i32, y: i32, z: i32| within(x, y, z, 1).map(|s| (s.0, s.1, s.2));
-        let surface = |x: i32, y: i32, z: i32| near(x, y, z).map(|s| s.0);
+        // (Within one row: for whether the water goes on to the next column or falls there.)
+        let surface = |x: i32, y: i32, z: i32| within(x, y, z, 1);
         // Does water go over the edge of cell v on side n?
         let lip_now = |sim: &mut Sim, v: IVec3, n: usize| {
             let Some(c) = cells.get(&key(v)) else { return false };
@@ -695,15 +796,12 @@ impl Sim {
                 && !sim.solid(q - IVec3::Y)
         };
         // A fall comes into view over a second and a half and goes out of it as slowly
-        // (the shader thins it out to nothing: `fs_water`), like the cells: whether
+        // (its curtain thins out to nothing), like the cells: whether
         // water goes over a lip changes from one moment to the next where little does.
         {
             let mut kept = std::collections::HashSet::new();
-            for &k in cells.keys() {
+            for &k in tops.keys() {
                 let v = unkey(k);
-                if top(v).is_none() {
-                    continue;
-                }
                 for n in 0..4 {
                     let now = lip_now(self, v, n);
                     let mut fades = fades.borrow_mut();
@@ -719,8 +817,6 @@ impl Sim {
             fades.borrow_mut().retain(|k, _| kept.contains(k));
         }
         // ---- The volume: how full each cell near the camera is, and what the water there is like.
-        let size = IVec3::from_array(VOL);
-        let origin = (self.eye - size / 2).div_euclid(IVec3::splat(8)) * 8;
         let place = |p: IVec3| {
             let q = p - origin;
             (q.cmpge(IVec3::ZERO).all() && q.cmplt(size).all()).then(|| (q.x + size.x * (q.y + size.y * q.z)) as usize)
@@ -825,7 +921,7 @@ impl Sim {
             let c = &cells[&k];
             let v = unkey(k);
             let per = S as f32 * TICKS / c.m.clamp(0.2, 1.0);
-            let at = |i: i32, j: i32| within(v.x + i, v.y, v.z + j, 4).map_or(own, |s| s.0);
+            let at = |i: i32, j: i32| within(v.x + i, v.y, v.z + j, 4).unwrap_or(own);
             (key(v.with_y(0)), (c.fx * per, c.fz * per, (at(3, 0) - at(-3, 0)) / 6.0, (at(0, 3) - at(0, -3)) / 6.0))
         }).collect();
         let mut beyond: Map<f32> = Map::default();
@@ -836,7 +932,7 @@ impl Sim {
             for (i, j) in (-1..=1).flat_map(|j| (-1..=1).map(move |i| (i, j))) {
                 if let Some(s) = within(v.x + i, v.y, v.z + j, 2) {
                     let w = [1.0, 2.0, 1.0][(i + 1) as usize] * [1.0, 2.0, 1.0][(j + 1) as usize];
-                    (sum, weight) = (sum + s.0 * w, weight + w);
+                    (sum, weight) = (sum + s * w, weight + w);
                 }
             }
             let h = sum / weight;
@@ -891,7 +987,8 @@ impl Sim {
         // water's and half the nothing beside it, and at the very edge nothing: the foam and
         // the ripples there had no direction to run in, and stood where they were, changing.
         for (at, vx, vz) in lent {
-            for (i, j) in (-2..=2).flat_map(|j| (-2..=2).map(move |i| (i, j))) {
+            // (Every other column: the velocity is kept for 2 x 2 x 2 cells at a time.)
+            for (i, j) in [-2, 0, 2].into_iter().flat_map(|j| [-2, 0, 2].map(move |i| (i, j))) {
                 for y in [-4, -2, 0, 2] {
                     say(at + IVec3::new(i, y, j), Some((vx, vz, false)), 0.0, 0.0);
                 }
@@ -934,17 +1031,18 @@ impl Sim {
             ease(&mut fill, &shifted(&old_fill, size, d, &[0]), settle);
             ease(&mut kind, &shifted(&old_kind, size / 2, d / 2, &[128, 128, 0, 0]), settle);
         }
+        let (fill, kind) = (Arc::new(fill), Arc::new(kind));
         self.shown = Some((origin, fill.clone(), kind.clone()));
         let boxes = boxed.keys().filter_map(|&k| {
             let at = unkey(k).as_vec3() + 0.5 - origin.as_vec3();
             (at.cmpgt(Vec3::ONE).all() && at.cmplt(size.as_vec3() - 1.0).all()).then_some([at.x, at.y, at.z, 0.0])
         }).collect();
         self.boxed = boxed;
-        let out = FlowMesh { fill, kind, boxes, origin };
+        let out = Volume { fill, kind, boxes, origin };
         self.cells = cells;
         self.fades = fades.into_inner();
         self.whites = whites.into_inner();
-        self.mesh_ms = began.elapsed().as_secs_f32() * 1000.0;
+        self.volume_ms = began.elapsed().as_secs_f32() * 1000.0;
         out
     }
 }
@@ -955,16 +1053,15 @@ struct Shared {
     cam: Option<DVec3>,
     edits: Vec<Op>,
     reset: bool,
-    mesh: Option<FlowMesh>,
+    volume: Option<Volume>,
     started: bool,
 }
-static SHARED: Mutex<Shared> = Mutex::new(Shared { cam: None, edits: Vec::new(), reset: false, mesh: None, started: false });
+static SHARED: Mutex<Shared> = Mutex::new(Shared { cam: None, edits: Vec::new(), reset: false, volume: None, started: false });
 /// Ticks to do at once, without waiting for the clock (`run`).
 static AHEAD: AtomicUsize = AtomicUsize::new(0);
 
 /// Tells the water where the camera is; the first call starts it.
-/// `ring` is the ring whose cells are the water's.
-pub fn camera(cam: DVec3, ops: &Arc<RwLock<OpLog>>, ring: u32) {
+pub fn camera(cam: DVec3, ops: &Arc<RwLock<OpLog>>) {
     let mut sh = SHARED.lock().unwrap();
     sh.cam = Some(cam);
     if sh.started || t::scene() != t::Scene::World {
@@ -997,8 +1094,8 @@ pub fn camera(cam: DVec3, ops: &Arc<RwLock<OpLog>>, ring: u32) {
                 n += 1;
                 let ahead = AHEAD.load(Ordering::SeqCst);
                 if ahead <= 1 && (ahead == 1 || n.is_multiple_of(24)) {
-                    let mesh = sim.mesh(ring);
-                    SHARED.lock().unwrap().mesh = Some(mesh);
+                    let volume = sim.volume();
+                    SHARED.lock().unwrap().volume = Some(volume);
                 }
                 if log && (n.is_multiple_of(120) || ahead == 1) {
                     let (mut moving, mut shown, mut src, mut sum) = (0, 0, 0, 0.0);
@@ -1010,7 +1107,7 @@ pub fn camera(cam: DVec3, ops: &Arc<RwLock<OpLog>>, ring: u32) {
                             sum += c.m;
                         }
                     }
-                    eprintln!("water: {} cells, {moving} moving ({shown} to draw, {src} spring, {sum:.0} cells of water), tick {:.2} ms, mesh {:.2} ms; so far {:.0} from springs, {:.0} from the edge, lost {:.0} dried, {:.0} to lakes, {:.0} over the edge", sim.cells(), sim.tick_ms, sim.mesh_ms, sim.tally[0], sim.tally[1], sim.tally[2], sim.tally[3], sim.tally[4]);
+                    eprintln!("water: tick {n}: {} cells, {} awake, {moving} moving ({shown} to draw, {src} spring, {sum:.0} cells of water), tick {:.2} ms, volume {:.2} ms; so far {:.0} from springs, {:.0} from the edge, lost {:.0} dried, {:.0} to lakes, {:.0} over the edge", sim.cells(), sim.looked, sim.tick_ms, sim.volume_ms, sim.tally[0], sim.tally[1], sim.tally[2], sim.tally[3], sim.tally[4]);
                 }
                 if ahead > 0 {
                     AHEAD.fetch_sub(1, Ordering::SeqCst);
@@ -1065,19 +1162,19 @@ fn shifted<'a>(old: &'a [u8], size: IVec3, d: IVec3, empty: &[u8]) -> std::borro
     out.into()
 }
 
-pub fn take_mesh() -> Option<FlowMesh> {
-    let mesh = SHARED.lock().unwrap().mesh.take();
-    if let Some(m) = &mesh {
-        *ORIGIN.lock().unwrap() = m.origin;
+pub fn take_volume() -> Option<Volume> {
+    let volume = SHARED.lock().unwrap().volume.take();
+    if let Some(v) = &volume {
+        *ORIGIN.lock().unwrap() = v.origin;
     }
-    mesh
+    volume
 }
 
 /// The corner of the volume that was last taken for drawing, in cells of the world.
 static ORIGIN: Mutex<IVec3> = Mutex::new(IVec3::ZERO);
 
 /// For the shader: that corner from the camera (cm) with a cell's size, and the corner in cells, wrapped.
-pub fn volume(cam: DVec3) -> ([f32; 4], [f32; 4]) {
+pub fn volume_from(cam: DVec3) -> ([f32; 4], [f32; 4]) {
     let o = *ORIGIN.lock().unwrap();
     let rel = (o.as_dvec3() * S as f64 - cam).as_vec3();
     let at = o.rem_euclid(IVec3::splat(4096)).as_vec3();
@@ -1127,7 +1224,7 @@ mod tests {
         for k in keys {
             assert!(!sim.solid(unkey(k)), "water in rock at {:?}", unkey(k));
         }
-        assert!(!sim.mesh(1).boxes.is_empty());
+        assert!(!sim.volume().boxes.is_empty());
     }
 
     /// A pit dug beside the water and opened to it fills.
