@@ -354,11 +354,20 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let graw = min(gw, 1.0);
                 let g = clamp((graw - 0.12) / 0.88, 0.0, 1.0);   // (bare soil carries 0.12: see mesh.wgsl)
                 let fine = 1.0 - smoothstep(1.0, 3.0, px_cm);
-                let ragged = ((vnoise(wbase, wlocal, 5) - 0.5) * 0.34 + (vnoise(wbase, wlocal, 2) - 0.5) * 0.18) * fine;
-                // (No noise at all where the weight is 0 or 1: plain grass stays whole, plain soil bare.)
+                // (No noise at all where the weight is 0 or 1: plain grass stays whole, plain soil bare.
+                // And there it is not worked out either: four noises a pixel, for most of the ground.)
                 let at_border = smoothstep(0.0, 0.1, g) * smoothstep(1.0, 0.88, g);
                 let half = mix(0.2, 0.045, fine);
-                var w = smoothstep(0.5 - half, 0.5 + half, g + ((vnoise(wbase, wlocal, 16) - 0.5) * 0.7 + (vnoise(wbase, wlocal, 70) - 0.5) * 0.9 * smoothstep(1.0, 0.75, g) + ragged) * at_border);
+                var broken = 0.0;
+                var ragged = 0.0;
+                // (Under 0.2 the edge of the soil on rock uses it too, below.)
+                if (fine > 0.0 && (at_border > 0.0 || graw < 0.2)) {
+                    ragged = ((vnoise(wbase, wlocal, 5) - 0.5) * 0.34 + (vnoise(wbase, wlocal, 2) - 0.5) * 0.18) * fine;
+                }
+                if (at_border > 0.0) {
+                    broken = ((vnoise(wbase, wlocal, 16) - 0.5) * 0.7 + (vnoise(wbase, wlocal, 70) - 0.5) * 0.9 * smoothstep(1.0, 0.75, g) + ragged) * at_border;
+                }
+                var w = smoothstep(0.5 - half, 0.5 + half, g + broken);
                 // In winter the grass has died back and the soil shows through in patches.
                 let thin = 1.0 - grass_len(params.season.x);
                 if (thin > 0.0) {
