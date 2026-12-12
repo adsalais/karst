@@ -709,7 +709,15 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // stands upright showed the sky and the far bank smeared down its strands, blue
             // and see-through from close by.
             white = max(white, sheet * 0.8);
-            matt = sheet;
+            // (And nothing from where the water begins to fall, not only where it is all sheet.
+            // A fall comes into view and goes out of it over a second and a half (flow.rs),
+            // and its edges are part fall: there it was still a mirror, as much as it was not
+            // yet sheet, standing upright. Seen along the rock, where a mirror is at its
+            // strongest, the fall had green and dark blotches in it: the trees and the far
+            // bank, from an image traced for a surface that lies flat.)
+            // (Nor where the surface itself stands steeper than 56 degrees, fully from 72,
+            // whatever the water says of itself.)
+            matt = max(smoothstep(0.5, 0.62, flow.w), smoothstep(1.5, 3.0, length(tilt)));
         }
         let fres = (0.02 + 0.98 * pow(1.0 - max(dot(-rd, nw), 0.0), 5.0)) * (1.0 - matt);
         // Ripples bend the mirror image. A wavelet tilted toward you shows
