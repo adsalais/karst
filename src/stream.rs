@@ -113,6 +113,9 @@ struct Job {
     cx: i32,
     cz: i32,
     items: Vec<(i32, u32)>, // (cy, slot version)
+    /// Or, if there are any: only make the grass blades of these chunks
+    /// again, at level `detail` (cy, slot version, the turf).
+    turf: Vec<(i32, u32, Arc<chunk::GrassGround>)>,
     when: When,
 }
 
@@ -123,8 +126,10 @@ enum When {
     Edit,
     /// Chunks that are not there yet: by distance from the camera.
     New,
-    /// Chunks made again for their grass blades (`update_detail`). The old
-    /// ones are on screen meanwhile, so these wait for all that is new.
+    /// Grass blades made again at another density (`update_detail`). The
+    /// old ones are on screen meanwhile, so these wait for all that is new.
+    /// (This was the whole chunk made again, until the blades became a mesh
+    /// of their own: see `chunk::blades`.)
     ///
     /// They used to go by distance like the rest, and being near they went
     /// first: some 70 columns of them for every 2.5 m walked, against 32
@@ -162,7 +167,11 @@ struct JobResult {
     /// Generation crashed: these chunks stay "not loaded" (the coarser ring shows instead).
     failed: bool,
     chunks: Vec<(i32, u32, Option<ChunkData>)>,
+    /// Grass blades made again: (cy, slot version, level, the mesh).
+    blades: Vec<(i32, u32, u8, BladeMesh)>,
 }
+
+type BladeMesh = (Vec<chunk::Vert>, Vec<u16>);
 
 struct Shared {
     queue: Mutex<BinaryHeap<Job>>,
@@ -184,6 +193,14 @@ fn worker(shared: Arc<Shared>, ops: Arc<RwLock<OpLog>>, tx: Sender<JobResult>) {
                 q = shared.cv.wait(q).unwrap();
             }
         };
+        if !job.turf.is_empty() {
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.turf.iter().map(|(cy, ver, turf)| (*cy, *ver, job.detail, chunk::blades(turf, job.detail))).collect::<Vec<_>>()));
+            let failed = made.is_err();
+            if tx.send(JobResult { ring: job.ring, cx: job.cx, cz: job.cz, failed, chunks: Vec::new(), blades: made.unwrap_or_default() }).is_err() {
+                return;
+            }
+            continue;
+        }
         // A bug in generation must not kill the thread: the main thread
         // counts on one answer per job.
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -205,7 +222,7 @@ fn worker(shared: Arc<Shared>, ops: Arc<RwLock<OpLog>>, tx: Sender<JobResult>) {
             eprintln!("generating column ({}, {}) at level {} failed; it stays at coarser detail", job.cx, job.cz, job.level);
         }
         let chunks = made.unwrap_or_else(|_| job.items.iter().map(|&(cy, ver)| (cy, ver, None)).collect());
-        if tx.send(JobResult { ring: job.ring, cx: job.cx, cz: job.cz, failed, chunks }).is_err() {
+        if tx.send(JobResult { ring: job.ring, cx: job.cx, cz: job.cz, failed, chunks, blades: Vec::new() }).is_err() {
             return;
         }
     }
@@ -239,7 +256,17 @@ struct Slot {
     water: u32,
     /// Drawn with a fade-out toward the camera, because the finer ring covers it there.
     fade: bool,
+    /// The turf its grass blades grow on (to make them again at another
+    /// density), and the blades it has now: a mesh of their own.
+    turf: Option<Arc<chunk::GrassGround>>,
+    blade_verts: Option<(u32, u32)>,
+    blade_idx: Option<(u32, u32)>,
+    blade_count: u32,
+    blade_level: u8,
 }
+
+/// Chunks whose grass blades are to be made again: by column, (cy, slot version, the turf).
+type TurfColumns = HashMap<(i32, i32), Vec<(i32, u32, Arc<chunk::GrassGround>)>>;
 
 type Columns = HashMap<(i32, i32), Vec<(i32, u32)>>;
 
@@ -288,6 +315,8 @@ pub struct Streamer {
     pub ops: Arc<RwLock<OpLog>>,
     /// Jobs queued or running whose results have not been applied yet.
     pub outstanding: usize,
+    /// Grass blades came or went since the last `pump`: the picture has changed.
+    redraw: bool,
     /// Columns of the finest ring that carry real grass blades (those near the camera).
     detail_cols: HashMap<(i32, i32), u8>,
     detail_centre: Option<(i32, i32)>,
@@ -332,7 +361,7 @@ impl Streamer {
             origins: vec![IVec3::ZERO; num_rings],
             inited: false,
             cam: DVec3::ZERO,
-            slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, water: 0, fade: false }; n],
+            slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, water: 0, fade: false, turf: None, blade_verts: None, blade_idx: None, blade_count: 0, blade_level: 0 }; n],
             meshed: vec![0; n.div_ceil(64)],
             // Everything starts "not loaded".
             grid: vec![NOT_LOADED; n],
@@ -353,6 +382,7 @@ impl Streamer {
             rx,
             ops,
             outstanding: 0,
+            redraw: false,
             detail_cols: Default::default(),
             detail_centre: None,
             loaded_chunks: 0,
@@ -445,6 +475,70 @@ impl Streamer {
             self.triangles -= self.slots[i].idx_count as u64 / 3;
         }
         self.slots[i].idx_count = 0;
+        self.drop_blades(i);
+        self.slots[i].turf = None;
+        self.slots[i].blade_level = 0;
+    }
+
+    /// Give back a chunk's grass blades.
+    fn drop_blades(&mut self, i: usize) {
+        if let Some(a) = self.slots[i].blade_verts.take() {
+            self.verts.release(a);
+        }
+        if let Some(a) = self.slots[i].blade_idx.take() {
+            self.idx.release(a);
+            self.triangles -= self.slots[i].blade_count as u64 / 3;
+            self.redraw = true;
+        }
+        self.slots[i].blade_count = 0;
+    }
+
+    /// Replace a chunk's grass blades.
+    fn set_blades(&mut self, gpu: &mut Renderer, i: usize, level: u8, mesh: &BladeMesh) {
+        self.drop_blades(i);
+        self.slots[i].blade_level = level;
+        if mesh.1.is_empty() {
+            return;
+        }
+        // (Both reserved before either is written: growing replaces a buffer.)
+        let va = Self::reserve(&mut self.verts, mesh.0.len(), |n| gpu.grow_verts(n));
+        let ia = Self::reserve(&mut self.idx, mesh.1.len(), |n| gpu.grow_idx(n));
+        let (Some(va), Some(ia)) = (va, ia) else {
+            // No room: this chunk goes without blades.
+            for (pool, a) in [(&mut self.verts, va), (&mut self.idx, ia)] {
+                if let Some(a) = a {
+                    pool.release(a);
+                }
+            }
+            return;
+        };
+        gpu.write_verts(va.0, &mesh.0);
+        gpu.write_idx(ia.0, &mesh.1);
+        self.slots[i].blade_verts = Some(va);
+        self.slots[i].blade_idx = Some(ia);
+        self.slots[i].blade_count = mesh.1.len() as u32;
+        self.triangles += mesh.1.len() as u64 / 3;
+        self.redraw = true;
+    }
+
+    /// The density of grass blades a chunk should have now (see `update_detail`).
+    fn blades_wanted(&self, ring: usize, cx: i32, cz: i32) -> u8 {
+        if ring == 0 { self.detail_cols.get(&(cx, cz)).copied().unwrap_or(0) } else { 0 }
+    }
+
+    fn enqueue_blades(&mut self, cols: TurfColumns) {
+        if cols.is_empty() {
+            return;
+        }
+        let shared = self.shared.clone();
+        let mut q = shared.queue.lock().unwrap();
+        for ((cx, cz), turf) in cols {
+            let key = self.priority(0, cx, cz, When::Blades);
+            q.push(Job { key, ring: 0, level: self.base, mesh: self.mesh, detail: self.blades_wanted(0, cx, cz), cx, cz, items: Vec::new(), turf, when: When::Blades });
+            self.outstanding += 1;
+        }
+        drop(q);
+        shared.cv.notify_all();
     }
 
     /// How soon a column should be generated: its distance from the camera in chunks.
@@ -466,8 +560,8 @@ impl Streamer {
         let mut q = shared.queue.lock().unwrap();
         for ((cx, cz), items) in cols {
             let key = self.priority(ring, cx, cz, when);
-            let detail = if ring == 0 { self.detail_cols.get(&(cx, cz)).copied().unwrap_or(0) } else { 0 };
-            q.push(Job { key, ring: ring as u32, level: self.base + ring as u32, mesh: self.mesh, detail, cx, cz, items, when });
+            let detail = self.blades_wanted(ring, cx, cz);
+            q.push(Job { key, ring: ring as u32, level: self.base + ring as u32, mesh: self.mesh, detail, cx, cz, items, turf: Vec::new(), when });
             self.outstanding += 1;
         }
         drop(q);
@@ -485,12 +579,14 @@ impl Streamer {
         for mut job in jobs {
             let ring = job.ring as usize;
             job.items.retain(|&(cy, ver)| self.current(ring, IVec3::new(job.cx, cy, job.cz), ver));
-            if job.items.is_empty() {
+            job.turf.retain(|&(cy, ver, _)| self.current(ring, IVec3::new(job.cx, cy, job.cz), ver));
+            job.detail = self.blades_wanted(ring, job.cx, job.cz);
+            // (Blades that are no longer wanted at all were given back at once: see `update_detail`.)
+            if job.items.is_empty() && (job.turf.is_empty() || job.detail == 0) {
                 self.outstanding -= 1;
                 continue;
             }
             job.key = self.priority(ring, job.cx, job.cz, job.when);
-            job.detail = if ring == 0 { self.detail_cols.get(&(job.cx, job.cz)).copied().unwrap_or(0) } else { 0 };
             q.push(job);
         }
     }
@@ -604,33 +700,31 @@ impl Streamer {
                 changed.push(k);
             }
         }
-        // Regenerate the changed columns (the old version stays visible meanwhile).
+        // Their blades are made again (the old ones stay visible meanwhile),
+        // or given back at once where none are wanted any more. Chunks still
+        // to come get the level of the moment they are made, and are looked
+        // at again when they arrive (`pump`).
         let o = self.origins[0];
-        let mut cols = Columns::new();
-        // (Columns with a chunk that has never been made are new, not redone.)
-        let mut new_cols = Columns::new();
+        let mut cols = TurfColumns::new();
         for (cx, cz) in changed {
-            let mut new = false;
+            let want = self.blades_wanted(0, cx, cz);
             for y in o.y.max(0)..o.y + self.r {
                 let cc = IVec3::new(cx, y, cz);
                 if !self.in_window(0, cc) {
                     continue;
                 }
                 let i = self.slot_index(0, cc);
-                // Only chunks that hold (or may still get) a mesh need redoing.
-                if self.slots[i].verts.is_some() || self.grid[i] == NOT_LOADED {
-                    new |= self.grid[i] == NOT_LOADED;
-                    self.slots[i].ver = self.slots[i].ver.wrapping_add(1);
-                    cols.entry((cx, cz)).or_default().push((y, self.slots[i].ver));
+                let Some(turf) = self.slots[i].turf.clone() else { continue };
+                if want == 0 {
+                    self.drop_blades(i);
+                    self.slots[i].blade_level = 0;
+                } else if self.slots[i].blade_level != want {
+                    cols.entry((cx, cz)).or_default().push((y, self.slots[i].ver, turf));
                 }
             }
-            if new && let Some(items) = cols.remove(&(cx, cz)) {
-                new_cols.insert((cx, cz), items);
-            }
         }
-        let any = !cols.is_empty() || !new_cols.is_empty();
-        self.enqueue(0, cols, When::Blades);
-        self.enqueue(0, new_cols, When::New);
+        let any = !cols.is_empty();
+        self.enqueue_blades(cols);
         any
     }
 
@@ -735,6 +829,8 @@ impl Streamer {
             self.slots[i].fade = fade;
             gpu.write_instance(i, [c.x, c.y, c.z, ring as i32 | (fade as i32) << 8]);
             self.triangles += d.idx.len() as u64 / 3;
+            self.slots[i].turf = d.grass.clone();
+            self.set_blades(gpu, i, d.blade_level, &d.blades);
         }
         Some(word)
     }
@@ -747,7 +843,8 @@ impl Streamer {
             gpu.set_volume(&m.fill, &m.kind, &m.boxes, m.used);
         }
         let t0 = Instant::now();
-        let mut changed = false;
+        let mut changed = std::mem::take(&mut self.redraw);
+        let mut late = TurfColumns::new();
         while let Ok(res) = self.rx.try_recv() {
             self.outstanding -= 1;
             let ring = res.ring as usize;
@@ -773,11 +870,33 @@ impl Streamer {
                     self.fade_check.push((ring + 1, c >> 2i32));
                 }
                 changed = true;
+                // Made for a level of grass that has changed since it was asked for?
+                let want = self.blades_wanted(ring, c.x, c.z);
+                if let Some(turf) = self.slots[i].turf.clone()
+                    && self.slots[i].blade_level != want
+                {
+                    if want == 0 {
+                        self.drop_blades(i);
+                        self.slots[i].blade_level = 0;
+                    } else {
+                        late.entry((c.x, c.z)).or_default().push((cy, ver, turf));
+                    }
+                }
+            }
+            for (cy, ver, level, mesh) in res.blades {
+                let c = IVec3::new(res.cx, cy, res.cz);
+                let i = self.slot_index(ring, c);
+                // (Not if the chunk was replaced meanwhile, or another level is wanted by now.)
+                if self.current(ring, c, ver) && self.slots[i].verts.is_some() && level == self.blades_wanted(ring, c.x, c.z) && level != self.slots[i].blade_level {
+                    self.set_blades(gpu, i, level, &mesh);
+                }
             }
             if t0.elapsed() > budget {
                 break;
             }
         }
+        self.enqueue_blades(late);
+        changed |= std::mem::take(&mut self.redraw);
         self.flush(gpu) || changed
     }
 
@@ -976,7 +1095,7 @@ impl Streamer {
     /// Triangles resident per ring (for diagnostics).
     pub fn ring_triangles(&self) -> Vec<u64> {
         let per = (self.r * self.r * self.r) as usize;
-        (0..self.num_rings).map(|r| self.slots[r * per..(r + 1) * per].iter().map(|s| s.idx_count as u64 / 3).sum()).collect()
+        (0..self.num_rings).map(|r| self.slots[r * per..(r + 1) * per].iter().map(|s| (s.idx_count + s.blade_count) as u64 / 3).sum()).collect()
     }
 
     /// How near the camera (cm, along the axes, as the hand-over between
@@ -1081,6 +1200,9 @@ impl Streamer {
                     }
                 }
                 found.push((z, Draw { first_index: ia.0, index_count: slot.idx_count, one_sided: slot.one_sided, water: slot.water, base_vertex: va.0 as i32, instance: i as u32 }));
+                if let (Some(bv), Some(bi)) = (slot.blade_verts, slot.blade_idx) {
+                    found.push((z, Draw { first_index: bi.0, index_count: slot.blade_count, one_sided: 0, water: 0, base_vertex: bv.0 as i32, instance: i as u32 }));
+                }
             }
         }
         // Nearest first: what is drawn later and lies behind is then rejected
