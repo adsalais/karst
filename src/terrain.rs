@@ -363,6 +363,76 @@ pub struct Tile {
 
 const BASE_LATTICE: i32 = 16;
 
+/// Tiles kept for whoever asks on the main thread (the walker, the shelter's map): which
+/// column of which level, the tile, and when it was last asked for.
+#[derive(Default)]
+struct Kept {
+    tiles: std::collections::HashMap<(u32, i32, i32), (std::sync::Arc<Tile>, u64)>,
+    coming: std::collections::HashSet<(u32, i32, i32)>,
+    clock: u64,
+}
+
+/// No more tiles than this are kept (in a wood one is some 150 kB).
+const KEPT_TILES: usize = 256;
+static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
+/// The thread that makes the tiles asked for ahead of need (`want_tile`).
+static AHEAD: std::sync::LazyLock<std::sync::Mutex<std::sync::mpsc::Sender<(u32, i32, i32)>>> = std::sync::LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, i32, i32)>();
+    std::thread::Builder::new()
+        .name("tiles ahead".into())
+        .spawn(move || {
+            for (l, cx, cz) in rx {
+                let tile = std::sync::Arc::new(column_tile(l, cx, cz));
+                let mut kept = KEPT.lock().unwrap();
+                kept.coming.remove(&(l, cx, cz));
+                keep(&mut kept, (l, cx, cz), tile);
+            }
+        })
+        .expect("start thread");
+    std::sync::Mutex::new(tx)
+});
+
+fn keep(kept: &mut Kept, key: (u32, i32, i32), tile: std::sync::Arc<Tile>) {
+    if kept.tiles.len() >= KEPT_TILES {
+        // (The half that was asked for longest ago goes.)
+        let mut ages: Vec<u64> = kept.tiles.values().map(|(_, at)| *at).collect();
+        ages.sort_unstable();
+        let old = ages[ages.len() / 2];
+        kept.tiles.retain(|_, (_, at)| *at > old);
+    }
+    kept.clock += 1;
+    let now = kept.clock;
+    kept.tiles.insert(key, (tile, now));
+}
+
+/// `column_tile`, kept and shared: made now if it is not there. For the main thread, where
+/// making one is 1 to 6 ms of a frame: the walker asked for the tile of every column of
+/// 2.56 m it came into, and the shelter's map for the same one again. See `want_tile`.
+pub fn shared_tile(l: u32, cx: i32, cz: i32) -> std::sync::Arc<Tile> {
+    {
+        let mut kept = KEPT.lock().unwrap();
+        kept.clock += 1;
+        let now = kept.clock;
+        if let Some((tile, at)) = kept.tiles.get_mut(&(l, cx, cz)) {
+            *at = now;
+            return tile.clone();
+        }
+    }
+    let tile = std::sync::Arc::new(column_tile(l, cx, cz));
+    keep(&mut KEPT.lock().unwrap(), (l, cx, cz), tile.clone());
+    tile
+}
+
+/// Has a tile made on another thread, if it is not kept or on its way already, so that
+/// `shared_tile` finds it there when it is needed.
+pub fn want_tile(l: u32, cx: i32, cz: i32) {
+    let mut kept = KEPT.lock().unwrap();
+    if kept.tiles.contains_key(&(l, cx, cz)) || !kept.coming.insert((l, cx, cz)) {
+        return;
+    }
+    let _ = AHEAD.lock().unwrap().send((l, cx, cz));
+}
+
 /// Build the height tile for chunk column (cx, cz) at level `l`.
 /// Shared by every chunk stacked in that column.
 pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
