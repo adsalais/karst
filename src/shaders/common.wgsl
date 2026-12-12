@@ -203,3 +203,26 @@ const GRASS_WIND_DIR: vec2<f32> = vec2<f32>(0.8, 0.6);
 fn grass_wave(p_cm: vec2<f32>, t: f32) -> f32 {
     return sin(t * 1.1 - (p_cm.x * 0.8 + p_cm.y * 0.6) * 0.011) + 0.4 * sin(t * 0.7 - (p_cm.x * 0.6 - p_cm.y * 0.8) * 0.019);
 }
+
+// The running water's volume (flow.rs, water_vol.wgsl), in cells: `VOL` in flow.rs.
+const VOL_CELLS: vec3<f32> = vec3<f32>(512.0, 128.0, 512.0);
+
+// Which water is drawn at a place (from the camera, cm): 0, the simulated one, out of the
+// volume; 1, the generated river in the chunks' meshes (chunk.rs: `water_mesh`); between
+// the two, from 30 m to 38 m from the camera and in the volume's top and bottom 3 m, one
+// pixel has the one and the next the other, more of the second the further (`water_mix`).
+// (The volume ends 40 m off: cut there, the stream changed all at once along a line.)
+fn water_far(rel: vec3<f32>) -> f32 {
+    let q = (rel - params.vol.xyz) / params.vol.w;
+    if (any(q.xz < vec2<f32>(2.0)) || any(q.xz > VOL_CELLS.xz - 2.0)) {
+        return 1.0;
+    }
+    let side = smoothstep(3000.0, 3800.0, length(rel.xz));
+    let face = 1.0 - smoothstep(2.0, 20.0, min(q.y, VOL_CELLS.y - q.y));
+    return max(side, face);
+}
+
+// A number from 0 to 1 for a pixel, unlike its neighbours' and the same every frame.
+fn water_mix(px: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(floor(px), vec2<f32>(0.06711056, 0.00583715))));
+}

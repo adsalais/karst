@@ -495,17 +495,13 @@ fn fs(v: VOut) -> FOut {
 // hidden by it: how far off it is, its velocity (x, z; cm/s) and what it is
 // like: -1 for still water (a lake); for a river 0, or from 0.5 to 1 as it
 // is a fall. A water vertex carries those where another has its normal.
-// A river is not drawn where the running water's volume is (water_vol.wgsl):
-// there the water is the simulated one, and this is the generated river.
-const VOL_CELLS: vec3<f32> = vec3<f32>(256.0, 128.0, 256.0);   // `VOL` in flow.rs
+// A river is not drawn where the running water's volume has it (water_vol.wgsl):
+// there the water is the simulated one, and this is the generated river. Where the
+// one gives way to the other, see `water_far`.
 @fragment
 fn fs_water(v: VOut) -> @location(0) vec4<f32> {
-    if (v.n.z > -0.5) {
-        // (Two cells in from its sides: the volume draws nothing in its outermost cells.)
-        let q = (v.rel - params.vol.xyz) / params.vol.w;
-        if (all(q > vec3<f32>(2.0)) && all(q < VOL_CELLS - 2.0)) {
-            discard;
-        }
+    if (v.n.z > -0.5 && water_mix(v.clip.xy) >= water_far(v.rel)) {
+        discard;
     }
     return vec4<f32>(length(v.rel), v.n.xy * 508.0, v.n.z);
 }
