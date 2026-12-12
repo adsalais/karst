@@ -653,7 +653,15 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // (The surface's own slope counts for less the shallower the water: at its very edge
             // the surface is bent down to meet the ground, and mirrored another part of the sky
             // than the stream beside it: a band along the shore with a hard inner edge.)
-            nw = normalize(vec3<f32>((n0.xz * even.x + n1.xz * even.y) * rough - tilt * smoothstep(47.0, 65.0, depth), 1.0).xzy);
+            // Far off nothing on the water moves: its ripples and the grain of its foam are
+            // smaller than a pixel there, and moving they are a flicker, most of all down a
+            // fall, whose pattern slides at 3 m a second. From 30 m to 38 m the ripples
+            // flatten out and the foam's pattern comes to rest (where the generated river
+            // takes over from the simulated one: `water_far`), and the pattern itself fades
+            // out as a pixel grows from 10 cm of it to 40.
+            let still = smoothstep(3000.0, 3800.0, tw);
+            let px_cm = tw * 2.0 * params.cam_fwd.w / f32(params.height);
+            nw = normalize(vec3<f32>((n0.xz * even.x + n1.xz * even.y) * rough * (1.0 - still) - tilt * smoothstep(47.0, 65.0, depth), 1.0).xzy);
             // How deep it is straight down, and how fast for that depth (the
             // Froude number: above 1 the water shoots, breaks and turns white).
             let deep = max(depth * abs(rd.y), 2.0);
@@ -699,7 +707,11 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 run += (froth(vec3<f32>(q.x / 62.0, now * 0.12 + f32(j) * 0.5, q.y / 62.0)) - 0.58) * even[j];
             }
             let pf = vec3<f32>(w.x / 62.0, (high + now * 300.0) / 230.0, w.y / 62.0);
-            let grain = mix(run, froth(pf) - 0.58, sheet);
+            var grain = mix(run, froth(pf) - 0.58, sheet);
+            if (still > 0.0) {
+                let at_rest = mix(froth(vec3<f32>(w.x / 62.0, 0.37, w.y / 62.0)), froth(vec3<f32>(w.x / 62.0, high / 230.0, w.y / 62.0)), sheet) - 0.58;
+                grain = mix(grain, at_rest, still) * (1.0 - smoothstep(10.0, 40.0, px_cm));
+            }
             // All white where there is much foam, with the grain as light and shade in it;
             // streaks of white where there is less.
             relief = clamp(0.92 + grain * (0.9 + 1.3 * sheet), 0.5, 1.15);
