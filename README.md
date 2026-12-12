@@ -85,13 +85,15 @@ than its bed.
 
 ![The same brook turned out of its bed down a channel dug by hand](docs/media/diverted.jpg)
 
-A stream can be dammed or turned aside for good: the old bed runs dry
+A stream can be dammed or turned aside: the old bed runs dry
 below the cut and the water keeps to the new one. The simulation is
 local, and its spring is often out of reach; where the moving part ends,
 the standing water sends on a slow average of the flow that last ran
 through it, in and out, so a river runs at every place it enters and
-goes on the way it last went. (Saved edits bring the diversion back; the
-water finds it again in a few seconds.)
+goes on the way it last went. (The edits are what is saved, not the
+water: reloaded, it starts from the generated river and finds the new
+channel again. And seen from further than 38 m a diverted river is still
+drawn in its generated bed.)
 
 It is drawn twice over. Out to 40 m the cells fill a 3D texture with
 their distance to the water's surface, and the shader follows each
