@@ -69,6 +69,10 @@ impl Walker {
     }
 
     pub fn solid(&mut self, p: DVec3) -> bool {
+        // (Frozen running water carries, as it is drawn: see flow.rs.)
+        if self.ice >= crate::flow::FREEZES && crate::flow::ice_at(p) {
+            return true;
+        }
         let s = t::cell_size(self.level) as f64;
         let v = (p / s).floor().as_ivec3();
         let cc = v.div_euclid(IVec3::splat(CHUNK));
@@ -140,6 +144,14 @@ impl Walker {
             }
         }
         self.frozen = self.ice > 0.0 && self.frozen_at(feet);
+        // (Whoever stood in a stream when it froze is on its ice, not in it.)
+        if self.ice >= crate::flow::FREEZES {
+            let mut up = 0.0;
+            while up < 300.0 && crate::flow::ice_at(feet + DVec3::Y * (up + STEP_UP + 4.0)) {
+                up += 4.0;
+            }
+            feet.y += up;
+        }
         let fastest = wish.length().max(self.vy.abs() + 1500.0 * dt);
         let n = ((fastest * dt / MAX_MOVE).ceil() as usize).clamp(1, 64);
         for _ in 0..n {
@@ -322,6 +334,26 @@ mod tests {
             assert!(fastest < -2500.0, "the fall was not fast enough to test anything: {fastest}");
             assert!(w.on_ground && (eye.y - EYE - top as f64).abs() < 6.0, "dt {dt}: ended {} cm from the slab top", eye.y - EYE - top as f64);
         }
+    }
+
+    /// Frozen running water carries: a sheet of it 3 m over the ground is stood on in a
+    /// frost, and fallen through when it is not freezing.
+    #[test]
+    fn frozen_running_water_carries() {
+        let (x, z) = (t::HOUSE_X - 1500, t::HOUSE_Z - 1500);
+        let ground = t::surface_height(x, z);
+        let sheet = (ground as i32 + 300).div_euclid(16) * 16;
+        crate::flow::test_ice(IVec3::new(x - 200, sheet, z - 200), IVec3::new(x + 200, sheet + 15, z + 200));
+        let from = DVec3::new(x as f64 + 0.5, sheet as f64 + 100.0 + EYE, z as f64 + 0.5);
+        let mut w = Walker::new(1, Default::default());
+        w.ice = 1.0;
+        walk(&mut w, from, DVec3::ZERO, 3.0);
+        let feet = w.feet_y.unwrap();
+        assert!(w.on_ground && (feet - (sheet + 16) as f64).abs() < 0.5, "in a frost the feet are {} cm over the ice", feet - (sheet + 16) as f64);
+        w.ice = 0.0;
+        w.reset();
+        walk(&mut w, from, DVec3::ZERO, 3.0);
+        assert!(w.feet_y.unwrap() < sheet as f64 - 50.0, "without frost the water carried");
     }
 
     /// A place in a lake where the water is at least `deep` cm deep, near the house.

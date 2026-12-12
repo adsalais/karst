@@ -594,7 +594,12 @@ those options and ffmpeg.
   through deep snow. The lake's ice does carry you (walk.rs works out
   where it is frozen as the shader does, less the noise that makes the
   edge of the ice wander: at the very edge you may go through ice that is
-  drawn). Running water does not freeze. The ground is raised by
+  drawn). Running water freezes all at once, when the lakes are frozen
+  0.16 of the way (about -1 C): the simulation stands still, so springs
+  give nothing and nothing runs until it thaws, it is drawn as ice, and
+  it carries you where it is drawn (within 41 m; farther off the
+  generated rivers are drawn frozen but are not there to walk on, as
+  they are not when they run). The ground is raised by
   height alone, also under cover where no snow is then drawn. Twigs,
   boughs and crowns are not tested for cover.
 - **Rain and snow in the air** know cover only within 10 m of the camera.
