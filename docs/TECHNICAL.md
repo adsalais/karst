@@ -591,7 +591,10 @@ those options and ffmpeg.
   not join. Under the surface the camera sees no water,
   and a mirror shows lakes but not rivers.
 - **Snow and ice are drawn, not built**: you walk at the old ground level
-  through deep snow and swim through the ice. The ground is raised by
+  through deep snow. The lake's ice does carry you (walk.rs works out
+  where it is frozen as the shader does, less the noise that makes the
+  edge of the ice wander: at the very edge you may go through ice that is
+  drawn). Running water does not freeze. The ground is raised by
   height alone, also under cover where no snow is then drawn. Twigs,
   boughs and crowns are not tested for cover.
 - **Rain and snow in the air** know cover only within 10 m of the camera.
