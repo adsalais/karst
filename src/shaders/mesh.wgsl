@@ -94,10 +94,6 @@ fn vs(v: VIn) -> VOut {
     // Bare soil carries a little too (0.12): on a rock triangle that is what
     // tells soil from rock, and composite.wgsl counts grass from there up.
     o.grass = select(select(select(0.0, 0.12, mat == 2u), select(1.0, 0.25 + 0.75 * v.n.w, mat == 1u), mat == 1u || mat == 19u), 2.0 + f32(tip), mat == 10u);
-    // (Running water: how much of the ground round the vertex is under water. See `fs_water`.)
-    if (mat == 31u) {
-        o.grass = v.n.w;
-    }
     let cell_cm = i32(r.cell);
     o.tm = 0.0;
     // (On ground vertices bits 14 and 15 are not the kind of leaf: see `mark_canopy` in chunk.rs.)
@@ -495,64 +491,11 @@ fn fs(v: VOut) -> FOut {
     return o;
 }
 
-// The water's surface (chunk.rs: `water_mesh`), drawn after the ground and
-// hidden by it: how far off it is, its velocity (x, z; cm/s) and how far
-// across a stream the point is (-1: still water). A water vertex carries
-// those where another has its normal.
-// Noise for the holes in a fall's sheets: smooth, 0 to 1, the same again
-// every `wrap` + 1 steps (a vertex's place in the world wraps every 20.48 m).
-fn fall_noise(p: vec3<f32>, wrap: vec3<i32>) -> f32 {
-    let i = vec3<i32>(floor(p));
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    var sum = 0.0;
-    for (var k = 0; k < 8; k++) {
-        let o = vec3<i32>(k & 1, (k >> 1) & 1, k >> 2);
-        let c = vec3<u32>((i + o) & wrap);
-        let h = pcg(c.x ^ pcg(c.y ^ pcg(c.z)));
-        let w = mix(1.0 - u, u, vec3<f32>(o));
-        sum += f32(h >> 8u) / 16777216.0 * w.x * w.y * w.z;
-    }
-    return sum;
-}
-
-// The sheets of a fall say something else (flow.rs, `mesh`): n.z over 0.5
-// (how far down the fall, 0.51 to 1), n.x 0 at a free side edge, n.y which
-// sheet (0 the innermost, 1 the outermost). Holes are cut in the outer
-// sheets, long ones that fall with the water, more of them in the
-// outermost, at a free side and towards the foot, where the innermost
-// dissolves too. Without them a fall was a smooth board with ruled sides
-// that ended in a saw's edge, where each column of it met the rock.
+// The lakes' surface (chunk.rs: `water_mesh`), drawn after the ground and
+// hidden by it: how far off it is, its velocity (x, z; cm/s; none) and -1,
+// for still water. A water vertex carries those where another has its
+// normal. (Running water is drawn from a volume: water_vol.wgsl.)
 @fragment
 fn fs_water(v: VOut) -> @location(0) vec4<f32> {
-    if (v.n.z > 0.5) {
-        let down = (v.n.z - 0.51) / 0.49;
-        let q = vec3<f32>(v.wp.x / 8.0, (v.wp.y + params.prev_right.w * 300.0) / 64.0, v.wp.z / 8.0);
-        let noise = 0.65 * fall_noise(q, vec3<i32>(255, 31, 255)) + 0.35 * fall_noise(q * 2.0 + 0.5, vec3<i32>(511, 63, 511));
-        // (n.y holds two things: which sheet, 0 to 2, and how far the fall has come into
-        // view, 0 to 1. A fall that begins or ends thins in or out over half a second.)
-        let both = v.n.y * 3.0;
-        let sheet = floor(both + 0.02);
-        let in_view = clamp((both - sheet) / 0.9, 0.0, 1.0);
-        let outer = step(0.5, sheet);
-        let cut = outer * (0.3 + 0.15 * sheet) + (1.0 - v.n.x) * 0.42 + smoothstep(0.7, 1.0, down) * 0.9 + (1.0 - in_view) * 0.95;
-        if (noise < cut) {
-            discard;
-        }
-        return vec4<f32>(length(v.rel), 0.0, 0.0, v.n.z);
-    }
-    // Where running water ends. Its mesh is squares of 16 cm, one beyond the
-    // last cell that holds water; each vertex says how much of the ground
-    // round it is under water (0 to 1), and the water ends where that passes
-    // about four tenths (up to a cell beyond the last that holds any): earlier or later by noise fixed in the world, 4 cm and
-    // 16 cm across, so the line wanders by centimetres. (The squares' own
-    // outline was the shore: steps of 16 cm.)
-    if (v.n.z > -0.5) {
-        let q = vec3<f32>(v.wp.x, 0.0, v.wp.z);
-        let noise = 0.6 * fall_noise(q / 16.0, vec3<i32>(127, 0, 127)) + 0.4 * fall_noise(q / 4.0 + 0.5, vec3<i32>(511, 0, 511));
-        if (v.grass < 0.3 + 0.2 * noise) {
-            discard;
-        }
-    }
     return vec4<f32>(length(v.rel), v.n.xy * 508.0, v.n.z);
 }

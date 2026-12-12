@@ -302,32 +302,43 @@ of its own; out to 20 chunks the generated rivers' water stands still
 and feeds the moving part at its edge; water that leaves the moving
 part or reaches the lakes' level is gone; a spring adds a fixed amount
 each tick (315 l/s for the brook by the house). Beds have banks 40 cm above the generated water and no
-boulders in them, so that cells of 16 cm can hold the stream. By the house: 15 000 cells, 2 ms a tick, 41 ms for the mesh (on the water's own thread), ten
-times a second: the tops of resting cells, carried one cell into the
-bank or under a dry floor so that the drawn ground cuts the shore, and
-for a fall three curved sheets 6 cm apart from each lip down to what
-the water lands on (a ledge it goes straight on over is part of the same
-fall; falls that meet at a corner of the grid share their edge there).
-Each corner says the water's velocity and how white it is (how steeply
-the surface drops there, where the water moves; all white within two
-cells of a lip), both taken over the 16 columns round it. What is
-drawn is steadied: the amount shown follows a cell's over two thirds of a
-second, a cell once drawn stays until it has half of what it took to
-begin, a thin cell with four drawn neighbours is drawn too, and cells
-and falls rise or thin into view and out of it over 1.5 s. The
-slope for the foam is that of a plane fitted to the 16 columns. The
-foam at a corner follows that over half a second. Where the water ends
-is not the cells' outline: the mesh goes on one cell beyond the water
-all round (over ground, into rock, bending down over a drop), each
-vertex says how much of the 36 columns round it hold water, and
-`fs_water` ends the water where that passes about four tenths, along a
-line that noise of 4 and 16 cm makes uneven: up to a cell beyond the
-last that holds water. A fall's free sides reach half a cell further and
-are frayed the same way, and the water is white where a fall lands. In
-the shallows beside deeper water the surface is the pond's level, not
-raised to half a cell as a film on a slope is. The top of a pond also evens out with
-water up to 10 cells away, or a pool cannot pass on what a fall brings. Drawn in the
-water pass, tinted by its depth plus 25 cm, fading out over the last 5 cm at the shore. `KARST_WATER_LOG=1` prints its counts;
+boulders in them, so that cells of 16 cm can hold the stream. The top of a pond also evens out with
+water up to 10 cells away, or a pool cannot pass on what a fall brings.
+A tick looks only at the cells that are awake: one that passed nothing
+on, beside neighbours whose amounts have not changed, sleeps until one
+of them changes or gives it water (less than 0.00005 of a cell is not
+passed on at all, or water at rest would never be at rest). A steady
+stream never sleeps, so by the house nearly every cell is awake:
+13 000 cells, 1.4 ms a tick.
+
+**Drawing running water** (`Sim::volume`, `water_vol.wgsl`). Not a mesh:
+ten times a second the simulation fills a volume of 256 x 128 x 256 cells
+round the camera (41 m across; running water further off is not drawn)
+with how far under the water's surface each cell is, half a unit per
+cell, so that read between the cells (the GPU blends the eight nearest)
+the surface is where the value passes one half, at any height and
+without steps. A column's height is its top cell's, evened out with the
+eight columns round it; the surface goes on one column beyond the water,
+0.4 of a cell lower, so that it is the drawn ground that cuts the shore.
+A fall of more than two cells is a curtain of cells from the lip down to
+where it lands, which the shader frays into falling strands. A second
+volume, half as fine, says what the water is like: its velocity (the
+cells' speed, evened out over 80 cm, in the direction the surface
+slopes down), how white (by that slope; and where a fall lands), how
+much a fall. What is drawn is a box round each cell that holds a piece
+of the surface; in each pixel of a box the ray is followed, 14 steps and
+5 halvings, to where it enters the water, and that distance, the
+velocity and the whiteness go into the water pass's picture as a lake's
+do. It is steadied in time: the amount shown follows a cell's over two
+thirds of a second, cells and falls rise into view and sink out of it
+over 1.5 s, and the whole volume goes only four tenths of the way to its
+new state with each update. Only the columns in the volume are worked
+out: 6 ms an update (20 ms before that), 3.4 ms of GPU time at
+1280 x 720 beside a fall. In shading, running water is tinted by its
+depth plus 45 cm and fades out over the last 5 cm at the shore; its foam
+is the falls' pattern (the clouds' 3D noise), carried along the flow at
+70 cm/s in two copies half a beat apart whose mix keeps its contrast;
+a fall mirrors nothing. `KARST_WATER_LOG=1` prints its counts;
 `--water TICKS` lets it run before a picture; `--dam CM` and
 `--trench M` build and dig at the crosshair.
 
