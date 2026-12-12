@@ -872,12 +872,19 @@ fn vnoise(base: vec3<i32>, local: vec3<f32>, scale: i32) -> f32 {
 // The same with a feature size per axis: noise stretched along some of them
 // (beds of rock, streaks down a cliff).
 fn vnoise3(base: vec3<i32>, local: vec3<f32>, scale: vec3<i32>) -> f32 {
-    let rest = vec3<i32>(pmod(base.x, scale.x), pmod(base.y, scale.y), pmod(base.z, scale.z));
+    // The whole features in `base` and what is left over, 0 to scale - 1: one
+    // division an axis. (The division rounds toward zero; below zero that is
+    // one feature too many. With `pmod` and a division of what it left, it
+    // was three divisions an axis for the same two numbers.)
+    let toward_zero = base / scale;
+    let below = base - toward_zero * scale < vec3<i32>(0);
+    let whole = toward_zero - vec3<i32>(below);
+    let rest = base - whole * scale;
     let q = (vec3<f32>(rest) + local) / vec3<f32>(scale);
     let fl = floor(q);
     let f = q - fl;
     let u = f * f * (3.0 - 2.0 * f);
-    let c = (base - rest) / scale + vec3<i32>(fl);
+    let c = whole + vec3<i32>(fl);
     var acc = 0.0;
     for (var k = 0u; k < 8u; k++) {
         let d = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32((k >> 2u) & 1u));
