@@ -21,7 +21,6 @@
 @group(0) @binding(5) var noise_samp: sampler;   // blends, repeats
 
 const VOL_NEAR: f32 = 5.0;                                // cm; as in mesh.wgsl
-const VOL_SIZE: vec3<f32> = vec3<f32>(256.0, 128.0, 256.0);   // cells
 const BOX: vec3<f32> = vec3<f32>(1.3, 1.3, 1.3);          // half a box, cells
 const STEPS: i32 = 14;
 
@@ -62,7 +61,7 @@ fn vs_vol(@builtin(vertex_index) i: u32, @location(0) inst: vec4<f32>) -> VolOut
 // 4 cm, to make shores uneven: it showed all over the water as a pattern
 // that stood still while the water ran.)
 fn inside(p: vec3<f32>) -> f32 {
-    let uvw = p / VOL_SIZE;
+    let uvw = p / VOL_CELLS;
     let fill = textureSampleLevel(vol_fill, vol_samp, uvw, 0.0).r;
     let fall = textureSampleLevel(vol_kind, vol_samp, uvw, 0.0).a;
     let world = (p + params.vol_at.xyz) * params.vol.w;   // cm, wraps
@@ -126,8 +125,12 @@ fn fs_vol(v: VolOut) -> VolFrag {
     }
     let t = 0.5 * (before + after);
     let p = eye + rd * t;
-    let kind = textureSampleLevel(vol_kind, vol_samp, p / VOL_SIZE, 0.0);
+    let kind = textureSampleLevel(vol_kind, vol_samp, p / VOL_CELLS, 0.0);
     let dist = t * params.vol.w;
+    // (Towards the volume's sides the generated river takes over: see `water_far`.)
+    if (water_mix(v.clip.xy) < water_far(rd * dist)) {
+        discard;
+    }
     var o: VolFrag;
     o.water = vec4<f32>(dist, (kind.rg * 255.0 - 128.0) / 127.0 * 508.0, select(kind.b * 0.5, 0.5 + 0.5 * kind.a, kind.a > 0.5));
     o.depth = VOL_NEAR / max(dot(params.cam_fwd.xyz, rd * dist), VOL_NEAR);
