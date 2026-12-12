@@ -1049,11 +1049,15 @@ impl Sim {
         let whites: std::cell::RefCell<Map<f32>> = Default::default();
         let settle = 1.0 - 0.6f32.powf(self.since as f32 / 24.0);
         self.since = 0;
-        cells.each_mut(|_, c| {
+        cells.each_mut(|k, c| {
             c.seen += (c.m - c.seen) * follow;
             let needs = if c.dirs != 0 { 0.012 } else { SHOW } * if c.vis { 0.5 } else { 1.0 };
-            // (A lake's cell is not drawn: the lake's own surface is over it.)
-            c.vis = c.seen >= needs && !c.under_lake;
+            // A cell under a lake's own surface is not drawn, which is drawn over it; but for
+            // those in the lake's top row. They are where the water of a hole dug at the
+            // shore meets the lake, and with them the hole's surface goes on to the lake's.
+            // (Without them it ended a column short, at open water with nothing under it:
+            // a lip, and the foam of a fall was drawn along the old shore line, across the hole.)
+            c.vis = c.seen >= needs && (!c.under_lake || unkey(k).y as f32 >= c.top - 1.0);
         });
         let filled: Vec<u64> = cells
             .iter()
