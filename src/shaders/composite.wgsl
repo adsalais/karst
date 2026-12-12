@@ -658,7 +658,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // fall, whose pattern slides at 3 m a second. From 30 m to 38 m the ripples
             // flatten out and the foam's pattern comes to rest (where the generated river
             // takes over from the simulated one: `water_far`), and the pattern itself fades
-            // out as a pixel grows from 10 cm of it to 40.
+            // out as a pixel grows from 4 cm of it to 9 (see below).
             let still = smoothstep(3000.0, 3800.0, tw);
             let px_cm = tw * 2.0 * params.cam_fwd.w / f32(params.height);
             nw = normalize(vec3<f32>((n0.xz * even.x + n1.xz * even.y) * rough * (1.0 - still) - tilt * smoothstep(47.0, 65.0, depth), 1.0).xzy);
@@ -710,8 +710,13 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             var grain = mix(run, froth(pf) - 0.58, sheet);
             if (still > 0.0) {
                 let at_rest = mix(froth(vec3<f32>(w.x / 62.0, 0.37, w.y / 62.0)), froth(vec3<f32>(w.x / 62.0, high / 230.0, w.y / 62.0)), sheet) - 0.58;
-                grain = mix(grain, at_rest, still) * (1.0 - smoothstep(10.0, 40.0, px_cm));
+                grain = mix(grain, at_rest, still);
             }
+            // (The pattern repeats every 62 cm and its grain is a few centimetres: from 9 cm to
+            // a pixel, 55 m off in a picture 720 high, each pixel had a value unlike the next,
+            // a chessboard of light and dark down a far fall, which changed places as the
+            // camera shifted inside the pixel. Standing still did not cure that.)
+            grain *= 1.0 - smoothstep(4.0, 9.0, px_cm);
             // All white where there is much foam, with the grain as light and shade in it;
             // streaks of white where there is less.
             relief = clamp(0.92 + grain * (0.9 + 1.3 * sheet), 0.5, 1.15);
