@@ -425,6 +425,7 @@ var<private> job_rel_y: f32;
 // Outcome.
 var<private> job_light: Light;
 var<private> job_refl: vec3<f32>;
+var<private> job_mirror_shows: f32;   // 0: what `job_refl` says; 1: the sky in the direction `job_refl`; 2: that sky with its clouds
 // How far behind the mirror the mirrored thing is, cm.
 var<private> mirror_depth: f32;
 // Under way.
@@ -459,10 +460,24 @@ fn job_begin(s: Surf, cam_rd: vec3<f32>, tw: f32, lp: vec2<u32>, info: u32, rel_
     job_light.vis = 0.0;
     job_light.lamp = 0.0;
     job_refl = vec3<f32>(0.0);
+    job_mirror_shows = 0.0;
     mirror_depth = 0.0;
     job_open = -1.0;
     ray_on = false;
     job_state = J_MIRROR;
+}
+
+// The sky a mirror shows in direction `rd`; `detailed`: with its sun,
+// stars and clouds (water), or plain (a glossy surface).
+fn mirrored_sky(rd: vec3<f32>, detailed: bool) -> vec3<f32> {
+    var c = sky(rd, detailed);
+    if (detailed) {
+        // The clouds in the mirror: walked more coarsely than the
+        // sky's own (the water's ripples blur them anyway).
+        let cl = clouds(cam_xz(), max(cam_alt(), 0.0), rd, 1.0e9, 10, 0.5);
+        c = hazed(c * cl.a + cl.rgb, rd, 1.0e9);
+    }
+    return min(c, vec3<f32>(60.0));
 }
 
 // What a mirror at `p` (cells of `ring`) shows along `rr`: one ray through
@@ -538,23 +553,22 @@ fn job_advance() {
     }
     if (job_state == J_MIRROR_HIT && !ray_on) {
         let h = ray_hit;
-        var c: vec3<f32>;
         if (!h.hit) {
-            mirror_depth = 4.0e6; // the sky: as good as infinitely far
-            c = sky(job_mirror_rd, job_mirror_sky);
-            if (job_mirror_sky) {
-                // The clouds in the mirror: walked more coarsely than the
-                // sky's own (the water's ripples blur them anyway).
-                let cl = clouds(cam_xz(), max(cam_alt(), 0.0), job_mirror_rd, 1.0e9, 10, 0.5);
-                c = hazed(c * cl.a + cl.rgb, job_mirror_rd, 1.0e9);
-            }
+            // The sky. Not looked at here: its colour, and for water its
+            // clouds (a walk of ten steps through them), would be worked
+            // out by this thread alone while the others of its group wait.
+            // The direction is kept in the colour's place, and
+            // `light_store`, where the threads go together, turns it into
+            // the colour (`mirrored_sky`).
+            mirror_depth = 4.0e6; // as good as infinitely far
+            job_refl = job_mirror_rd;
+            job_mirror_shows = select(1.0, 2.0, job_mirror_sky);
         } else {
             mirror_depth = h.dist;
             let s = surf_from_hit(h);
             let lit = s.alb * (sun_color() * params.wx3.w * max(dot(s.n, params.sun_dir.xyz), 0.0) * 0.7 + sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.45) + s.emis;
-            c = fogged(lit, job_mirror_rd, h.dist);
+            job_refl = min(fogged(lit, job_mirror_rd, h.dist), vec3<f32>(60.0));
         }
-        job_refl = min(c, vec3<f32>(60.0));
         job_state = J_LIGHT;
     }
     if (job_state == J_LIGHT && !ray_on) {
@@ -1269,7 +1283,7 @@ fn light_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (job_state == J_DONE) {
                 job_out[pixel * 3u] = vec4<f32>(job_light.ind, job_light.vis);
                 job_out[pixel * 3u + 1u] = vec4<f32>(job_refl, job_light.lamp);
-                job_out[pixel * 3u + 2u] = vec4<f32>(mirror_depth, job_open, 0.0, 0.0);
+                job_out[pixel * 3u + 2u] = vec4<f32>(mirror_depth, job_open, job_mirror_shows, 0.0);
             }
         }
         // Deciding what to trace next costs many times what a step does, and
@@ -1323,11 +1337,16 @@ fn light_store(@builtin(global_invocation_id) gid: vec3<u32>) {
     px_settled = e3.z > 0.5;
     let o0 = job_out[pixel * 3u];
     let o1 = job_out[pixel * 3u + 1u];
-    mirror_depth = job_out[pixel * 3u + 2u].x;
-    px_open = job_out[pixel * 3u + 2u].y;
+    let o2 = job_out[pixel * 3u + 2u];
+    mirror_depth = o2.x;
+    px_open = o2.y;
+    var refl = o1.xyz;
+    if (o2.z > 0.5) {
+        refl = mirrored_sky(refl, o2.z > 1.5);
+    }
     var light: Light;
     light.ind = o0.xyz;
     light.vis = o0.w;
     light.lamp = o1.w;
-    pixel_store(lp, light, o1.xyz);
+    pixel_store(lp, light, refl);
 }
