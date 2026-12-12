@@ -65,6 +65,9 @@ const REACH: i32 = 16;
 const FAR_SIDE: i32 = 10;
 /// How much of the water on a floor runs on towards the drop each tick.
 const RUN: f32 = 0.5;
+/// The share of a tick's flow that goes into a cell's slow average of it (`Cell::ax`): it
+/// follows the flow over 360 ticks, a second and a half.
+const SLOW: f32 = 1.0 / 360.0;
 
 const DIRS: [IVec3; 6] = [IVec3::NEG_X, IVec3::X, IVec3::NEG_Z, IVec3::Z, IVec3::NEG_Y, IVec3::Y];
 const DOWN: u8 = 1 << 4;
@@ -82,6 +85,13 @@ struct Cell {
     /// What it passed on sideways lately, cells of water a tick (x, z): for the look of the surface.
     fx: f32,
     fz: f32,
+    /// The same over a second and a half or so (see `SLOW`), and the tick it was last brought
+    /// up to date in: what the cell sends on when it stands at the edge of what moves (see
+    /// `tick`). Not `fx` and `fz`, which are the last few ticks: a cell left while a stream
+    /// was still filling, draining or heaving would send that moment on for good.
+    ax: f32,
+    az: f32,
+    avg_at: u32,
     /// For drawing (see `Sim::volume`): the amount as it is shown, which follows `m` over about a
     /// third of a second, and whether the cell is drawn at all.
     seen: f32,
@@ -329,7 +339,7 @@ impl Sim {
         }
         // (Along the edge: across the way the water would go.)
         let along = IVec3::new(DIRS[n].z.abs(), 0, DIRS[n].x.abs());
-        let sends = |p: IVec3| self.cells.get(&key(p)).is_some_and(|c| !c.runs && -(c.fx * DIRS[n].x as f32 + c.fz * DIRS[n].z as f32) > TRICKLE);
+        let sends = |p: IVec3| self.cells.get(&key(p)).is_some_and(|c| !c.runs && -(c.ax * DIRS[n].x as f32 + c.az * DIRS[n].z as f32) > TRICKLE);
         if (-BANK..=BANK).any(|i| (-4..=1).any(|y| sends(q + along * i + IVec3::Y * y))) { None } else { Some(0.0) }
     }
 
@@ -389,11 +399,12 @@ impl Sim {
                         // A spring is the lowest cell of each column of the river's first stretch.
                         let src = if a.k == 0 && lowest { SPRING } else { 0.0 };
                         lowest = false;
-                        // It starts with the flow the river has there (its speed along its course, times
-                        // the water in the cell; cells of water a tick): what standing water at the edge
-                        // of what moves sends on (see `tick`) until the cell has run and has its own.
+                        // Its slow average of flow starts as what the river has there (its speed along its
+                        // course, times the water in the cell; cells of water a tick): what standing water
+                        // at the edge of what moves sends on (see `tick`) until the cell has run a while
+                        // and has its own.
                         let per = a.speed / (S as f32 * TICKS) * m;
-                        self.cells.insert(key(v), Cell { m, open, dirs, src, fx: a.dir.0 * per, fz: a.dir.1 * per, seen: m, vis: true, grow: 1.0, runs: false, last: -1.0, woke: 0, done: 0 });
+                        self.cells.insert(key(v), Cell { m, open, dirs, src, fx: 0.0, fz: 0.0, ax: a.dir.0 * per, az: a.dir.1 * per, avg_at: self.now, seen: m, vis: true, grow: 1.0, runs: false, last: -1.0, woke: 0, done: 0 });
                     }
                 }
             }
@@ -459,7 +470,14 @@ impl Sim {
         self.awake.clear();
         for (k, c) in &mut self.cells {
             let v = unkey(*k);
-            c.runs = self.cols.get(&col(v.x >> 6, v.z >> 6)).copied().unwrap_or(false);
+            let runs = self.cols.get(&col(v.x >> 6, v.z >> 6)).copied().unwrap_or(false);
+            if c.runs && !runs {
+                // It stops moving: its slow average of flow is brought up to date (it may have
+                // slept, passing nothing on), to be what it sends on from now.
+                let slept = (self.now - c.avg_at).min(100_000) as i32;
+                (c.ax, c.az) = (c.ax * (1.0 - SLOW).powi(slept), c.az * (1.0 - SLOW).powi(slept));
+            }
+            (c.runs, c.avg_at) = (runs, self.now);
             c.woke = self.now + 1;
             self.awake.push(*k);
         }
@@ -493,7 +511,7 @@ impl Sim {
             }
             if !c.runs {
                 // Standing water at the edge of what moves sends on what last ran through it:
-                // its flow when it last moved, or, if it never has, the generated river's
+                // its flow over the last second and a half that it moved, or, if it never has, the generated river's
                 // there (see `fill`). It is a source as long as it stands. So a river goes on
                 // running where its spring is out of reach, at every place it comes into what
                 // moves, and by the way the water last took (a diverted stream stays diverted).
@@ -503,10 +521,20 @@ impl Sim {
                 let mut fed = false;
                 for n in 0..4 {
                     let q = v + DIRS[n];
-                    let f = c.fx * DIRS[n].x as f32 + c.fz * DIRS[n].z as f32;
-                    if f > TRICKLE && c.open >> n & 1 == 1 && self.there(q).is_some() {
+                    let f = c.ax * DIRS[n].x as f32 + c.az * DIRS[n].z as f32;
+                    let Some(there) = self.there(q).filter(|_| c.open >> n & 1 == 1) else { continue };
+                    if f > TRICKLE {
                         self.tally[1] += f;
                         gain.push((key(q), f));
+                        fed = true;
+                    } else if f < -TRICKLE && there > 0.0 {
+                        // Where the flow was the other way, out of what moves now, it takes that
+                        // much. (A stream does not cross a line all one way: at its edges and in
+                        // its pools some of it runs back. Sending on only what came in, 0.40 cells
+                        // a tick came down a brook whose spring gives 0.24.)
+                        let t = (-f).min(there * 0.5);
+                        self.tally[4] += t;
+                        gain.push((key(q), -t));
                         fed = true;
                     }
                 }
@@ -635,6 +663,9 @@ impl Sim {
             }
             let e = self.cells.get_mut(&k).unwrap();
             (e.fx, e.fz) = (e.fx * 0.9 + fx * 0.1, e.fz * 0.9 + fz * 0.1);
+            // (The ticks it slept through, it passed nothing on.)
+            let keep = if self.now - e.avg_at == 1 { 1.0 - SLOW } else { (1.0 - SLOW).powi((self.now - e.avg_at) as i32) };
+            (e.ax, e.az, e.avg_at) = (e.ax * keep + fx * SLOW, e.az * keep + fz * SLOW, self.now);
             if still && e.fx.abs() + e.fz.abs() < 1e-6 {
                 (e.fx, e.fz) = (0.0, 0.0);
                 if !pond && c.src == 0.0 {
@@ -650,7 +681,7 @@ impl Sim {
             match self.cells.get_mut(&k) {
                 Some(c) if !c.runs => self.tally[4] += dm,
                 Some(c) => {
-                    c.m += dm;
+                    c.m = (c.m + dm).max(0.0);
                     if c.woke != self.now + 1 {
                         c.woke = self.now + 1;
                         self.awake.push(k);
@@ -665,7 +696,7 @@ impl Sim {
             self.tally[if v.y < self.lake { 3 } else if !self.moving(v) { 4 } else if m <= MIN { 2 } else { 0 }] += if v.y >= self.lake && self.moving(v) && m > MIN { 0.0 } else { m };
             if m > MIN && v.y >= self.lake && self.moving(v) {
                 let (open, dirs) = self.geo(v);
-                self.cells.insert(k, Cell { m, open, dirs, src: 0.0, fx: 0.0, fz: 0.0, seen: 0.0, vis: false, grow: 0.0, runs: true, last: -1.0, woke: self.now + 1, done: 0 });
+                self.cells.insert(k, Cell { m, open, dirs, src: 0.0, fx: 0.0, fz: 0.0, ax: 0.0, az: 0.0, avg_at: self.now, seen: 0.0, vis: false, grow: 0.0, runs: true, last: -1.0, woke: self.now + 1, done: 0 });
                 self.awake.push(k);
             }
         }
@@ -1286,13 +1317,15 @@ mod tests {
 
     /// Walking down the brook from its spring: the edge of what moves goes down with the
     /// camera, and the cells left behind it send on the flow they had when they last ran.
-    /// (0.40 cells a tick come in and 0.15 leave again beside them: the 0.25 of the spring.)
     #[test]
     fn the_brook_follows_you_down() {
         let mut sim = Sim::new(Arc::new(RwLock::new(OpLog::default())));
         let (from, to) = (DVec3::new(700.0, 10_000.0, 37_100.0), DVec3::new(-3770.0, 7000.0, 43_330.0));
         sim.camera(from);
-        run(&mut sim, 2400);
+        // (Until the brook has settled: it begins fuller than its spring keeps it, and what
+        // runs while it drains is what would be sent on.)
+        run(&mut sim, 12_000);
+        let spring = { let t = sim.tally[0]; run(&mut sim, 1200); (sim.tally[0] - t) / 1200.0 };
         for step in 1..=20 {
             sim.camera(from.lerp(to, step as f64 / 20.0));
             run(&mut sim, 240);
@@ -1301,9 +1334,10 @@ mod tests {
         let (first, _) = run(&mut sim, 600);
         run(&mut sim, 12_000);
         let (last, to_lake) = run(&mut sim, 2400);
-        println!("moving water: {first:.0} cells on arriving, {last:.0} 15 000 ticks later; {:.3} a tick to the lake", to_lake / 2400.0);
+        let to_lake = to_lake / 2400.0;
+        println!("moving water: {first:.0} cells on arriving, {last:.0} 15 000 ticks later; {to_lake:.3} a tick to the lake, {spring:.3} from the spring before");
         assert!(last > first * 0.6 && last < first * 1.6, "{first} cells of moving water became {last}");
-        assert!(to_lake / 2400.0 > 0.1, "only {} cells a tick reach the lake", to_lake / 2400.0);
+        assert!(to_lake > spring * 0.6 && to_lake < spring * 1.5, "{to_lake} cells a tick reach the lake, the spring gave {spring}");
     }
 
     /// A pit dug beside the water and opened to it fills.
