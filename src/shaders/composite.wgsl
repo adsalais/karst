@@ -460,13 +460,15 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let v = -rd;
         let wxz = cam_xz() + g1.xz;                  // world position (cm)
         let above = g1.y - params.sun_dir.w;         // height above the water line (cm)
+        // The same for what is wet by a lake or under one; far above, for what is not a lake's.
+        let shore = select(1e5, above, by_lake(info));
         // ---- What the weather has left on it: snow, frost, rain.
         var snowy = 0.0;
         // Only where it can fall: a ray from the point up into the weather
         // says how much of it arrives (none under a roof, part
         // of it under a tree). Crowns are not asked: snow lies on their tops.
         let rained = select(open_seen, 1.0, foliage);
-        if (params.mode == 0u && mat != 21u && mat != 6u && above > 0.0) {
+        if (params.mode == 0u && mat != 21u && mat != 6u && shore > 0.0) {
             let wb = r.origin * (64 * i32(r.cell));
             let wl = pos * r.cell;
             // Less under cover, and none where only a ray in ten finds the
@@ -515,7 +517,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         var rough = roughness(dmat);
-        if (params.wx1.y > 0.0 && snowy < 1.0 && above > 0.0) {
+        if (params.wx1.y > 0.0 && snowy < 1.0 && shore > 0.0) {
             rough = mix(rough, 0.32, params.wx1.y * smoothstep(-1.0, 1.0, temp_at(above)) * (1.0 - snowy) * 0.75 * rained);
         }
         if (foliage && ((info >> 9u) & 1u) == 0u) {
@@ -551,11 +553,11 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             rough = mix(rough, 0.55, gust * gust * near);
         }
         // Wet band along the shore: darker and glossy.
-        let wet = (1.0 - smoothstep(3.0, 28.0, above)) * step(-1.0, above);
+        let wet = (1.0 - smoothstep(3.0, 28.0, shore)) * step(-1.0, shore);
         alb *= 1.0 - 0.45 * wet;
         rough = mix(rough, 0.22, wet);
-        if (above < 0.0) {
-            sun_gain *= 0.55 + 1.9 * caustics(wxz) * exp(above / 160.0);
+        if (shore < 0.0) {
+            sun_gain *= 0.55 + 1.9 * caustics(wxz) * exp(shore / 160.0);
         }
         // Sun: diffuse + highlight, both using the detailed normal.
         let lit = max(L.w, 0.0);
@@ -589,7 +591,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let open = clamp(lum(L.rgb) / (lum(sky_up) + 1e-3), 0.0, 1.0);
         let fres = (0.04 + 0.96 * pow(1.0 - max(dot(ns, v), 0.0), 5.0)) * (1.0 - rough) * (1.0 - rough);
         var sheen = sky(reflect(rd, ns), false) * fres * open;
-        if (feat(F_REFLECT) && is_glossy(mat, above)) {
+        if (feat(F_REFLECT) && is_glossy(info, above)) {
             // Glossy: the traced mirror image replaces the plain sky sheen.
             let gloss = select(wet, 1.0, mat == 17u);
             sheen = mix(sheen, refl * (0.05 + 0.95 * pow(1.0 - max(dot(ns, v), 0.0), 4.0)) * 0.9, gloss);

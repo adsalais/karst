@@ -1384,6 +1384,36 @@ fn cover_at(cover: &[u8], x: f32, z: f32) -> f32 {
     (c(0, 0) * (1.0 - u) + c(1, 0) * u) * (1.0 - v) + (c(0, 1) * (1.0 - u) + c(1, 1) * u) * v
 }
 
+/// The mark on a vertex (not a card's, whose bits 10 and 11 say which corner
+/// it is) that is a lake's or its shore's: see `mark_shore`.
+pub const SHORE_FLAG: u16 = 1 << 10;
+
+/// Mark what is a lake's or its shore's. The shaders make the ground dark
+/// and glossy just over the lakes' level, and dim with ripples of light
+/// under it, by height alone; they did so in any hole dug that low, where
+/// there is no water (a bright ring around a dry pit at the lake's level,
+/// and the look of a lake's bed under it). So they now ask for this mark.
+///
+/// Marked: all of a lake's columns (`terrain::lake_level`), dug or not,
+/// and of the columns whose ground was made within 28 cm over a lake's
+/// level, where the wet band is, what is not under that ground (3 cells
+/// are allowed, for a slope within a column). So a pit's walls are not,
+/// but for a lake's own.
+fn mark_shore(l: u32, cc: IVec3, tile: &Tile, net: &mut Net) {
+    if tile.hmin >= t::WATER + 28.0 {
+        return;
+    }
+    let sf = t::cell_size(l) as f32;
+    let at = |q: u16| ((q as f32 / 256.0 - 3.0).round().max(0.0) as usize).min(PAD - 1);
+    for v in net.verts.iter_mut().filter(|v| v.mat & 1 << 9 == 0) {
+        let ground = tile.h[at(v.pos[0]) + at(v.pos[2]) * PAD];
+        let y = ((cc.y * CHUNK) as f32 + v.pos[1] as f32 / 256.0 - 4.0) * sf;
+        if t::lake_level(ground).is_some() || (ground < t::WATER + 28.0 && y > ground - 3.0 * sf) {
+            v.mat |= SHORE_FLAG;
+        }
+    }
+}
+
 /// Mark the ground that lies under broadleaf crowns: bits 14 and 15 of a
 /// ground vertex say how far under (0 = in the open, 3 = well under). That
 /// is where the leaves fall in autumn (see `leaf_carpet` in materials.wgsl).
@@ -1480,6 +1510,7 @@ fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], car
         timed(8, || {
             mark_cover(tile, &mut net);
             mark_canopy(l, cc, tile, &mut net, nv);
+            mark_shore(l, cc, tile, &mut net);
             twig_leaves(l, cc, card_ops, &mut net, &mut tris)
         });
     }
