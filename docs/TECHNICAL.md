@@ -273,8 +273,12 @@ sun rays in damp air, lightning with the cloud lit from inside.
 
 **Lakes** stand at one level (56 m), over the columns where the generated
 land lies lower (`terrain::lake_level`): there the open cells up to that
-level are the lake, full and still, and a surface is drawn over them. A
-hole dug lower than that elsewhere is dry. A lake takes whatever water
+level are the lake, from the bed that was made for it up: full and still,
+and a surface is drawn over them. A hole dug lower than that elsewhere is
+dry, and so is a gallery dug under a lake's bed. The wet band along a
+shore and the dim, rippled light of a lake's bed are by height, but only
+on what the mesher marked as a lake's or its shore's (`mark_shore` in
+chunk.rs), not on the walls of a dry pit. A lake takes whatever water
 comes into its cells (a river ends there) and is never emptied or raised.
 Where digging opens it to what is not the lake, its cells there become
 sources: cells of running water that always hold what standing water
@@ -579,8 +583,9 @@ those options and ffmpeg.
   back puts the generated rivers' water there again. Walking does not
   know it. A hole opened to a lake fills with running water, which
   is drawn only within 41 m of the camera and 10 m above or below it:
-  from farther off the hole looks dry. Ground within 24 cm over the
-  lakes' level looks wet anywhere, in a dry pit too. Rivers do not join. Under the surface the camera sees no water,
+  from farther off the hole looks dry. The walls of a hole dug in the
+  land and flooded from a lake do not get a lake bed's light. Rivers do
+  not join. Under the surface the camera sees no water,
   and a mirror shows lakes but not rivers.
 - **Snow and ice are drawn, not built**: you walk at the old ground level
   through deep snow and swim through the ice. The ground is raised by

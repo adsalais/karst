@@ -252,8 +252,17 @@ const MIRROR_SPREAD_STILL: f32 = 2.5;
 
 // Is this surface glossy enough to mirror its surroundings? Wet ground by the
 // water, polished planks.
-fn is_glossy(mat: u32, above_water: f32) -> bool {
-    return mat == 17u || (above_water > -1.0 && above_water < 24.0 && mat != 10u && mat != 14u && mat != 15u);
+// Is this a lake's or its shore's (`mark_shore` in chunk.rs)? Only there is
+// the ground wet near the lakes' level and a lake's bed under it: a pit dug
+// that low elsewhere is dry. (Cards have no such mark, nor the bare voxels:
+// they go by the height alone.)
+fn by_lake(info: u32) -> bool {
+    return params.mode == 1u || ((info >> 9u) & 3u) != 0u;
+}
+
+fn is_glossy(info: u32, above_water: f32) -> bool {
+    let mat = info & 0xffu;
+    return mat == 17u || (above_water > -1.0 && above_water < 24.0 && mat != 10u && mat != 14u && mat != 15u && by_lake(info));
 }
 
 // -------------------------------------------------- history of a pixel ---
@@ -543,7 +552,7 @@ fn job_advance() {
             var rr = reflect(rdw, vec3<f32>(0.0, 1.0, 0.0));
             rr.y = max(rr.y, 0.02);
             mirror_begin(p + vec3<f32>(0.0, 0.5 / r.cell, 0.0), 0u, normalize(rr), 0.0, true);
-        } else if (job_s.ok && feat(F_REFLECT) && is_glossy(job_info & 0xffu, job_rel_y - params.sun_dir.w)) {
+        } else if (job_s.ok && feat(F_REFLECT) && is_glossy(job_info, job_rel_y - params.sun_dir.w)) {
             // Glossy surface: trace what it mirrors.
             let rr = reflect(job_cam_rd, job_s.n);
             if (dot(rr, job_s.n) > 0.03) {
@@ -987,7 +996,7 @@ fn pixel_history(lp: vec2<u32>) -> bool {
     // every 2x2 block is traced each frame; the others carry their light
     // over. Water and glossy surfaces are left out: their mirror image moves
     // every frame. Right after an edit (short history) nothing is skipped.
-    let mirrors = tw > 0.0 || (feat(F_REFLECT) && is_glossy(info & 0xffu, rel.y - params.sun_dir.w));
+    let mirrors = tw > 0.0 || (feat(F_REFLECT) && is_glossy(info, rel.y - params.sun_dir.w));
     // Half-shadowed pixels (soft shadow edges, dappled light) are the grainy
     // ones and keep every sample they can get.
     let clear_cut = abs(abs(h.L.w) - 0.5) > 0.4 && abs(h.lamp - 0.5) > 0.4;

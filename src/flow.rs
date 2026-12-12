@@ -468,17 +468,25 @@ impl Sim {
         t::lake_level(tile.h[(x - (cx << 6) + 1) as usize + (z - (cz << 6) + 1) as usize * t::PAD]).map(|w| w / S as f32)
     }
 
-    /// Is this cell a lake's: under the surface of the lake of its column? (Rock or not.)
+    /// Is this cell a lake's: under the surface of the lake of its column, and not under the
+    /// bed that was made for it? (Rock or not: a boulder in the lake.)
     ///
     /// A lake is not cells of water like a stream: it is the open cells of
-    /// its columns up to its level, all of them full, always. Water that
+    /// its columns from its bed up to its level, all of them full, always.
+    /// What is dug under the bed is not the lake's: a gallery that passes
+    /// under a lake is dry, until it is opened to the lake and fills like
+    /// any hole (see `shore`). (When every open cell of the column was the
+    /// lake's, such a gallery was a source of water all along.) Water that
     /// comes into one is the lake's and is gone (see `tick`); it does not
     /// raise the lake. And the lake cannot be drained: where a hole is
     /// opened to it, it gives without end (see `shore`).
     /// (It used to be every cell below one height, the lakes': water that
     /// ran lower than that anywhere, down a shaft or into a cave, was gone.)
     fn in_lake(&mut self, v: IVec3) -> bool {
-        self.lake_over(v.x, v.z).is_some_and(|top| (v.y as f32) < top)
+        let (cx, cz) = (v.x >> 6, v.z >> 6);
+        let tile = self.tiles.entry((cx, cz)).or_insert_with(|| t::column_tile(L, cx, cz));
+        let bed = tile.h[(v.x - (cx << 6) + 1) as usize + (v.z - (cz << 6) + 1) as usize * t::PAD];
+        t::lake_level(bed).is_some_and(|top| ((v.y * S) as f32) < top && ((v.y + 1) * S) as f32 > bed)
     }
 
     /// Where a lake is open to what is not the lake, the lake's cells there
@@ -512,7 +520,8 @@ impl Sim {
                 for y in lo.y..=hi.y.min(top.ceil() as i32 - 1) {
                     let v = IVec3::new(x, y, z);
                     let k = key(v);
-                    let open_to_land = !self.solid(v) && (0..4).any(|n| !self.solid(v + DIRS[n]) && !self.in_lake(v + DIRS[n]));
+                    // (To the sides, or under it: a hole dug in the lake's bed.)
+                    let open_to_land = !self.solid(v) && self.in_lake(v) && (0..5).any(|n| !self.solid(v + DIRS[n]) && !self.in_lake(v + DIRS[n]));
                     let was = self.cells.get(&k).is_some_and(|c| c.under_lake);
                     if !open_to_land {
                         if was {
@@ -1773,6 +1782,44 @@ mod tests {
     /// The water in the cell at a place (cm).
     fn water_at(sim: &Sim, p: IVec3) -> f32 {
         sim.mass(sim.cells.slot(key(p.div_euclid(IVec3::splat(S)))))
+    }
+
+    /// A gallery dug from the land to under a lake's bed is dry, and fills once it is opened
+    /// to the lake from below.
+    #[test]
+    fn a_gallery_under_a_lake_is_dry_until_it_is_opened_to_it() {
+        let ops = Arc::new(RwLock::new(OpLog::default()));
+        let mut sim = Sim::new(ops.clone());
+        let (lake, land) = shore_place(120.0);
+        sim.camera(lake.as_dvec3());
+        let back = (land - lake).signum();
+        let pit = land + back * 250;
+        // 2 m under the lowest of the bed on the way.
+        let step = (lake.x - pit.x).signum() * 40;
+        let n = (lake.x - pit.x) / step;
+        let low = (0..=n).map(|i| t::surface_height(pit.x + i * step, pit.z)).fold(f32::MAX, f32::min) as i32 - 200;
+        for y in (low..t::WATER as i32 + 300).step_by(40) {
+            dig(&mut sim, &ops, pit.with_y(y), 70.0);
+        }
+        for i in 0..=n {
+            dig(&mut sim, &ops, IVec3::new(pit.x + i * step, low, pit.z), 70.0);
+        }
+        for _ in 0..600 {
+            sim.tick();
+        }
+        let end = lake.with_y(low);
+        assert!(!sim.solid(end.div_euclid(IVec3::splat(S))), "the gallery was not dug");
+        assert_eq!(water_near(&sim, end), 0.0, "the gallery under the lake holds water, shut off from it");
+        // Up through the bed.
+        for y in (low..t::surface_height(lake.x, lake.z) as i32 + 40).step_by(40) {
+            dig(&mut sim, &ops, lake.with_y(y), 50.0);
+        }
+        for _ in 0..2400 {
+            sim.tick();
+        }
+        let (at_end, at_pit) = (water_at(&sim, end - IVec3::Y * 48), water_at(&sim, pit.with_y(t::WATER as i32 - S / 2)));
+        let over = water_at(&sim, pit.with_y(t::WATER as i32 + S + S / 2));
+        assert!(at_end > 0.95 && at_pit > 0.95 && over < 0.05, "opened to the lake, the gallery holds {at_end} at its end, {at_pit} in the pit under the lake's level and {over} over it");
     }
 
     /// A pit dug lower than the lake, with rock left between the two, is dry; water put in it
