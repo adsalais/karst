@@ -81,6 +81,8 @@ pub struct At {
     pub dir: (f32, f32),
     /// Which stretch of its river (the point at its upper end; 0 is the spring).
     pub k: u32,
+    /// Which river.
+    pub river: u32,
 }
 
 type Seg = (Node, Node);
@@ -337,7 +339,7 @@ pub fn at(x: f64, z: f64) -> Option<At> {
         let key = r - half;
         if best.as_ref().is_none_or(|(k, _)| key < *k) {
             let len = len2.sqrt();
-            best = Some((key, At { bed: t::lerp(a.bed, b.bed, v), top: t::lerp(a.top, b.top, v), half, speed: t::lerp(a.speed, b.speed, u), r, dir: (ex / len, ez / len), k: a.k }));
+            best = Some((key, At { bed: t::lerp(a.bed, b.bed, v), top: t::lerp(a.top, b.top, v), half, speed: t::lerp(a.speed, b.speed, u), r, dir: (ex / len, ez / len), k: a.k, river: a.river }));
         }
     }
     best.map(|(_, a)| a)
