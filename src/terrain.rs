@@ -145,6 +145,118 @@ pub fn noise2i(x: i32, z: i32, period: i32, seed: u32) -> f32 {
     lerp(lerp(g(0, 0), g(1, 0), u), lerp(g(0, 1), g(1, 1), u), v) * 0.7
 }
 
+/// A square grid of points: (x0 + i * step, z0 + j * step) for i < nx, j < nz, in rows of z.
+#[derive(Clone, Copy)]
+pub(crate) struct Grid {
+    pub x0: i32,
+    pub z0: i32,
+    pub step: i32,
+    pub nx: usize,
+    pub nz: usize,
+}
+
+impl Grid {
+    pub fn len(&self) -> usize {
+        self.nx * self.nz
+    }
+    /// The same grid, moved.
+    fn moved(self, dx: i32, dz: i32) -> Grid {
+        Grid { x0: self.x0.wrapping_add(dx), z0: self.z0.wrapping_add(dz), ..self }
+    }
+    fn x(&self, i: usize) -> i32 {
+        self.x0.wrapping_add(i as i32 * self.step)
+    }
+    fn z(&self, j: usize) -> i32 {
+        self.z0.wrapping_add(j as i32 * self.step)
+    }
+}
+
+/// `noise2i` at every point of a grid, into `out`: the same values to the
+/// last bit (test `grids_are_the_points`).
+///
+/// A height tile is this noise some thirty times over at each of its 4356
+/// columns. Asked point by point, each value hashes the four corners of its
+/// lattice square and divides twice to find it. But along a row the square
+/// changes only every `period / step` points, and what depends on x alone or
+/// on z alone is the same down a whole column or along a whole row: so the
+/// hashes are made once per square and row, and the divisions once per
+/// column and per row.
+///
+/// A tile takes 3.1 ms instead of 4.1 ms (its trees and boulders, a third
+/// of that, are not noise), and in a load at the start the tiles take 23.5 s
+/// of the generation threads' time instead of 31 s. The load itself is no
+/// shorter that can be measured: 180 s of processor time against 181 s, and
+/// a wait that varies more between two runs than the half second this could
+/// save. The tiles are the same: one fingerprint for 140 of them, at every
+/// level, before and after.
+pub(crate) fn noise2i_grid(g: Grid, period: i32, seed: u32, out: &mut [f32]) {
+    let inv = 1.0 / period as f32;
+    // Per column: the lattice square, where in it, and the blend.
+    let cols: Vec<(i32, f32, f32)> = (0..g.nx)
+        .map(|i| {
+            let x = g.x(i);
+            let fx = x.rem_euclid(period) as f32 * inv;
+            (x.div_euclid(period), fx, fade(fx))
+        })
+        .collect();
+    for (j, row) in out[..g.len()].chunks_exact_mut(g.nx).enumerate() {
+        let z = g.z(j);
+        let zi = z.div_euclid(period);
+        let fz = z.rem_euclid(period) as f32 * inv;
+        let v = fade(fz);
+        let (mut at, mut h) = (None, [0u32; 4]);
+        for (o, &(xi, fx, u)) in row.iter_mut().zip(&cols) {
+            if at != Some(xi) {
+                at = Some(xi);
+                h = [hash3(xi, zi, 0, seed), hash3(xi + 1, zi, 0, seed), hash3(xi, zi + 1, 0, seed), hash3(xi + 1, zi + 1, 0, seed)];
+            }
+            let (a, b) = (grad2(h[0], fx, fz), grad2(h[1], fx - 1.0, fz));
+            let (c, d) = (grad2(h[2], fx, fz - 1.0), grad2(h[3], fx - 1.0, fz - 1.0));
+            *o = lerp(lerp(a, b, u), lerp(c, d, u), v) * 0.7;
+        }
+    }
+}
+
+/// `fbm` at every point of a grid (`tmp`: room for one value per point).
+fn fbm_grid(g: Grid, period: i32, octaves: u32, seed: u32, tmp: &mut [f32]) -> Vec<f32> {
+    let mut sum = vec![0f32; g.len()];
+    let (mut amp, mut norm, mut p) = (1.0, 0.0, period);
+    for i in 0..octaves {
+        noise2i_grid(g, p, seed.wrapping_add(i * 101), tmp);
+        sum.iter_mut().zip(tmp.iter()).for_each(|(s, n)| *s += n * amp);
+        norm += amp;
+        amp *= 0.5;
+        p /= 2;
+    }
+    sum.iter_mut().for_each(|s| *s /= norm);
+    sum
+}
+
+/// `ridged` at every point of a grid.
+fn ridged_grid(g: Grid, period: i32, octaves: u32, seed: u32, tmp: &mut [f32]) -> Vec<f32> {
+    let mut sum = vec![0f32; g.len()];
+    let (mut amp, mut norm, mut p) = (1.0, 0.0, period);
+    for i in 0..octaves {
+        noise2i_grid(g, p, seed.wrapping_add(i * 977), tmp);
+        sum.iter_mut().zip(tmp.iter()).for_each(|(s, n)| {
+            let n = 1.0 - n.abs();
+            *s += n * n * amp;
+        });
+        norm += amp;
+        amp *= 0.5;
+        p /= 2;
+    }
+    sum.iter_mut().for_each(|s| *s /= norm);
+    sum
+}
+
+/// A noise at every point of a grid, as a list of its own.
+fn noise_of(g: Grid, period: i32, seed: u32) -> Vec<f32> {
+    let mut out = vec![0f32; g.len()];
+    noise2i_grid(g, period, seed, &mut out);
+    out
+}
+
 /// Three independent smooth noises at once, each in -1..1, for the price of
 /// one (they share the four lattice hashes). Used where speed matters more
 /// than the quality of the noise.
@@ -199,7 +311,20 @@ pub fn base_height(x: i32, z: i32) -> f32 {
     if scene() != Scene::World {
         return crate::showcase::GROUND;   // a showcase: a flat lawn
     }
-    let h = natural_height(x, z);
+    base_from(x, z, natural_height(x, z))
+}
+
+/// `base_height` at every point of a grid (see `noise2i_grid`).
+pub(crate) fn base_height_grid(g: Grid) -> Vec<f32> {
+    if scene() != Scene::World {
+        return vec![crate::showcase::GROUND; g.len()];
+    }
+    let natural = natural_height_grid(g);
+    (0..g.len()).map(|i| base_from(g.x(i % g.nx), g.z(i / g.nx), natural[i])).collect()
+}
+
+/// The land's height at (x, z) from its natural height `h` there: the house's plot and the rivers.
+fn base_from(x: i32, z: i32, h: f32) -> f32 {
     // Level the ground under and around the house, blending out over 8 m.
     let d = ((x - HOUSE_X).abs() - 400).max((z - HOUSE_Z).abs() - 320).max(0);
     if d >= 800 {
@@ -210,17 +335,44 @@ pub fn base_height(x: i32, z: i32) -> f32 {
 }
 
 pub fn natural_height(x: i32, z: i32) -> f32 {
-    let b = fbm(x, z, 40960, 5, SEED);
-    let hills = 7000.0 + b * 7500.0 + fbm(x, z, 6400, 3, SEED ^ 77) * 650.0;
-    let mask = smoothstep(-0.12, 0.28, fbm(x.wrapping_add(137_000), z.wrapping_sub(42_000), 81920, 3, SEED ^ 0xAB));
-    let r = ridged(x, z, 25600, 5, SEED ^ 0x77);
+    natural_from(
+        fbm(x, z, 40960, 5, SEED),
+        fbm(x, z, 6400, 3, SEED ^ 77),
+        fbm(x.wrapping_add(137_000), z.wrapping_sub(42_000), 81920, 3, SEED ^ 0xAB),
+        ridged(x, z, 25600, 5, SEED ^ 0x77),
+        fbm(x.wrapping_add(9_000), z.wrapping_sub(7_000), 12800, 2, SEED ^ 0x0C),
+        ridged(x, z, 3200, 3, SEED ^ 0x0D),
+        noise2i(x, z, 800, SEED ^ 0x801),
+        noise2i(x, z, 400, SEED ^ 0x802),
+    )
+}
+
+/// `natural_height` at every point of a grid (see `noise2i_grid`).
+fn natural_height_grid(g: Grid) -> Vec<f32> {
+    let tmp = &mut vec![0f32; g.len()];
+    let b = fbm_grid(g, 40960, 5, SEED, tmp);
+    let b2 = fbm_grid(g, 6400, 3, SEED ^ 77, tmp);
+    let mask = fbm_grid(g.moved(137_000, -42_000), 81920, 3, SEED ^ 0xAB, tmp);
+    let r = ridged_grid(g, 25600, 5, SEED ^ 0x77, tmp);
+    let patch = fbm_grid(g.moved(9_000, -7_000), 12800, 2, SEED ^ 0x0C, tmp);
+    let crag = ridged_grid(g, 3200, 3, SEED ^ 0x0D, tmp);
+    let (bump, bump2) = (noise_of(g, 800, SEED ^ 0x801), noise_of(g, 400, SEED ^ 0x802));
+    (0..g.len()).map(|i| natural_from(b[i], b2[i], mask[i], r[i], patch[i], crag[i], bump[i], bump2[i])).collect()
+}
+
+/// The land's height from its noises (see `natural_height`, which says where each is taken).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn natural_from(b: f32, b2: f32, mask: f32, r: f32, patch: f32, crag: f32, bump: f32, bump2: f32) -> f32 {
+    let hills = 7000.0 + b * 7500.0 + b2 * 650.0;
+    let mask = smoothstep(-0.12, 0.28, mask);
     // Rocky outcrops: sharp ridges a few metres high, in patches.
-    let patch = smoothstep(0.05, 0.40, fbm(x.wrapping_add(9_000), z.wrapping_sub(7_000), 12800, 2, SEED ^ 0x0C));
-    let raw = (ridged(x, z, 3200, 3, SEED ^ 0x0D) - 0.45).max(0.0) * 900.0 * patch;
+    let patch = smoothstep(0.05, 0.40, patch);
+    let raw = (crag - 0.45).max(0.0) * 900.0 * patch;
     // ...stepped into ledges about 1.3 m high, like layered rock.
     let step = raw / 130.0;
     let outcrop = (step.floor() + smoothstep(0.30, 0.70, step - step.floor())) * 130.0;
-    let bumps = noise2i(x, z, 800, SEED ^ 0x801) * 60.0 + noise2i(x, z, 400, SEED ^ 0x802) * 24.0;
+    let bumps = bump * 60.0 + bump2 * 24.0;
     // Above 125 m the land climbs faster and faster: the hills round the
     // lakes stay as they are, and the ranges behind them become real
     // mountains (up to about 400 m) with room for a treeline, bare alpine
@@ -240,7 +392,11 @@ pub const SNOW_LINE: f32 = 27000.0;
 
 /// The height (cm) above which no tree grows. It wanders by some 15 m.
 pub fn treeline(x: i32, z: i32) -> f32 {
-    18500.0 + noise2i(x, z, 3000, SEED ^ 0x7E1) * 1500.0
+    treeline_from(noise2i(x, z, 3000, SEED ^ 0x7E1))
+}
+// (Each of these from its noises, for `column_tile`, which has them for all its columns at once.)
+fn treeline_from(n: f32) -> f32 {
+    18500.0 + n * 1500.0
 }
 
 /// How tall the grass grows here: 1 = short turf, up to 3.2 in the meadows,
@@ -268,12 +424,18 @@ pub fn scene() -> Scene {
 /// Above this the ground is bare soil (see `dirt_noise`).
 const DIRT_AT: f32 = 0.42;
 fn dirt_noise(x: i32, z: i32) -> f32 {
-    noise2i(x, z, 1100, SEED ^ 0xD1) + 0.5 * noise2i(x, z, 260, SEED ^ 0xD2)
+    dirt_from(noise2i(x, z, 1100, SEED ^ 0xD1), noise2i(x, z, 260, SEED ^ 0xD2))
+}
+fn dirt_from(a: f32, b: f32) -> f32 {
+    a + 0.5 * b
 }
 /// Above this, in a wood, the ground is leaf litter.
 const LITTER_AT: f32 = 0.08;
 fn litter_noise(x: i32, z: i32) -> f32 {
-    noise2i(x, z, 300, SEED ^ 0x117) + 0.5 * noise2i(x, z, 90, SEED ^ 0x118)
+    litter_from(noise2i(x, z, 300, SEED ^ 0x117), noise2i(x, z, 90, SEED ^ 0x118))
+}
+fn litter_from(a: f32, b: f32) -> f32 {
+    a + 0.5 * b
 }
 
 /// How well the grass grows at a place that has grass: 1 in the open
@@ -285,15 +447,21 @@ pub fn grass_cover(x: i32, z: i32) -> f32 {
     if scene() != Scene::World {
         return crate::showcase::grass_cover(x, z);
     }
-    let by_soil = 1.0 - smoothstep(DIRT_AT - 0.30, DIRT_AT, dirt_noise(x, z));
-    let wood = smoothstep(0.38, 0.45, forest(x, z));
-    let by_litter = 1.0 - wood * smoothstep(LITTER_AT - 0.30, LITTER_AT, litter_noise(x, z));
+    cover_from(dirt_noise(x, z), forest(x, z), litter_noise(x, z))
+}
+fn cover_from(dirt: f32, forest: f32, litter: f32) -> f32 {
+    let by_soil = 1.0 - smoothstep(DIRT_AT - 0.30, DIRT_AT, dirt);
+    let wood = smoothstep(0.38, 0.45, forest);
+    let by_litter = 1.0 - wood * smoothstep(LITTER_AT - 0.30, LITTER_AT, litter);
     by_soil.min(by_litter)
 }
 
 /// Forest density in 0..1.
 pub fn forest(x: i32, z: i32) -> f32 {
-    smoothstep(-0.10, 0.40, noise2i(x, z, 9000, SEED ^ 0xF0) + 0.4 * noise2i(x, z, 2200, SEED ^ 0xF1))
+    forest_from(noise2i(x, z, 9000, SEED ^ 0xF0), noise2i(x, z, 2200, SEED ^ 0xF1))
+}
+fn forest_from(a: f32, b: f32) -> f32 {
+    smoothstep(-0.10, 0.40, a + 0.4 * b)
 }
 
 /// Small-scale relief (wavelengths 24 cm - 1.6 m). Octaves too fine for the
@@ -303,6 +471,19 @@ fn detail_height(x: i32, z: i32, s: i32) -> f32 {
     for (i, (period, amp)) in [(160, 9.0f32), (64, 3.5), (24, 1.2)].into_iter().enumerate() {
         if period >= 2 * s {
             d += noise2i(x, z, period, SEED ^ (0xD00 + i as u32)) * amp;
+        }
+    }
+    d
+}
+
+/// `detail_height` at every point of a grid (see `noise2i_grid`).
+fn detail_height_grid(g: Grid, s: i32) -> Vec<f32> {
+    let mut d = vec![0f32; g.len()];
+    let tmp = &mut vec![0f32; g.len()];
+    for (i, (period, amp)) in [(160, 9.0f32), (64, 3.5), (24, 1.2)].into_iter().enumerate() {
+        if period >= 2 * s {
+            noise2i_grid(g, period, SEED ^ (0xD00 + i as u32), tmp);
+            d.iter_mut().zip(tmp.iter()).for_each(|(d, n)| *d += n * amp);
         }
     }
     d
@@ -412,12 +593,7 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
         let (lx0, lz0) = (pos(ox, 0).div_euclid(BASE_LATTICE), pos(oz, 0).div_euclid(BASE_LATTICE));
         let nx = (pos(ox, n - 1).div_euclid(BASE_LATTICE) + 1 - lx0 + 1) as usize;
         let nz = (pos(oz, n - 1).div_euclid(BASE_LATTICE) + 1 - lz0 + 1) as usize;
-        let mut lat = vec![0f32; nx * nz];
-        for j in 0..nz {
-            for i in 0..nx {
-                lat[i + j * nx] = base_height((lx0 + i as i32) * BASE_LATTICE, (lz0 + j as i32) * BASE_LATTICE);
-            }
-        }
+        let lat = base_height_grid(Grid { x0: lx0 * BASE_LATTICE, z0: lz0 * BASE_LATTICE, step: BASE_LATTICE, nx, nz });
         let inv = 1.0 / BASE_LATTICE as f32;
         for z in 0..n {
             let pz = pos(oz, z);
@@ -438,12 +614,7 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
     } else {
         // Coarse levels: evaluate directly, with one extra border for slopes.
         let m = n + 2;
-        let mut b = vec![0f32; m * m];
-        for z in 0..m {
-            for x in 0..m {
-                b[x + z * m] = base_height((ox - 1 + x as i32) * s + s / 2, (oz - 1 + z as i32) * s + s / 2);
-            }
-        }
+        let b = base_height_grid(Grid { x0: (ox - 1) * s + s / 2, z0: (oz - 1) * s + s / 2, step: s, nx: m, nz: m });
         let inv = 1.0 / (2 * s) as f32;
         for z in 0..n {
             for x in 0..n {
@@ -456,13 +627,27 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
         }
     }
 
+    // The noises of the loop below, at all the columns at once (see `noise2i_grid`).
+    let g = Grid { x0: pos(ox, 0), z0: pos(oz, 0), step: s, nx: n, nz: n };
+    let world = scene() == Scene::World;
+    let detail = detail_height_grid(g, s);
+    let (wander_a, wander_b) = (noise_of(g, 130, SEED ^ 0x51A), noise_of(g, 31, SEED ^ 0x51B));
+    // (Only what the world's ground is made of, not a showcase's lawn.)
+    let of = |period: i32, seed: u32| if world { noise_of(g, period, seed) } else { Vec::new() };
+    let snow = of(1400, SEED ^ 0x5A0);
+    let (dirt_a, dirt_b) = (of(1100, SEED ^ 0xD1), of(260, SEED ^ 0xD2));
+    let (forest_a, forest_b) = (of(9000, SEED ^ 0xF0), of(2200, SEED ^ 0xF1));
+    let (litter_a, litter_b) = (of(300, SEED ^ 0x117), of(90, SEED ^ 0x118));
+    let line = if s > 64 { of(3000, SEED ^ 0x7E1) } else { Vec::new() };
+    let clumps = if l == 0 { noise_of(g, 37, SEED ^ 0x7F) } else { Vec::new() };
+
     let mut t = Tile { h: vec![0.0; n * n], kind: vec![0; n * n], tuft: vec![0; n * n], cover: vec![0; n * n], hmin: f32::MAX, hmax: f32::MIN, feats: features(l, cx, cz) };
     for z in 0..n {
         let pz = pos(oz, z);
         for x in 0..n {
             let px = pos(ox, x);
             let i = x + z * n;
-            let h = base[i] + detail_height(px, pz, s);
+            let h = base[i] + detail[i];
             t.h[i] = h;
             t.hmin = t.hmin.min(h);
             t.hmax = t.hmax.max(h);
@@ -474,12 +659,12 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
             // cells of grass and of rock, which showed as a scatter of
             // triangles. `to_rock`: how far this column is from turning to
             // rock, in units of slope.
-            let wander = 0.5 + 0.55 * noise2i(px, pz, 130, SEED ^ 0x51A) + 0.30 * noise2i(px, pz, 31, SEED ^ 0x51B);
+            let wander = 0.5 + 0.55 * wander_a[i] + 0.30 * wander_b[i];
             let to_rock = 0.8 - 0.45 * smoothstep(19000.0, 27000.0, h) - (slope[i] + wander * 0.18);
             let rocky = to_rock < 0.0;
             let kind = if scene() != Scene::World {
                 crate::showcase::kind_at(px, pz)
-            } else if h > SNOW_LINE + noise2i(px, pz, 1400, SEED ^ 0x5A0) * 1500.0 {
+            } else if h > SNOW_LINE + snow[i] * 1500.0 {
                 if slope[i] > 1.5 { K_ROCK } else { K_SNOW }
             } else if h < WATER + 110.0 {
                 K_SAND
@@ -487,11 +672,11 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
                 bed
             } else if rocky {
                 K_ROCK
-            } else if dirt_noise(px, pz) > DIRT_AT {
+            } else if dirt_from(dirt_a[i], dirt_b[i]) > DIRT_AT {
                 K_DIRT
-            } else if s > 64 && h < treeline(px, pz) - 2500.0 && forest(px, pz) > 0.55 {
+            } else if s > 64 && h < treeline_from(line[i]) - 2500.0 && forest_from(forest_a[i], forest_b[i]) > 0.55 {
                 K_FOREST
-            } else if s <= 64 && forest(px, pz) > 0.45 && litter_noise(px, pz) > LITTER_AT {
+            } else if s <= 64 && forest_from(forest_a[i], forest_b[i]) > 0.45 && litter_from(litter_a[i], litter_b[i]) > LITTER_AT {
                 K_LITTER
             } else {
                 K_GRASS
@@ -501,12 +686,13 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
                 // The turf thins out toward the rock, as it does toward bare
                 // soil: where the slope steepens the soil is thin.
                 let by_rock = if scene() == Scene::World { smoothstep(0.0, 0.10, to_rock) } else { 1.0 };
-                t.cover[i] = (grass_cover(px, pz).min(by_rock) * 255.0) as u8;
+                let cover = if world { cover_from(dirt_from(dirt_a[i], dirt_b[i]), forest_from(forest_a[i], forest_b[i]), litter_from(litter_a[i], litter_b[i])) } else { grass_cover(px, pz) };
+                t.cover[i] = (cover.min(by_rock) * 255.0) as u8;
             }
             if l == 0 && kind == K_GRASS {
                 // Grass tufts: 1-3 cm blades, in clumps.
                 // (Fewer toward bare ground.)
-                let clump = (0.38 + 0.34 * noise2i(px, pz, 37, SEED ^ 0x7F)) * (0.15 + 0.85 * t.cover[i] as f32 / 255.0);
+                let clump = (0.38 + 0.34 * clumps[i]) * (0.15 + 0.85 * t.cover[i] as f32 / 255.0);
                 let r = ((hv >> 8) % 1000) as f32 / 1000.0;
                 t.tuft[i] = if r < clump * 0.50 {
                     1
@@ -872,6 +1058,38 @@ mod tests {
 
     /// The table gives what the `match` it replaced gave, bit for bit.
     #[test]
+    /// The noises worked out over a grid (`noise2i_grid` and what is built
+    /// on it) are the very numbers the point-by-point functions give, at
+    /// every step from finer than the lattice to much coarser, and on both
+    /// sides of zero.
+    fn grids_are_the_points() {
+        for (x0, z0) in [(900, -11200), (-7_000_123, 3_000_457), (0, 0), (HOUSE_X - 300, HOUSE_Z - 300)] {
+            for step in [4, 16, 64, 256, 1024] {
+                let g = Grid { x0, z0, step, nx: 23, nz: 17 };
+                let at = |i: usize| (x0 + (i % g.nx) as i32 * step, z0 + (i / g.nx) as i32 * step);
+                for period in [24, 37, 400, 9000, 81920] {
+                    let mut out = vec![0f32; g.len()];
+                    noise2i_grid(g, period, SEED ^ 0x51A, &mut out);
+                    for (i, v) in out.iter().enumerate() {
+                        let (x, z) = at(i);
+                        assert_eq!(v.to_bits(), noise2i(x, z, period, SEED ^ 0x51A).to_bits(), "noise, period {period}, step {step}, at {x},{z}");
+                    }
+                }
+                for (i, v) in base_height_grid(g).iter().enumerate() {
+                    let (x, z) = at(i);
+                    assert_eq!(v.to_bits(), base_height(x, z).to_bits(), "height, step {step}, at {x},{z}");
+                }
+                for s in [4, 16, 64, 256] {
+                    for (i, v) in detail_height_grid(g, s).iter().enumerate() {
+                        let (x, z) = at(i);
+                        assert_eq!(v.to_bits(), detail_height(x, z, s).to_bits(), "detail, cells {s}, step {step}, at {x},{z}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn grad2_is_what_it_was() {
         let was = |h: u32, x: f32, y: f32| match h & 7 {
             0 => x + y,
@@ -893,5 +1111,6 @@ mod tests {
         }
     }
 }
+
 
 
