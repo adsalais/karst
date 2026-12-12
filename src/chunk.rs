@@ -47,6 +47,23 @@ pub struct ChunkData {
     pub one_sided: u32,
     /// How many of `idx` (at the end) are the water's surface; see `water_mesh`.
     pub water: u32,
+    /// The ground its grass grows on, if any: what `blades` needs to make
+    /// the blades again at another density, without making the chunk again.
+    pub grass: Option<std::sync::Arc<GrassGround>>,
+    /// Its blades of grass, a mesh of their own (two-sided), at density `blade_level`.
+    pub blades: (Vec<Vert>, Vec<u16>),
+    pub blade_level: u8,
+}
+
+/// The grass-covered part of a chunk's surface, as `blades` wants it: the
+/// triangles (corners and their normals, in cells from the chunk's corner)
+/// and how well the grass grows over the chunk's columns (`Tile::cover`).
+pub struct GrassGround {
+    l: u32,
+    cc: IVec3,
+    cover: Vec<u8>,
+    points: Vec<(Vec3, Vec3)>,
+    tris: Vec<[u32; 3]>,
 }
 
 /// A chunk's smooth mesh.
@@ -62,6 +79,8 @@ pub struct ChunkMesh {
     /// GPU can drop the ones facing away from the camera. The rest (tree
     /// crowns, which you see into; skirts; blades; leaves) show both sides.
     pub one_sided: u32,
+    /// See `ChunkData::grass`.
+    pub grass: Option<GrassGround>,
 }
 
 pub use crate::terrain::{BOX, SPHERE};
@@ -872,45 +891,127 @@ fn add_skirts(net: &mut Net, quads: &[[u32; 4]], tris: &mut Vec<[u32; 3]>) {
     }
 }
 
-/// Step 5: real grass blades and leaves, at the finest levels only: thin
-/// triangles scattered over grass and crown surfaces. Dig the ground away
-/// and its grass goes with it.
-fn scatter(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_tris: usize, blades_wanted: u8) {
+/// The grass-covered triangles of a surface, kept for `blades`. None at the
+/// levels that have no blades, or where no grass grows.
+fn grass_ground(l: u32, cc: IVec3, tile: &Tile, net: &Net, tris: &[[u32; 3]]) -> Option<GrassGround> {
+    if t::cell_size(l) > 4 {
+        return None;
+    }
+    let mut new_id: HashMap<u32, u32> = HashMap::new();
+    let mut points = Vec::new();
+    let mut out = Vec::new();
+    for tri in tris {
+        if tri.iter().all(|&v| net.verts[v as usize].mat == t::GRASS as u16) {
+            out.push(tri.map(|v| {
+                *new_id.entry(v).or_insert_with(|| {
+                    points.push((net.positions[v as usize], net.normals[v as usize]));
+                    points.len() as u32 - 1
+                })
+            }));
+        }
+    }
+    (!out.is_empty()).then(|| GrassGround { l, cc, cover: tile.cover.clone(), points, tris: out })
+}
+
+/// Real blades of grass over a chunk's turf: thin triangles, one a blade.
+/// `level`: 2 at full density, 1 thinned out with wider blades (for further
+/// away), 0 none. Dig the ground away and its grass goes with it.
+///
+/// The blades are a mesh of their own, made from the turf's triangles
+/// alone. They used to be part of the chunk's mesh, so that every change of
+/// level made the whole chunk again, its voxels, its surface and its trees:
+/// some 70 columns for every 2.5 m walked, twice the new columns that
+/// arrive at the edge of the finest ring meanwhile. Through the wood by the
+/// house (`--run`, 120 m), the most columns waiting at one time went from
+/// 380 to 280 at a walk and from about 670 to 520 at a run. The picture and
+/// the number of triangles are as they were.
+pub fn blades(g: &GrassGround, level: u8) -> (Vec<Vert>, Vec<u16>) {
+    let (mut verts, mut idx) = (Vec::new(), Vec::new());
+    if level == 0 {
+        return (verts, idx);
+    }
+    let sf = t::cell_size(g.l) as f32;
+    let world = (g.cc * CHUNK).as_vec3();
+    let corners = |t: &[u32; 3]| t.map(|v| g.points[v as usize]);
+    let area_of = |c: &[(Vec3, Vec3); 3]| (c[1].0 - c[0].0).cross(c[2].0 - c[0].0).length() * 0.5 * sf * sf;
+    // First measure how much grass there is, so a chunk with a lot of it
+    // gets evenly thinner cover instead of running out part-way (which
+    // showed as bare strips along chunk edges).
+    let grass_cm2: f32 = g.tris.iter().map(|t| area_of(&corners(t))).sum();
+    // Further off (level 1) a third as many blades, each wider.
+    let thin = if level == 1 { 3.2 } else { 1.0 };
+    let per_blade = (grass_cm2 / 11500.0).max(4.6) * thin;
+    let mut blades = 0u32;
+    for t in &g.tris {
+        let c = corners(t);
+        let [(pa, na), (pb, nb), (pc, nc)] = c;
+        let mid = (pa + pb + pc) / 3.0 + world;
+        let seed = t::hash3((mid.x * 16.0) as i32, (mid.y * 16.0) as i32, (mid.z * 16.0) as i32, 0x6A55);
+        let want = area_of(&c) / per_blade;
+        let count = want as u32 + ((seed & 1023) as f32 / 1023.0 < want.fract()) as u32;
+        for i in 0..count {
+            if blades >= 13500 {
+                break;
+            }
+            let h = t::hash3(seed as i32, i as i32, 7, 0xB1ADE);
+            let rf = |sh: u32| ((h >> sh) & 255) as f32 / 255.0;
+            let (mut u, mut v) = (rf(0), rf(8));
+            if u + v > 1.0 {
+                (u, v) = (1.0 - u, 1.0 - v);
+            }
+            let p = pa + (pb - pa) * u + (pc - pa) * v;
+            let n = (na + (nb - na) * u + (nc - na) * v).normalize_or(Vec3::Y);
+            let a = rf(16) * t::TURN;
+            let side = n.cross(Vec3::new(a.cos(), 0.3, a.sin())).normalize_or(Vec3::X);
+            let fwd = n.cross(side);
+            // One thin triangle: two base corners, a leaning tip.
+            // Short turf, knee-high meadow or a tussock, by where it grows.
+            let wp = (p + world) * sf;
+            // Toward bare soil or rock the grass thins out and shortens.
+            let cover = cover_at(&g.cover, p.x, p.z);
+            if rf(20) > 0.06 + 0.94 * cover {
+                continue;
+            }
+            let tall = t::grass_height(wp.x as i32, wp.z as i32, wp.y) * (0.25 + 0.75 * cover);
+            let height = (6.0 + rf(24) * 7.0) * tall / sf;
+            let tip = p + n * height + (side * (rf(4) - 0.5) + fwd * (rf(12) - 0.5)) * height * (0.7 / tall.sqrt());
+            let w = 0.42 * tall.sqrt() * thin.sqrt() / sf;
+            let base = verts.len() as u16;
+            verts.push(pack_x(p - side * w, n, t::BLADE, 0, height / 32.0));
+            verts.push(pack_x(p + side * w, n, t::BLADE, 0, height / 32.0));
+            verts.push(pack_x(tip, n, t::BLADE, 1 << 9, height / 32.0));
+            idx.extend([base, base + 1, base + 2]);
+            blades += 1;
+        }
+    }
+    (verts, idx)
+}
+
+/// Step 5: sprigs of leaves, at the finest levels only: cards scattered
+/// over the surfaces of crowns.
+fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_tris: usize) {
     let Net { verts, positions, normals, .. } = net;
     let s = t::cell_size(l);
     if s <= 4 {
         let sf = s as f32;
-        let (mut blades, mut leaves) = (0u32, 0u32);
+        let mut leaves = 0u32;
         let world = (cc * CHUNK).as_vec3();
-        // First measure how much grass and foliage there is, so a chunk with a
-        // lot of it gets evenly thinner cover instead of running out part-way
-        // (which showed as bare strips along chunk edges).
-        let (mut grass_cm2, mut leaf_cm2) = (0f32, 0f32);
+        // First measure how much foliage there is, so a chunk with a lot of
+        // it gets evenly thinner cover instead of running out part-way.
+        let mut leaf_cm2 = 0f32;
+        let leafy = |m: u16| m == t::LEAVES as u16 || m == t::NEEDLES as u16;
         for t in &tris[..surface_tris] {
             let m = verts[t[0] as usize].mat;
-            if m == verts[t[1] as usize].mat && m == verts[t[2] as usize].mat {
+            if m == verts[t[1] as usize].mat && m == verts[t[2] as usize].mat && leafy(m) {
                 let (pa, pb, pc) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
-                let area = (pb - pa).cross(pc - pa).length() * 0.5 * sf * sf;
-                if blades_wanted > 0 && m == t::GRASS as u16 {
-                    grass_cm2 += area;
-                } else if m == t::LEAVES as u16 || m == t::NEEDLES as u16 {
-                    leaf_cm2 += area;
-                }
+                leaf_cm2 += (pb - pa).cross(pc - pa).length() * 0.5 * sf * sf;
             }
         }
-        // Further off (level 1) a third as many blades, each wider.
-        let thin = if blades_wanted == 1 { 3.2 } else { 1.0 };
-        let per_blade = (grass_cm2 / 11500.0).max(4.6) * thin;
         let per_leaf = (leaf_cm2 / 4200.0).max(120.0);
         for ti in 0..surface_tris {
             let t = tris[ti];
             let m = verts[t[0] as usize].mat;
-            if m != verts[t[1] as usize].mat || m != verts[t[2] as usize].mat {
-                continue;
-            }
-            let grass = blades_wanted > 0 && m == t::GRASS as u16;
-            let leafy = m == t::LEAVES as u16 || m == t::NEEDLES as u16;
-            if !grass && !leafy {
+            if m != verts[t[1] as usize].mat || m != verts[t[2] as usize].mat || !leafy(m) {
                 continue;
             }
             let (pa, pb, pc) = (positions[t[0] as usize], positions[t[1] as usize], positions[t[2] as usize]);
@@ -918,10 +1019,10 @@ fn scatter(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, tris: &mut Vec<[u32; 3
             let area_cm2 = (pb - pa).cross(pc - pa).length() * 0.5 * sf * sf;
             let mid = (pa + pb + pc) / 3.0 + world;
             let seed = t::hash3((mid.x * 16.0) as i32, (mid.y * 16.0) as i32, (mid.z * 16.0) as i32, 0x6A55);
-            let want = area_cm2 / if grass { per_blade } else { per_leaf };
+            let want = area_cm2 / per_leaf;
             let count = want as u32 + ((seed & 1023) as f32 / 1023.0 < want.fract()) as u32;
             for i in 0..count {
-                if verts.len() > 64500 || (grass && blades >= 13500) || (leafy && leaves >= 4400) {
+                if verts.len() > 64500 || leaves >= 4400 {
                     break;
                 }
                 let h = t::hash3(seed as i32, i as i32, 7, 0xB1ADE);
@@ -936,45 +1037,24 @@ fn scatter(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, tris: &mut Vec<[u32; 3
                 let side = n.cross(Vec3::new(a.cos(), 0.3, a.sin())).normalize_or(Vec3::X);
                 let fwd = n.cross(side);
                 let base = verts.len() as u32;
-                if grass {
-                    // One thin triangle: two base corners, a leaning tip.
-                    // Short turf, knee-high meadow or a tussock, by where it grows.
-                    let wp = (p + world) * sf;
-                    // Toward bare soil or rock the grass thins out and shortens.
-                    let cover = cover_at(tile, p.x, p.z);
-                    if rf(20) > 0.06 + 0.94 * cover {
-                        continue;
-                    }
-                    let tall = t::grass_height(wp.x as i32, wp.z as i32, wp.y) * (0.25 + 0.75 * cover);
-                    let height = (6.0 + rf(24) * 7.0) * tall / sf;
-                    let tip = p + n * height + (side * (rf(4) - 0.5) + fwd * (rf(12) - 0.5)) * height * (0.7 / tall.sqrt());
-                    let w = 0.42 * tall.sqrt() * thin.sqrt() / sf;
-                    verts.push(pack_x(p - side * w, n, t::BLADE, 0, height / 32.0));
-                    verts.push(pack_x(p + side * w, n, t::BLADE, 0, height / 32.0));
-                    verts.push(pack_x(tip, n, t::BLADE, 1 << 9, height / 32.0));
-                    blades += 1;
-                } else {
-                    // A sprig: a square card that the shader cuts into a twig
-                    // with leaves along it (see `sprig` in mesh.wgsl). It
-                    // grows out of the crown, outward and a little downward,
-                    // and keeps the crown's own normal, so a whole clump of
-                    // sprigs is shaded as one soft mass.
-                    let size = if m == t::NEEDLES as u16 { 15.0 } else { 22.0 } * (0.8 + 0.4 * rf(12)) / sf;
-                    // It lies along the surface, lifting a little, so its
-                    // leaves face outward like the leaves of a real spray.
-                    let stem = (n * (rf(20) * 0.9 - 0.2) + side * 0.90 - Vec3::Y * 0.12).normalize_or(side);
-                    let across = stem.cross(n + fwd * (rf(4) - 0.5) * 1.4).normalize_or(fwd);
-                    let root = p - n * (2.0 / sf) - stem * size * 0.15;
-                    for corner in 0..4u16 {
-                        let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
-                        verts.push(pack_x(root + across * (u - 0.5) * size + stem * v * size, n, m as u8, 1 << 9 | corner << 10, 0.0));
-                    }
-                    tris.push([base, base + 1, base + 2]);
-                    tris.push([base + 2, base + 1, base + 3]);
-                    leaves += 1;
-                    continue;
+                // A sprig: a square card that the shader cuts into a twig
+                // with leaves along it (see `sprig` in mesh.wgsl). It
+                // grows out of the crown, outward and a little downward,
+                // and keeps the crown's own normal, so a whole clump of
+                // sprigs is shaded as one soft mass.
+                let size = if m == t::NEEDLES as u16 { 15.0 } else { 22.0 } * (0.8 + 0.4 * rf(12)) / sf;
+                // It lies along the surface, lifting a little, so its
+                // leaves face outward like the leaves of a real spray.
+                let stem = (n * (rf(20) * 0.9 - 0.2) + side * 0.90 - Vec3::Y * 0.12).normalize_or(side);
+                let across = stem.cross(n + fwd * (rf(4) - 0.5) * 1.4).normalize_or(fwd);
+                let root = p - n * (2.0 / sf) - stem * size * 0.15;
+                for corner in 0..4u16 {
+                    let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
+                    verts.push(pack_x(root + across * (u - 0.5) * size + stem * v * size, n, m as u8, 1 << 9 | corner << 10, 0.0));
                 }
                 tris.push([base, base + 1, base + 2]);
+                tris.push([base + 2, base + 1, base + 3]);
+                leaves += 1;
             }
         }
     }
@@ -1224,7 +1304,7 @@ fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool], keep_bo
     // of loading in a wood, and chunks, foliage with them, came that much later to a runner.)
     let one_sided = idx.len() as u32;
     idx.extend(both_sides);
-    ChunkMesh { verts: out, idx, n_base, one_sided }
+    ChunkMesh { verts: out, idx, n_base, one_sided, grass: None }
 }
 
 /// Surface nets: one vertex per grid cube that the surface passes through,
@@ -1250,18 +1330,18 @@ fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
-pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op], blades_wanted: u8) -> ChunkMesh {
+pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> ChunkMesh {
     let my_ops = timed(3, || local_prims(l, cc, tile, ops));
     // Where there are masses of broadleaf foliage, the mesh is made in two
     // parts: everything without them (so that the trunk, boughs and twigs
     // they hide have a surface of their own, to be seen when the leaves have
     // fallen), then the masses.
-    let Some(bare) = bare_prims(&my_ops) else { return mesh_part(l, cc, tile, cols, &my_ops, &my_ops, blades_wanted, false) };
+    let Some(bare) = bare_prims(&my_ops) else { return mesh_part(l, cc, tile, cols, &my_ops, &my_ops, false) };
     let mut mesh = match mask_of(l, cc, tile, &bare) {
-        Mask::Mixed(bare_cols) => mesh_part(l, cc, tile, &bare_cols, &bare, &my_ops, blades_wanted, false),
+        Mask::Mixed(bare_cols) => mesh_part(l, cc, tile, &bare_cols, &bare, &my_ops, false),
         _ => ChunkMesh::default(),
     };
-    let leaves = mesh_part(l, cc, tile, cols, &my_ops, &my_ops, 0, true);
+    let leaves = mesh_part(l, cc, tile, cols, &my_ops, &my_ops, true);
     // Indices are 16 bits: leaves that would not fit are left out.
     let mut new_id = vec![u32::MAX; leaves.verts.len()];
     for tri in leaves.idx.chunks_exact(3) {
@@ -1287,7 +1367,7 @@ fn mark_cover(tile: &Tile, net: &mut Net) {
     for v in net.verts.iter_mut() {
         if v.mat as u8 == t::GRASS && v.mat >> 9 & 1 == 0 {
             // (A vertex's place: 1/256 cells, 4 cells added.)
-            v.n[3] = (cover_at(tile, v.pos[0] as f32 / 256.0 - 4.0, v.pos[2] as f32 / 256.0 - 4.0) * 127.0).round() as i8;
+            v.n[3] = (cover_at(&tile.cover, v.pos[0] as f32 / 256.0 - 4.0, v.pos[2] as f32 / 256.0 - 4.0) * 127.0).round() as i8;
         }
     }
 }
@@ -1295,12 +1375,12 @@ fn mark_cover(tile: &Tile, net: &mut Net) {
 /// How well the grass grows (0 to 1) at a place given in cells from the
 /// chunk's corner: the tile's number for the four columns around, blended
 /// (taken from the nearest one, the steps showed as squares in the turf).
-fn cover_at(tile: &Tile, x: f32, z: f32) -> f32 {
+fn cover_at(cover: &[u8], x: f32, z: f32) -> f32 {
     // (Column i of the padded tile is centred on cell i - 1 + 0.5.)
     let (fx, fz) = ((x + 0.5).clamp(0.0, PAD as f32 - 1.001), (z + 0.5).clamp(0.0, PAD as f32 - 1.001));
     let (ix, iz) = (fx as usize, fz as usize);
     let (u, v) = (fx - ix as f32, fz - iz as f32);
-    let c = |dx: usize, dz: usize| tile.cover[ix + dx + (iz + dz) * PAD] as f32 / 255.0;
+    let c = |dx: usize, dz: usize| cover[ix + dx + (iz + dz) * PAD] as f32 / 255.0;
     (c(0, 0) * (1.0 - u) + c(1, 0) * u) * (1.0 - v) + (c(0, 1) * (1.0 - u) + c(1, 1) * u) * v
 }
 
@@ -1351,7 +1431,7 @@ fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
 /// foliage. `card_ops`: the shapes that carry leaf cards (twigs, and all
 /// masses of foliage, whether `my_ops` has them or not).
 #[allow(clippy::too_many_arguments)]
-fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], card_ops: &[Prim], blades_wanted: u8, leaves_only: bool) -> ChunkMesh {
+fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], card_ops: &[Prim], leaves_only: bool) -> ChunkMesh {
     let mut net = timed(4, || net_vertices(l, cc, tile, cols, my_ops));
     if net.verts.is_empty() {
         return ChunkMesh::default();
@@ -1389,11 +1469,12 @@ fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], car
         coarsen(&mut net, &mut tris, &mut inside_out, t::cell_size(l));
     }
     let surface_tris = tris.len();
+    let grass = if leaves_only { None } else { grass_ground(l, cc, tile, &net, &tris) };
     timed(7, || {
         if !leaves_only {
             add_skirts(&mut net, &quads, &mut tris);
         }
-        scatter(l, cc, tile, &mut net, &mut tris, surface_tris, blades_wanted);
+        scatter(l, cc, &mut net, &mut tris, surface_tris);
     });
     if !leaves_only {
         timed(8, || {
@@ -1402,11 +1483,13 @@ fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], car
             twig_leaves(l, cc, card_ops, &mut net, &mut tris)
         });
     }
-    timed(9, || compact(&net, nv, &tris, &inside_out, !leaves_only))
+    let mut mesh = timed(9, || compact(&net, nv, &tris, &inside_out, !leaves_only));
+    mesh.grass = grass;
+    mesh
 }
 
 /// Generate one chunk. `mesh` = also build the smooth mesh.
-/// `detail` = also scatter real grass blades over it: 2 at full density, 1 thinned out (for further away).
+/// `detail` = also make real grass blades for it (see `blades`): 2 at full density, 1 thinned out (for further away).
 pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail: u8) -> Option<ChunkData> {
     // (A chunk of nothing but air may still hold the surface of a lake.)
     let cols = match timed(1, || chunk_mask(l, cc, tile, ops)) {
@@ -1415,10 +1498,12 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
         Mask::Solid => return None,
     };
     let (nodes, mats) = cols.as_ref().and_then(|cols| timed(2, || tree_build(l, cc, tile, cols, ops))).unwrap_or_default();
-    let ChunkMesh { mut verts, mut idx, one_sided, .. } = match &cols {
-        Some(cols) if mesh => mesh_chunk(l, cc, tile, cols, ops, detail),
+    let ChunkMesh { mut verts, mut idx, one_sided, grass, .. } = match &cols {
+        Some(cols) if mesh => mesh_chunk(l, cc, tile, cols, ops),
         _ => Default::default(),
     };
+    let grass = grass.map(std::sync::Arc::new);
+    let blades = grass.as_ref().map(|g| timed(7, || blades(g, detail))).unwrap_or_default();
     let mut water = 0;
     if mesh {
         let (wv, wi) = water_mesh(l, cc, cols.as_deref());
@@ -1430,7 +1515,7 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
             water = wi.len() as u32;
         }
     }
-    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided, water })
+    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided, water, grass, blades, blade_level: detail })
 }
 
 /// The generated river over one column of chunks, at the corners of its
@@ -1793,7 +1878,7 @@ mod tests {
                 let border = |cc: IVec3, lo: f32, hi: f32, shift: f32| {
                     let tile = t::column_tile(l, cc.x, cc.z);
                     let Mask::Mixed(cols) = chunk_mask(l, cc, &tile, &ops) else { return Vec::new() };
-                    let ChunkMesh { verts, idx, n_base, .. } = mesh_chunk(l, cc, &tile, &cols, &ops, 2);
+                    let ChunkMesh { verts, idx, n_base, .. } = mesh_chunk(l, cc, &tile, &cols, &ops);
                     assert!(idx.iter().all(|&i| (i as usize) < verts.len()));
                     let mut v: Vec<[i32; 3]> = verts[..n_base]
                         .iter()
