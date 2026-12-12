@@ -39,6 +39,7 @@
 //!                 [--dig N --radius cm --build] [--smiley cm] [--dam cm] [--trench M] [--fly metres] [--voxel-view]
 //!                 [--film seasons|weather|day --dump DIR --frames N --sub K]   (see tools/readme-media.sh)
 //!                 [--run M_PER_S --metres M]    (go forward in real time; says how streaming kept up)
+//!                 [--back]                      (with --run: then come back the same way)
 //!                 [--moving N] [--no-denoise]   (N frames with a moving camera; saves the last one)
 //!                 [--settle M]                  (the camera stands still for the last M of them)
 //!                 [--strafe CM | --turn RAD]    (per frame: step sideways only, or look around on the spot)
@@ -1567,6 +1568,28 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
             nearest.min(reach) / 100.0
         );
         wait_loaded(&mut st, &mut r);
+        // `--back`: then turn round and go back the same way.
+        if args.iter().any(|a| a == "--back") {
+            let (before, t) = (st.taken_back_count, Instant::now());
+            let (mut late, mut backlog) = (0usize, 0usize);
+            for _ in 0..steps {
+                let t = Instant::now();
+                cam.pos -= dir * (speed * 100.0 / 60.0);
+                st.set_camera(cam.pos);
+                st.pump(&mut r, Duration::from_millis(4));
+                late += (st.nearest_unready(0) < reach) as usize;
+                backlog = backlog.max(st.outstanding);
+                std::thread::sleep(frame.saturating_sub(t.elapsed()));
+            }
+            wait_loaded(&mut st, &mut r);
+            println!(
+                "and back: fine chunks missing within their reach for {:.0} % of the way; up to {backlog} columns waiting; {} chunks taken back as they were, {:.0} MB kept; {:.1} s",
+                100.0 * late as f64 / steps as f64,
+                st.taken_back_count - before,
+                st.kept_bytes() as f64 / 1e6,
+                t.elapsed().as_secs_f64()
+            );
+        }
     }
 
     // Optional: dig at the crosshair to show edits (alternating dig / build with --build).
