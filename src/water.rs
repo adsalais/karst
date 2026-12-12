@@ -77,7 +77,6 @@ pub struct At {
     /// How far the point is from the middle of the stream, cm.
     pub r: f32,
     /// The way the water runs (x, z), a unit vector.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub dir: (f32, f32),
     /// Which stretch of its river (the point at its upper end; 0 is the spring).
     pub k: u32,

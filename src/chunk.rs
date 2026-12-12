@@ -1610,14 +1610,20 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
 /// ground, into a picture of their own (how far off the water is in each
 /// pixel), which the lighting and shading read.
 ///
-/// Where the water stands and how high is `water::top_at`. There is a
-/// surface in a column if the cell just under that height is not solid: in
-/// this column or in one beside it, so that the surface reaches a cell into
-/// the shore and the ground's own mesh, which is smooth, cuts the
+/// The lakes stand at `t::WATER`. A river's surface is the generated one
+/// (`water::at`): near the camera the running water is voxels of its own,
+/// drawn from a volume (flow.rs), and there these triangles are not drawn
+/// (`fs_water` in mesh.wgsl); beyond it they are the river, at every level
+/// of detail like the ground.
+///
+/// There is a surface in a column if the cell just under its height is not
+/// solid: in this column or in one beside it, so that the surface reaches a
+/// cell into the shore and the ground's own mesh, which is smooth, cuts the
 /// waterline. `cols`: the chunk's padded occupancy (none: all air).
 ///
-/// A vertex carries the water's velocity and how far across a stream it
-/// is where a normal would be (see `fs_water` in mesh.wgsl).
+/// A vertex carries the water's velocity and what it is like where a normal
+/// would be (see `fs_water` in mesh.wgsl): -1 for still water; for a river
+/// 0, or from 0.5 to 1 as it is a fall.
 pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u16>) {
     let none = (Vec::new(), Vec::new());
     if t::scene() != t::Scene::World {
@@ -1629,39 +1635,95 @@ pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u
     let rows = oc.y..oc.y + CHUNK;
     // The cell just under a surface at height `w`.
     let under = |w: f32| (w / sf).ceil() as i32 - 1;
-    // (Only the lakes: running water is voxels of its own, see flow.rs.)
-    if !rows.contains(&under(t::WATER)) {
-        return none;
-    }
     let n = CHUNK as usize + 1;
-    let top: Vec<(f32, [f32; 3])> = vec![(t::WATER, [0.0, 0.0, -1.0]); n * n];
+    // (Padded by a cell on every side: column (i, j) is at (i + 1, j + 1), row y at bit y + 1.)
     let open = |i: i32, j: i32, y: i32| match cols {
-        // (Padded by a cell on every side: column (i, j) is at (i + 1, j + 1), row y at bit y + 1.)
         Some(cols) => cols[(i + 1) as usize + (j + 1) as usize * PAD] >> (y - oc.y + 1) & 1 == 0,
         None => true,
     };
-    let mut id = vec![u16::MAX; n * n];
+    let beside = |i: i32, j: i32, y: i32| open(i, j, y) || open(i - 1, j, y) || open(i + 1, j, y) || open(i, j - 1, y) || open(i, j + 1, y);
     let (mut verts, mut idx) = (Vec::new(), Vec::new());
-    for j in 0..CHUNK {
-        for i in 0..CHUNK {
-            let k = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].map(|(a, b)| a as usize + b as usize * n);
-            let y = under(0.25 * (top[k[0]].0 + top[k[1]].0 + top[k[2]].0 + top[k[3]].0));
-            if !rows.contains(&y) || !(open(i, j, y) || open(i - 1, j, y) || open(i + 1, j, y) || open(i, j - 1, y) || open(i, j + 1, y)) {
-                continue;
-            }
-            for &v in &k {
-                if id[v] == u16::MAX {
-                    id[v] = verts.len() as u16;
-                    let (w, f) = top[v];
-                    let p = Vec3::new((v % n) as f32, w / sf - oc.y as f32, (v / n) as f32);
-                    verts.push(pack_x(p, Vec3::new((f[0] / WATER_SPEED).clamp(-1.0, 1.0), (f[1] / WATER_SPEED).clamp(-1.0, 1.0), f[2]), t::WATER_SURFACE, 0, 0.0));
+    // The squares of the surface `top` (its height and what the water is like, at each corner
+    // of the chunk's columns; none: no water) that pass `wet`.
+    let mut lay = |top: &[Option<(f32, [f32; 3])>], wet: &dyn Fn(i32, i32, [f32; 4]) -> bool| {
+        let mut id = vec![u16::MAX; n * n];
+        for j in 0..CHUNK {
+            for i in 0..CHUNK {
+                let k = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].map(|(a, b)| a as usize + b as usize * n);
+                let [Some(a), Some(b), Some(c), Some(d)] = k.map(|v| top[v]) else { continue };
+                if !wet(i, j, [a.0, b.0, c.0, d.0]) {
+                    continue;
                 }
+                for &v in &k {
+                    if id[v] == u16::MAX {
+                        id[v] = verts.len() as u16;
+                        let (w, f) = top[v].unwrap();
+                        let p = Vec3::new((v % n) as f32, w / sf - oc.y as f32, (v / n) as f32);
+                        verts.push(pack_x(p, Vec3::new((f[0] / WATER_SPEED).clamp(-1.0, 1.0), (f[1] / WATER_SPEED).clamp(-1.0, 1.0), f[2]), t::WATER_SURFACE, 0, 0.0));
+                    }
+                }
+                idx.extend([id[k[0]], id[k[2]], id[k[1]], id[k[1]], id[k[2]], id[k[3]]]);
             }
-            idx.extend([id[k[0]], id[k[2]], id[k[1]], id[k[1]], id[k[2]], id[k[3]]]);
+        }
+    };
+    // The lakes.
+    if rows.contains(&under(t::WATER)) {
+        let y = under(t::WATER);
+        lay(&vec![Some((t::WATER, [0.0, 0.0, -1.0])); n * n], &|i, j, _| beside(i, j, y));
+    }
+    // The rivers. (Not at the coarsest levels, whose cells are wider than a stream.)
+    let (x0, z0) = (oc.x * s, oc.z * s);
+    if s <= RIVER_CELL && crate::water::near_box(x0 - s, z0 - s, x0 + (CHUNK + 1) * s, z0 + (CHUNK + 1) * s) {
+        let mut inside = vec![false; n * n];
+        let mut any = false;
+        let top: Vec<Option<(f32, [f32; 3])>> = (0..n * n)
+            .map(|v| {
+                let (x, z) = ((x0 + (v % n) as i32 * s) as f64, (z0 + (v / n) as i32 * s) as f64);
+                let a = crate::water::at(x, z)?;
+                // (Where it has reached the lake, the lake's surface is the water.)
+                if a.top <= t::WATER + 2.0 {
+                    return None;
+                }
+                inside[v] = a.r < a.half;
+                any |= inside[v] && a.top >= (rows.start * s) as f32 - sf && a.top <= (rows.end * s) as f32 + sf;
+                Some((a.top, [a.dir.0 * a.speed, a.dir.1 * a.speed, 0.0]))
+            })
+            .collect();
+        if any {
+            // How much it is a fall: by how steeply the surface drops the way the water runs.
+            let top: Vec<_> = top
+                .iter()
+                .enumerate()
+                .map(|(v, t)| {
+                    let (w, f) = (*t)?;
+                    let (x, z) = ((x0 + (v % n) as i32 * s) as f64, (z0 + (v / n) as i32 * s) as f64);
+                    let speed = (f[0] * f[0] + f[1] * f[1]).sqrt().max(1e-3);
+                    let d = sf.max(48.0);
+                    let (dx, dz) = ((f[0] / speed * d) as f64, (f[1] / speed * d) as f64);
+                    let drop = match (crate::water::at(x - dx, z - dz), crate::water::at(x + dx, z + dz)) {
+                        (Some(up), Some(down)) => (up.top - down.top) / (2.0 * d),
+                        _ => 0.0,
+                    };
+                    let fall = t::smoothstep(0.5, 1.2, drop);
+                    Some((w, [f[0], f[1], if fall > 0.0 { 0.5 + 0.5 * fall } else { 0.0 }]))
+                })
+                .collect();
+            lay(&top, &|i, j, h| {
+                let k = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].map(|(a, b)| a as usize + b as usize * n);
+                if !k.iter().any(|&v| inside[v]) || !rows.contains(&under(0.25 * (h[0] + h[1] + h[2] + h[3]))) {
+                    return false;
+                }
+                // (In a fall the square stands on end and passes many rows: any of them.)
+                let (lo, hi) = (under(h.iter().copied().fold(f32::MAX, f32::min)), under(h.iter().copied().fold(f32::MIN, f32::max)));
+                (lo.max(rows.start - 1)..=hi.min(rows.end)).any(|y| beside(i, j, y))
+            });
         }
     }
     (verts, idx)
 }
+
+/// Levels whose cells are wider than this, cm, have no rivers in their meshes.
+const RIVER_CELL: i32 = 256;
 
 /// The fastest water a vertex can say (cm/s): mesh.wgsl has the same number.
 pub(crate) const WATER_SPEED: f32 = 508.0;
