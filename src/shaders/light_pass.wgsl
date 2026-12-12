@@ -425,6 +425,7 @@ var<private> job_rel_y: f32;
 // Outcome.
 var<private> job_light: Light;
 var<private> job_refl: vec3<f32>;
+var<private> job_mirror_shows: f32;   // 0: what `job_refl` says; 1: the sky in the direction `job_refl`; 2: that sky with its clouds
 // How far behind the mirror the mirrored thing is, cm.
 var<private> mirror_depth: f32;
 // Under way.
@@ -459,10 +460,24 @@ fn job_begin(s: Surf, cam_rd: vec3<f32>, tw: f32, lp: vec2<u32>, info: u32, rel_
     job_light.vis = 0.0;
     job_light.lamp = 0.0;
     job_refl = vec3<f32>(0.0);
+    job_mirror_shows = 0.0;
     mirror_depth = 0.0;
     job_open = -1.0;
     ray_on = false;
     job_state = J_MIRROR;
+}
+
+// The sky a mirror shows in direction `rd`; `detailed`: with its sun,
+// stars and clouds (water), or plain (a glossy surface).
+fn mirrored_sky(rd: vec3<f32>, detailed: bool) -> vec3<f32> {
+    var c = sky(rd, detailed);
+    if (detailed) {
+        // The clouds in the mirror: walked more coarsely than the
+        // sky's own (the water's ripples blur them anyway).
+        let cl = clouds(cam_xz(), max(cam_alt(), 0.0), rd, 1.0e9, 10, 0.5);
+        c = hazed(c * cl.a + cl.rgb, rd, 1.0e9);
+    }
+    return min(c, vec3<f32>(60.0));
 }
 
 // What a mirror at `p` (cells of `ring`) shows along `rr`: one ray through
@@ -538,23 +553,22 @@ fn job_advance() {
     }
     if (job_state == J_MIRROR_HIT && !ray_on) {
         let h = ray_hit;
-        var c: vec3<f32>;
         if (!h.hit) {
-            mirror_depth = 4.0e6; // the sky: as good as infinitely far
-            c = sky(job_mirror_rd, job_mirror_sky);
-            if (job_mirror_sky) {
-                // The clouds in the mirror: walked more coarsely than the
-                // sky's own (the water's ripples blur them anyway).
-                let cl = clouds(cam_xz(), max(cam_alt(), 0.0), job_mirror_rd, 1.0e9, 10, 0.5);
-                c = hazed(c * cl.a + cl.rgb, job_mirror_rd, 1.0e9);
-            }
+            // The sky. Not looked at here: its colour, and for water its
+            // clouds (a walk of ten steps through them), would be worked
+            // out by this thread alone while the others of its group wait.
+            // The direction is kept in the colour's place, and
+            // `light_store`, where the threads go together, turns it into
+            // the colour (`mirrored_sky`).
+            mirror_depth = 4.0e6; // as good as infinitely far
+            job_refl = job_mirror_rd;
+            job_mirror_shows = select(1.0, 2.0, job_mirror_sky);
         } else {
             mirror_depth = h.dist;
             let s = surf_from_hit(h);
             let lit = s.alb * (sun_color() * params.wx3.w * max(dot(s.n, params.sun_dir.xyz), 0.0) * 0.7 + sky(vec3<f32>(0.0, 1.0, 0.0), false) * 0.45) + s.emis;
-            c = fogged(lit, job_mirror_rd, h.dist);
+            job_refl = min(fogged(lit, job_mirror_rd, h.dist), vec3<f32>(60.0));
         }
-        job_refl = min(c, vec3<f32>(60.0));
         job_state = J_LIGHT;
     }
     if (job_state == J_LIGHT && !ray_on) {
@@ -905,6 +919,48 @@ fn pixel_surface(lp: vec2<u32>) {
     px_tw = water_t(vec2<u32>(fpx), rd, dist);
 }
 
+// The same for a pixel that `light_find` queued, in `light_rays`: as
+// `light_find` found it, read back from where it was left (`hist_cur`, and
+// `job_out` until the pixel's rays overwrite it with their findings).
+//
+// `light_rays` used to work the surface out again with `pixel_surface`. A
+// thread of it does that when it takes a pixel off the queue, at a moment of
+// its own, and the other threads of its group wait meanwhile: the relief of
+// the surface alone (`bumped`) is 64 cell hashes, and it had been worked out
+// once already. Now it is worked out in `light_find`, where every thread
+// does the same thing at the same time.
+// (Not in the pure voxel view: there `job_out` holds what the camera ray found.)
+fn pixel_found(lp: vec2<u32>, pixel: u32) {
+    let i = pixel * HS;
+    let e1 = hist_cur[i + 1u];
+    let e2 = hist_cur[i + 2u];
+    let ns_tw = job_out[pixel * 3u];
+    let pos_ring = job_out[pixel * 3u + 1u];
+    let starts = job_out[pixel * 3u + 2u];
+    let info = u32(e2.w);
+    var s: Surf;
+    s.ok = e1.w >= 0.0;
+    var rd = pixel_dir(light_sample_px(lp), vec2<f32>(0.5));
+    if (s.ok) {
+        s.pos = pos_ring.xyz;
+        s.ring = u32(pos_ring.w);
+        s.n = e2.xyz;
+        s.ns = ns_tw.xyz;
+        s.foliage = (info & 0xffu) == 14u || (info & 0xffu) == 15u;
+        s.crown = s.foliage && ((info >> 9u) & 1u) == 0u;
+        s.lift = starts.x;
+        s.t_min = starts.y;
+        rd = e1.xyz / e1.w;
+    }
+    px_s = s;
+    px_rel = e1.xyz;
+    px_dist = e1.w;
+    px_info = info;
+    px_grass = hist_cur[i + 4u].y;
+    px_rd = rd;
+    px_tw = ns_tw.w;
+}
+
 // Look up what history holds for the pixel's surface point, and decide
 // whether the pixel sits this frame out (true: it has been stored already).
 fn pixel_history(lp: vec2<u32>) -> bool {
@@ -1171,6 +1227,12 @@ fn light_find(@builtin(global_invocation_id) gid: vec3<u32>) {
     hist_cur[i + 3u] = vec4<f32>(px_h.count, f32(px_h.ok), f32(px_settled), 1.0);
     hist_cur[i + 4u] = vec4<f32>(0.0, px_grass, px_h.busy, px_h.lamp);
     hist_cur[i + 5u] = vec4<f32>(px_h.open, px_h.open_n, 0.0, 0.0);
+    if (params.mode != 1u) {
+        // The rest of the surface, for `pixel_found`.
+        job_out[pixel * 3u] = vec4<f32>(px_s.ns, px_tw);
+        job_out[pixel * 3u + 1u] = vec4<f32>(px_s.pos, f32(px_s.ring));
+        job_out[pixel * 3u + 2u] = vec4<f32>(px_s.lift, px_s.t_min, 0.0, 0.0);
+    }
     let k = atomicAdd(&jobs[0], 1u);
     atomicStore(&jobs[4u + k], pixel);
 }
@@ -1196,8 +1258,10 @@ fn light_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Not the numbers the camera ray was aimed with.
                 rand();
                 rand();
+                pixel_surface(lp);
+            } else {
+                pixel_found(lp, pixel);
             }
-            pixel_surface(lp);
             job_begin(px_s, px_rd, px_tw, lp, px_info, px_rel.y);
             // Is anything falling, or lying, or wet, that a roof would have
             // kept off? Then ask whether this point is under one: every
@@ -1219,7 +1283,7 @@ fn light_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (job_state == J_DONE) {
                 job_out[pixel * 3u] = vec4<f32>(job_light.ind, job_light.vis);
                 job_out[pixel * 3u + 1u] = vec4<f32>(job_refl, job_light.lamp);
-                job_out[pixel * 3u + 2u] = vec4<f32>(mirror_depth, job_open, 0.0, 0.0);
+                job_out[pixel * 3u + 2u] = vec4<f32>(mirror_depth, job_open, job_mirror_shows, 0.0);
             }
         }
         // Deciding what to trace next costs many times what a step does, and
@@ -1273,11 +1337,16 @@ fn light_store(@builtin(global_invocation_id) gid: vec3<u32>) {
     px_settled = e3.z > 0.5;
     let o0 = job_out[pixel * 3u];
     let o1 = job_out[pixel * 3u + 1u];
-    mirror_depth = job_out[pixel * 3u + 2u].x;
-    px_open = job_out[pixel * 3u + 2u].y;
+    let o2 = job_out[pixel * 3u + 2u];
+    mirror_depth = o2.x;
+    px_open = o2.y;
+    var refl = o1.xyz;
+    if (o2.z > 0.5) {
+        refl = mirrored_sky(refl, o2.z > 1.5);
+    }
     var light: Light;
     light.ind = o0.xyz;
     light.vis = o0.w;
     light.lamp = o1.w;
-    pixel_store(lp, light, o1.xyz);
+    pixel_store(lp, light, refl);
 }
