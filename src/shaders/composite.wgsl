@@ -604,14 +604,14 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tilt = water_slope;
     if (tw > 0.0) {
         var depth = select(g1.w - tw, 1.0e5, g1.w <= 0.0);
-        // Running water (voxels, flow.rs) is tinted as if 25 cm deeper than it is:
+        // Running water (voxels, flow.rs) is tinted as if 45 cm deeper than it is:
         // a film of a centimetre or two could not be seen at all otherwise. And at its
         // edge it thins out to nothing over its last 5 cm of depth, so that it meets
         // the ground in a soft line and not along the edges of its mesh.
         var shore = 1.0;
         if (flow.x > 0.5) {
             shore = smoothstep(0.0, 5.0, depth);
-            depth += 25.0;
+            depth += 45.0;
         }
         let through = exp(-depth * vec3<f32>(0.0110, 0.0042, 0.0034));
         let murk = vec3<f32>(0.015, 0.085, 0.10) * (sun_c * max(sun.y, 0.0) * 0.35 + sky_up * 0.6);
@@ -621,6 +621,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         // ---- A river: its ripples run with the water, and it foams where it is fast for its depth.
         var white = 0.0;
         var relief = 1.0;
+        var matt = 0.0;
         if (flow.x > 0.5) {
             let speed = length(flow.yz);
             let down = flow.yz / max(speed, 1.0);
@@ -628,8 +629,17 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // carried for `STREAM_BEAT` seconds and then put back, half a
             // beat apart, and the two are cross-faded: so it moves with the
             // water for ever without being pulled out of shape.
+            // (Everywhere at the same moment. Each place at its own time, by noise, was tried:
+            // where that time changes from place to place the copies are carried by unlike
+            // amounts, and the foam was squeezed into thin lines like a map's contours.)
+            let w = cam_xz() + rd.xz * tw;
             let beat = fract(vec2<f32>(params.prev_right.w / STREAM_BEAT) + vec2<f32>(0.0, 0.5));
-            let share = 1.0 - abs(2.0 * beat - 1.0);
+            let lin = 1.0 - abs(2.0 * beat - 1.0);
+            let share = lin;
+            // (For the foam the two copies are weighed so that their mix keeps the contrast
+            // of one: two unlike patterns, half and half, make a flatter one, and the whole
+            // stream was seen to beat, paler every 0.7 s.)
+            let even = lin / length(lin);
             let cell = params.rings[0].cell;
             let at = params.rings[0].cam + rd * (tw / cell);
             let c0 = flow.yz * ((beat.x - 0.5) * STREAM_BEAT) / cell;
@@ -639,7 +649,11 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // (Rougher the faster it runs.)
             let rough = 1.0 + speed / 70.0;
             // (On the river's own slope, which in a fall is steep.)
-            nw = normalize(vec3<f32>((n0.xz * share.x + n1.xz * share.y) * rough - tilt, 1.0).xzy);
+            // (The two copies weighed as for the foam: half and half the ripples were flatter, and beat too.)
+            // (The surface's own slope counts for less the shallower the water: at its very edge
+            // the surface is bent down to meet the ground, and mirrored another part of the sky
+            // than the stream beside it: a band along the shore with a hard inner edge.)
+            nw = normalize(vec3<f32>((n0.xz * even.x + n1.xz * even.y) * rough - tilt * smoothstep(47.0, 65.0, depth), 1.0).xzy);
             // How deep it is straight down, and how fast for that depth (the
             // Froude number: above 1 the water shoots, breaks and turns white).
             let deep = max(depth * abs(rd.y), 2.0);
@@ -651,40 +665,53 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // in the picture, every step between two cells of water was a white triangle.)
             // (0 to 0.5: the surface, how white; above: the sheet of a fall, how far down it.)
             let falling = select(clamp(flow.w * 2.0, 0.0, 1.0), 1.0, flow.w > 0.5);
+            // (How much it is the sheet of a fall, for the foam's pattern.)
+            let sheet = clamp((flow.w - 0.75) * 4.0, 0.0, 1.0);
             // (Never quite all of it: at 1 the foam's own streaks are gone and a rapid is a
             // white sheet. And fast shallow water counts for little here: the water's depth
             // is that of cells of 16 cm, drawn at least half a cell deep, not the stream's.)
-            let amount = clamp(falling * 0.82 + smoothstep(0.9, 2.6, shooting) * 0.3, 0.0, 0.88);
-            // The foam's own pattern, out of the clouds' noise, which has three
-            // dimensions: in a fall it is fixed in space across the face and
-            // slides down it; on the stream it is carried by the water (twice,
-            // half a beat apart, as above) and changes slowly as it goes. It
-            // does not turn with the water's direction: laid along the flow,
-            // it broke wherever the direction changed from one patch to the next.
-            let w = cam_xz() + rd.xz * tw;
+            // (And shallow water foams for its speed only from 5 cm deep, fully from 20 cm:
+            // at the water's very edge, a film on the ground, the least speed counted as
+            // shooting, and the shore was lined with foam. What the water itself says is
+            // white, a rapid or a fall, is white whatever is under it: a fall hangs a hand
+            // from the rock behind it.)
+            let off_shore = smoothstep(50.0, 65.0, depth);
+            let amount = clamp(falling * 0.82 + smoothstep(0.9, 2.6, shooting) * 0.3 * off_shore, 0.0, 0.88);
+            // The foam's own pattern. What is wanted is what a photograph of white water
+            // shows: mostly white, with an uneven grain in it.
+            // It is the same pattern on the stream as in a fall (`froth`: the clouds' noise at
+            // two sizes). In a fall it is fixed in space across the face and slides down it.
+            // On the stream it is carried by the water (twice, half a beat apart, as above),
+            // changing slowly as it goes, and that is all: not drawn out along the flow.
+            // (Smeared along the flow, as a shutter left open would, it was bands.)
+            // The pattern's mean, 0.58, is taken off before the two copies are mixed: their
+            // weights add up to more in the middle of a beat than at its ends, and what was
+            // left of the mean made all the foam swell and shrink with the beat.
             let high = cam_alt() + rd.y * tw;
             let now = params.prev_right.w;
-            // And it has relief: it is looked up a second time a little way
-            // towards the sun, and where it is higher there, this side is in
-            // its shade. (Flat white, the foam was a sheet of paper.)
-            let to_sun = normalize(sun + vec3<f32>(0.0, 0.3, 0.0)) * 5.0;
-            var streaks = 0.0;
-            var sunward = 0.0;
-            for (var k = 0; k < 2; k++) {
-                let lee = f32(k) * to_sun;
-                let pf = vec3<f32>((w.x + lee.x) / 62.0, (high + lee.y + now * 300.0) / 230.0, (w.y + lee.z) / 62.0);
-                var run = 0.0;
-                for (var j = 0; j < 2; j++) {
-                    let q = w + lee.xz - flow.yz * ((beat[j] - 0.5) * STREAM_BEAT);
-                    run += froth(vec3<f32>(q.x / 75.0, now * 0.12 + f32(j) * 0.5, q.y / 75.0)) * share[j];
-                }
-                let f = mix(run, froth(pf), falling);
-                if (k == 0) { streaks = f; } else { sunward = f; }
+            // It is carried the way the water goes but at one speed everywhere, 70 cm/s: by the
+            // water's own speed, which doubles over a step and halves after it, the pattern
+            // was squeezed along the stream wherever the water slowed, into bars across it.
+            let carry = down * 70.0 * smoothstep(2.0, 12.0, speed);
+            var run = 0.0;
+            for (var j = 0; j < 2; j++) {
+                let q = w - carry * ((beat[j] - 0.5) * STREAM_BEAT);
+                run += (froth(vec3<f32>(q.x / 62.0, now * 0.12 + f32(j) * 0.5, q.y / 62.0)) - 0.58) * even[j];
             }
-            relief = clamp(0.82 + (streaks - sunward) * 1.6, 0.5, 1.15) * (0.8 + 0.25 * streaks);
-            white = smoothstep(1.0 - amount, 1.25 - 0.6 * amount, streaks) * min(amount * 3.0, 1.0);
+            let pf = vec3<f32>(w.x / 62.0, (high + now * 300.0) / 230.0, w.y / 62.0);
+            let grain = mix(run, froth(pf) - 0.58, sheet);
+            // All white where there is much foam, with the grain as light and shade in it;
+            // streaks of white where there is less.
+            relief = clamp(0.92 + grain * (0.9 + 1.3 * sheet), 0.5, 1.15);
+            white = clamp(amount * 1.7 - 0.45 + grain * 1.6, 0.0, 1.0) * min(amount * 3.0, 1.0);
+            // A fall is foam all through, not a mirror with foam on it: at least four fifths
+            // white, and it mirrors nothing (see `fres` below). As a mirror, a sheet that
+            // stands upright showed the sky and the far bank smeared down its strands, blue
+            // and see-through from close by.
+            white = max(white, sheet * 0.8);
+            matt = sheet;
         }
-        let fres = 0.02 + 0.98 * pow(1.0 - max(dot(-rd, nw), 0.0), 5.0);
+        let fres = (0.02 + 0.98 * pow(1.0 - max(dot(-rd, nw), 0.0), 5.0)) * (1.0 - matt);
         // Ripples bend the mirror image. A wavelet tilted toward you shows
         // what a flat mirror shows further down the screen, one tilted
         // sideways what it shows to that side: so the flat image is looked

@@ -712,7 +712,7 @@ impl Streamer {
     pub fn pump(&mut self, gpu: &mut Renderer, budget: Duration) -> bool {
         // The running water's surface, when the simulation has a new one (flow.rs).
         if let Some(m) = crate::flow::take_mesh() {
-            gpu.set_flow(&m.verts, &m.idx, &m.inst, m.draws);
+            gpu.set_volume(&m.fill, &m.kind, &m.boxes);
         }
         let t0 = Instant::now();
         let mut changed = false;

@@ -77,6 +77,10 @@ pub struct Params {
     pub sky: [[f32; 4]; 5],
     /// The pictures of the rivers (water.rs): for each, its corner from the camera
     /// (x, z; cm), a texel's size (cm) and how many texels it has to a side.
+    /// The volume the running water is drawn from (flow.rs): its corner from the camera (cm) and a cell's
+    /// size (cm); and the same corner in the world, in cells (wrapped: only the noise on the water uses it).
+    pub vol: [f32; 4],
+    pub vol_at: [f32; 4],
     pub rings: [RingU; MAX_RINGS],
 }
 
@@ -209,8 +213,13 @@ pub struct Renderer {
     inst_buf: wgpu::Buffer,
     /// The running water's surface (flow.rs): vertices, indices, an instance
     /// per chunk of water, and the draws (first index, count, first vertex, instance).
-    flow_bufs: Option<[wgpu::Buffer; 3]>,
-    flow_draws: Vec<(u32, u32, i32, u32)>,
+    /// Running water (water_vol.wgsl): how full each cell near the camera is, what the water is
+    /// like there, and a box for each cell with a piece of the surface in it.
+    vol_tex: [wgpu::Texture; 2],
+    vol_bg: wgpu::BindGroup,
+    vol_pipeline: wgpu::RenderPipeline,
+    vol_boxes: Option<wgpu::Buffer>,
+    vol_count: u32,
     /// One draw record per visible chunk, so all chunks go to the GPU in one
     /// call. None if the GPU cannot do that (or VOXEL_NO_BATCH is set): then
     /// each chunk is its own draw call.
@@ -577,6 +586,95 @@ impl Renderer {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() }],
         });
 
+        // Running water, out of a volume: see water_vol.wgsl.
+        let vol_tex = [(crate::flow::VOL, wgpu::TextureFormat::R8Unorm), (crate::flow::VOL.map(|n| n / 2), wgpu::TextureFormat::Rgba8Unorm)].map(|(n, format)| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("running water"),
+                size: wgpu::Extent3d { width: n[0] as u32, height: n[1] as u32, depth_or_array_layers: n[2] as u32 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            })
+        });
+        let vol_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("running water sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let tex3d = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+            count: None,
+        };
+        let samp = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let vol_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("running water bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT), tex3d(1), tex3d(2), samp(3), tex3d(4), samp(5)],
+        });
+        let vol_views = [vol_tex[0].create_view(&Default::default()), vol_tex[1].create_view(&Default::default())];
+        let vol_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("running water bg"),
+            layout: &vol_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vol_views[0]) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&vol_views[1]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&vol_samp) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&cloud_noise) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&detail.1) },
+            ],
+        });
+        let vol_module = shader_module(&device, "running water", shader(&[include_str!("shaders/water_vol.wgsl")]));
+        let vol_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("running water layout"),
+            bind_group_layouts: &[Some(&vol_bgl)],
+            immediate_size: 0,
+        });
+        // (The far sides of the boxes are drawn, so that a box the camera stands in is drawn too;
+        // each pixel writes the depth of the water it finds, not the box's.)
+        let vol_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("running water"),
+            layout: Some(&vol_layout),
+            vertex: wgpu::VertexState {
+                module: &vol_module,
+                entry_point: Some("vs_vol"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &vol_module,
+                entry_point: Some("fs_vol"),
+                compilation_options: Default::default(),
+                targets: &[Some(GPOS_FORMAT.into())],
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let surface = surface.map(|surface| {
             let caps = surface.get_capabilities(&adapter);
             let format = caps.formats.iter().copied().find(|f| f.remove_srgb_suffix() != *f).unwrap_or(caps.formats[0]);
@@ -647,8 +745,11 @@ impl Renderer {
             verts_buf,
             idx_buf,
             inst_buf,
-            flow_bufs: None,
-            flow_draws: Vec::new(),
+            vol_tex,
+            vol_bg,
+            vol_pipeline,
+            vol_boxes: None,
+            vol_count: 0,
             indirect_buf,
             mesh_pipeline,
             water_pipeline,
@@ -1011,28 +1112,31 @@ impl Renderer {
             self.queue.write_buffer(&self.idx_buf, first as u64 * 2, bytemuck::cast_slice(&v));
         }
     }
-    /// Replaces the running water's surface.
-    pub fn set_flow(&mut self, verts: &[Vert], idx: &[u16], inst: &[[i32; 4]], draws: Vec<(u32, u32, i32, u32)>) {
-        self.flow_draws = draws;
-        if self.flow_draws.is_empty() {
+    /// Replaces the running water: how full the cells are, what the water in them is like, and the boxes to draw.
+    pub fn set_volume(&mut self, fill: &[u8], kind: &[u8], boxes: &[[f32; 4]]) {
+        let n = crate::flow::VOL.map(|n| n as u32);
+        for (tex, data, n, bytes) in [(&self.vol_tex[0], fill, n, 1), (&self.vol_tex[1], kind, n.map(|n| n / 2), 4)] {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n[0] * bytes), rows_per_image: Some(n[1]) },
+                wgpu::Extent3d { width: n[0], height: n[1], depth_or_array_layers: n[2] },
+            );
+        }
+        self.vol_count = boxes.len() as u32;
+        if boxes.is_empty() {
             return;
         }
-        let mut idx = idx.to_vec();
-        if idx.len() % 2 == 1 {
-            idx.push(0);
-        }
-        let data: [&[u8]; 3] = [bytemuck::cast_slice(verts), bytemuck::cast_slice(&idx), bytemuck::cast_slice(inst)];
-        let fits = self.flow_bufs.as_ref().is_some_and(|b| (0..3).all(|i| b[i].size() >= data[i].len() as u64));
-        if !fits {
-            let usage = [VERT_USAGE, IDX_USAGE, VERT_USAGE];
-            self.flow_bufs = Some(std::array::from_fn(|i| {
-                self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("running water"), size: (data[i].len() as u64 * 3 / 2).next_multiple_of(4).max(1024), usage: usage[i], mapped_at_creation: false })
+        let data: &[u8] = bytemuck::cast_slice(boxes);
+        if !self.vol_boxes.as_ref().is_some_and(|b| b.size() >= data.len() as u64) {
+            self.vol_boxes = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("running water boxes"),
+                size: (data.len() as u64 * 3 / 2).next_multiple_of(16),
+                usage: VERT_USAGE,
+                mapped_at_creation: false,
             }));
         }
-        let bufs = self.flow_bufs.as_ref().unwrap();
-        for i in 0..3 {
-            self.queue.write_buffer(&bufs[i], 0, data[i]);
-        }
+        self.queue.write_buffer(self.vol_boxes.as_ref().unwrap(), 0, data);
     }
     pub fn write_instance(&self, slot: usize, data: [i32; 4]) {
         self.queue.write_buffer(&self.inst_buf, slot as u64 * 16, bytemuck::cast_slice(&data));
@@ -1224,15 +1328,11 @@ impl Renderer {
                     }
                 }
             }
-            if let Some(bufs) = self.flow_bufs.as_ref().filter(|_| !self.flow_draws.is_empty()) {
-                pass.set_pipeline(&self.water_pipeline);
-                pass.set_bind_group(0, &self.mesh_bg, &[]);
-                pass.set_vertex_buffer(0, bufs[0].slice(..));
-                pass.set_vertex_buffer(1, bufs[2].slice(..));
-                pass.set_index_buffer(bufs[1].slice(..), wgpu::IndexFormat::Uint16);
-                for &(first, count, base, inst) in &self.flow_draws {
-                    pass.draw_indexed(first..first + count, base, inst..inst + 1);
-                }
+            if let Some(boxes) = self.vol_boxes.as_ref().filter(|_| self.vol_count > 0) {
+                pass.set_pipeline(&self.vol_pipeline);
+                pass.set_bind_group(0, &self.vol_bg, &[]);
+                pass.set_vertex_buffer(0, boxes.slice(..));
+                pass.draw(0..36, 0..self.vol_count);
             }
         }
         if let Some(view) = self.occl_view {

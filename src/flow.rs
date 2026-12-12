@@ -20,10 +20,10 @@
 //! It runs on a thread of its own, 240 ticks to a second, and hands the
 //! renderer a mesh of its surface (see `Sim::mesh`) ten times a second.
 
-use crate::chunk::{self, Mask, Op, Vert};
+use crate::chunk::{self, Mask, Op};
 use crate::edits::OpLog;
 use crate::terrain as t;
-use glam::{DVec3, IVec3, Vec3, Vec4};
+use glam::{DVec3, IVec3, Vec3};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -127,11 +127,18 @@ enum Solid {
 /// index count, first vertex and instance.
 #[derive(Default)]
 pub struct FlowMesh {
-    pub verts: Vec<Vert>,
-    pub idx: Vec<u16>,
-    pub inst: Vec<[i32; 4]>,
-    pub draws: Vec<(u32, u32, i32, u32)>,
+    /// How full each cell of the volume is (0 to 255), x first, then y, then z.
+    pub fill: Vec<u8>,
+    /// For each 2 x 2 x 2 cells: the water's velocity (x, z; 128 is none), how white, how much a fall.
+    pub kind: Vec<u8>,
+    /// The boxes to draw: the middle of each, in cells from the volume's corner.
+    pub boxes: Vec<[f32; 4]>,
+    /// The volume's corner, in cells of the world.
+    pub origin: IVec3,
 }
+
+/// The volume's size, cells: 41 m by 20 m by 41 m round the camera.
+pub const VOL: [i32; 3] = [256, 128, 256];
 
 pub struct Sim {
     ops: Arc<RwLock<OpLog>>,
@@ -143,8 +150,14 @@ pub struct Sim {
     fades: HashMap<(u64, usize), f32>,
     /// How white the water was drawn at each corner of the grid last time: see `mesh`.
     whites: Map<f32>,
+    /// The volume as it was last given for drawing (its corner, how full, what like), and the
+    /// cells a box is drawn round with how many more pictures each is kept for.
+    shown: Option<(IVec3, Vec<u8>, Vec<u8>)>,
+    boxed: Map<u8>,
     /// What `geo` found for a cell: open sides, and the sides towards the nearest drop << 8.
     geos: Map<u16>,
+    /// The cell the camera is in.
+    eye: IVec3,
     /// For the mesh: the floor in a column near a row, if there is one within two rows (see `mesh`). Kept
     /// from one mesh to the next and forgotten with `geos`: asking the ground anew each time took 40 ms.
     floors: Map<Option<i32>>,
@@ -175,7 +188,7 @@ fn stable(total: f32) -> f32 {
 
 impl Sim {
     pub fn new(ops: Arc<RwLock<OpLog>>) -> Self {
-        Sim { ops, cells: Map::default(), cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), floors: Map::default(), geos: Map::default(), tiles: HashMap::new(), centre: None, lake: (t::WATER as i32).div_euclid(S), tick_ms: 0.0, since: 24, tally: [0.0; 5], mesh_ms: 0.0 }
+        Sim { ops, cells: Map::default(), cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), shown: None, boxed: Map::default(), floors: Map::default(), eye: IVec3::ZERO, geos: Map::default(), tiles: HashMap::new(), centre: None, lake: (t::WATER as i32).div_euclid(S), tick_ms: 0.0, since: 24, tally: [0.0; 5], mesh_ms: 0.0 }
     }
 
     pub fn cells(&self) -> usize {
@@ -281,6 +294,7 @@ impl Sim {
     /// The camera is here (cm): chunk columns that come within reach get
     /// the generated rivers' water, those that leave lose theirs.
     pub fn camera(&mut self, cam: DVec3) {
+        self.eye = (cam / S as f64).floor().as_ivec3();
         let c = (((cam.x / S as f64).floor() as i32) >> 6, ((cam.z / S as f64).floor() as i32) >> 6);
         if self.centre == Some(c) || t::scene() != t::Scene::World {
             return;
@@ -548,9 +562,8 @@ impl Sim {
     ///   from the lip down to the water or the rock below: a fall. (The
     ///   falling water itself is a little in each cell on the way down, too
     ///   little to draw, which left a fall as a few squares at its top.)
-    pub fn mesh(&mut self, ring: u32) -> FlowMesh {
+    pub fn mesh(&mut self, _ring: u32) -> FlowMesh {
         let began = std::time::Instant::now();
-        let mut out = FlowMesh::default();
         // (Lent to the closures below, so that `solid` can be asked meanwhile.)
         let mut cells = std::mem::take(&mut self.cells);
         // Which cells are drawn. Thin water running over ground comes in pulses and
@@ -574,6 +587,7 @@ impl Sim {
         let was_white = std::mem::take(&mut self.whites);
         let whiten = 1.0 - 0.8f32.powf(self.since as f32 / 24.0);
         let whites: std::cell::RefCell<Map<f32>> = Default::default();
+        let settle = 1.0 - 0.6f32.powf(self.since as f32 / 24.0);
         self.since = 0;
         for c in cells.values_mut() {
             c.seen += (c.m - c.seen) * follow;
@@ -661,111 +675,6 @@ impl Sim {
         // (Near: within one row, for whether the water goes on to the next column or falls there.)
         let near = |x: i32, y: i32, z: i32| within(x, y, z, 1).map(|s| (s.0, s.1, s.2));
         let surface = |x: i32, y: i32, z: i32| near(x, y, z).map(|s| s.0);
-        // At a corner of the grid: the water's height (the mean of the four columns
-        // round it that have a surface), and what the shader is told there: the
-        // water's velocity, and how white it is: 0 where the surface lies level or
-        // the water is slow, 1 where it drops two cells and more within two cells'
-        // distance and runs. Velocity and white are taken over the sixteen columns
-        // round the corner and belong to the corner, not to the cell: the water's
-        // amounts and speeds differ from one cell to the next in a pattern of squares
-        // (it is passed on in steps), and so did the foam, as a chessboard.
-        // (The cells water falls from, known once all the falls are, before any corner is asked for.)
-        let lips: std::cell::RefCell<Map<()>> = Default::default();
-        // (And the cells falls land in, with those next to them.)
-        let lands: std::cell::RefCell<Map<()>> = Default::default();
-        // (And the squares of 8 by 8 columns with such a cell in or next to them: most corners are far from any.)
-        let lips_by: std::cell::RefCell<Map<()>> = Default::default();
-        let known: std::cell::RefCell<Map<(Option<f32>, Vec4)>> = Default::default();
-        let corner = |x: i32, y: i32, z: i32| {
-            let k = key(IVec3::new(x, y, z));
-            if let Some(c) = known.borrow().get(&k) {
-                return *c;
-            }
-            let (mut sum, mut n) = (0.0, 0.0);
-            let (mut vx, mut vz, mut all) = (0.0, 0.0, 0.0f32);
-            let mut wet = 0.0;
-            // (For the surface's slope: sums of the heights, the places and their products.)
-            let (mut sh, mut sx, mut sz, mut sxx, mut szz, mut sxh, mut szh) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-            for j in -2..2 {
-                for i in -2..2 {
-                    // (Within two rows here. Within one, a sheet of water on a slope of one in one had
-                    // holes: a cell two rows under the next one up the slope took no part in that one's
-                    // corners, nor that one in its own, and it lay flat under the drawn ground.)
-                    let Some((h, fx, fz, grown)) = within(x + i, y, z + j, 2) else { continue };
-                    wet += grown;
-                    if (-1..1).contains(&i) && (-1..1).contains(&j) {
-                        sum += h;
-                        n += 1.0;
-                    }
-                    (vx, vz, all) = (vx + fx, vz + fz, all + 1.0);
-                    let (px, pz) = (i as f32 + 0.5, j as f32 + 0.5);
-                    (sh, sx, sz, sxx, szz, sxh, szh) = (sh + h, sx + px, sz + pz, sxx + px * px, szz + pz * pz, sxh + px * h, szh + pz * h);
-                }
-            }
-            // How much of the ground round the corner is under water, 0 to 1: of the 36
-            // columns round it. The shader ends the water where that passes about a third,
-            // along a line that noise makes uneven (`fs_water`): a shore rounder and finer
-            // than the squares of the cells, which is what it was, and up to a cell
-            // further out: the mesh goes on one cell beyond the water for it (below).
-            let mut cover = 1.0;
-            if wet < 15.99 {
-                for j in -3..3 {
-                    for i in -3..3 {
-                        if !((-2..2).contains(&i) && (-2..2).contains(&j)) {
-                            wet += within(x + i, y, z + j, 2).map_or(0.0, |s| s.3);
-                        }
-                    }
-                }
-                cover = wet / 36.0;
-            }
-            let (vx, vz) = (vx / all.max(1.0), vz / all.max(1.0));
-            // The slope: of the plane that fits the heights of those columns best. (It was
-            // the highest less the lowest of them: on an even slope that is one step or two,
-            // by where the corner lies on the stairs of cells, and the foam was in lozenges.)
-            let along = |sp: f32, spp: f32, sph: f32| {
-                let spread = spp - sp * sp / all.max(1.0);
-                if spread > 0.5 { (sph - sp * sh / all) / spread } else { 0.0 }
-            };
-            let slope = along(sx, sxx, sxh).hypot(along(sz, szz, szh));
-            let white = ((slope - 0.3) / 0.5).clamp(0.0, 1.0) * ((vx.hypot(vz) - 10.0) / 40.0).clamp(0.0, 1.0);
-            let white = was_white.get(&k).map_or(white, |w| w + (white - w) * whiten);
-            whites.borrow_mut().insert(k, white);
-            // On a slope the water is drawn higher: the ground that is drawn rises within
-            // a cell, by up to the slope, above the floor the water is counted from.
-            let lift = 0.4 * slope.min(1.2);
-            // The water whitens as it comes to the lip of a fall, over two cells: all
-            // white at the lip, as the sheet is. (Clear to the very edge and then a
-            // white sheet, the fall began at a ruled line.)
-            let white = if !lips_by.borrow().contains_key(&key(IVec3::new(x >> 3, 0, z >> 3))) {
-                white
-            } else {
-                let lips = lips.borrow();
-                let mut by = 0.0f32;
-                for j in -2..2 {
-                    for i in -2..2 {
-                        if (y - 1..=y + 1).any(|yy| lips.contains_key(&key(IVec3::new(x + i, yy, z + j)))) {
-                            by += if (-1..1).contains(&i) && (-1..1).contains(&j) { 1.0 } else { 0.25 };
-                        }
-                    }
-                }
-                // And where a fall lands the water is white, less so further off: the sheet
-                // does not end at a line on clear water.
-                let lands = lands.borrow();
-                let mut under = 0.0f32;
-                for j in -2..2 {
-                    for i in -2..2 {
-                        if lands.contains_key(&key(IVec3::new(x + i, y, z + j))) {
-                            under += if (-1..1).contains(&i) && (-1..1).contains(&j) { 0.5 } else { 0.125 };
-                        }
-                    }
-                }
-                white.max(by.min(1.0)).max(0.9 * under.min(1.0))
-            };
-            // (The white of the surface is said as 0 to 0.5; a fall's sheet says 0.5 to 1: how far down it one is.)
-            let c = ((n > 0.0).then(|| sum / n + lift), Vec4::new((vx / chunk::WATER_SPEED).clamp(-1.0, 1.0), (vz / chunk::WATER_SPEED).clamp(-1.0, 1.0), white * 0.5, cover));
-            known.borrow_mut().insert(k, c);
-            c
-        };
         // Does water go over the edge of cell v on side n?
         let lip_now = |sim: &mut Sim, v: IVec3, n: usize| {
             let Some(c) = cells.get(&key(v)) else { return false };
@@ -784,50 +693,6 @@ impl Sim {
                 && cells.get(&key(v)).is_some_and(|c| c.open >> n & 1 == 1)
                 && surface(q.x, v.y, q.z).is_none()
                 && !sim.solid(q - IVec3::Y)
-        };
-        // If it does: how far down it falls (the height of what it lands on), and how
-        // far out from this lip that is, cells. Where it lands on a ledge and goes
-        // straight on over the ledge's own lip (within two cells), that is the same
-        // fall: it goes on to the foot of the next, and the ledge's lip has none of
-        // its own (`under`). Each ledge with a fall of its own made a cliff's fall a
-        // pile of cushions.
-        let under: std::cell::RefCell<std::collections::HashSet<(u64, usize)>> = Default::default();
-        let fall = |sim: &mut Sim, v: IVec3, n: usize| {
-            if !lip(sim, v, n) {
-                return None;
-            }
-            let (mut from, mut out) = (v, 0.0);
-            'ledges: for _ in 0..12 {
-                let q = from + DIRS[n];
-                for y in (from.y - 60..from.y).rev() {
-                    let p = IVec3::new(q.x, y, q.z);
-                    if let Some(h) = top(p) {
-                        for step in 0..3 {
-                            let w = p + DIRS[n] * step;
-                            if lip(sim, w, n) {
-                                under.borrow_mut().insert((key(w), n));
-                                (from, out) = (w, out + step as f32 + 1.0);
-                                continue 'ledges;
-                            }
-                        }
-                        return Some((h, out));
-                    }
-                    if sim.solid(p) {
-                        return Some((y as f32 + 1.0, out));
-                    }
-                }
-                return Some(((from.y - 60) as f32, out));
-            }
-            Some((from.y as f32, out))
-        };
-        let fallen: std::cell::RefCell<HashMap<(u64, usize), Option<(f32, f32)>>> = Default::default();
-        let falls = |sim: &mut Sim, v: IVec3, n: usize| {
-            if let Some(f) = fallen.borrow().get(&(key(v), n)) {
-                return *f;
-            }
-            let f = fall(sim, v, n);
-            fallen.borrow_mut().insert((key(v), n), f);
-            f
         };
         // A fall comes into view over a second and a half and goes out of it as slowly
         // (the shader thins it out to nothing: `fs_water`), like the cells: whether
@@ -853,215 +718,230 @@ impl Sim {
             }
             fades.borrow_mut().retain(|k, _| kept.contains(k));
         }
-        let mut by_chunk: HashMap<IVec3, Vec<(IVec3, Cell, f32)>> = HashMap::new();
-        for (&k, c) in &cells {
+        // ---- The volume: how full each cell near the camera is, and what the water there is like.
+        let size = IVec3::from_array(VOL);
+        let origin = (self.eye - size / 2).div_euclid(IVec3::splat(8)) * 8;
+        let place = |p: IVec3| {
+            let q = p - origin;
+            (q.cmpge(IVec3::ZERO).all() && q.cmplt(size).all()).then(|| (q.x + size.x * (q.y + size.y * q.z)) as usize)
+        };
+        let mut fill = vec![0u8; (size.x * size.y * size.z) as usize];
+        // (128, 128: no velocity.)
+        let mut kind: Vec<u8> = [128u8, 128, 0, 0].repeat((size.x * size.y * size.z / 8) as usize);
+        // (A box is drawn for 12 more pictures of the water after the surface left it: the water
+        // in it is still fading out, see `ease`.)
+        let mut boxed = std::mem::take(&mut self.boxed);
+        boxed.retain(|_, life| {
+            *life = life.saturating_sub(if settle > 0.9 { 255 } else { 1 });
+            *life > 0
+        });
+        // A column of water up to height h. Not "how full each cell is": half at the surface and
+        // half a cell's worth more for each cell of depth (less for each cell above), so that read
+        // between the cells the value passes one half at h exactly, and between two columns at a
+        // height that goes evenly from one to the other. (With the share of each cell that is
+        // filled, the surface read between the cells rose in an S from one cell to the next as the
+        // water did evenly: a slope of water was terraces, one per 16 cm of height.)
+        let mut column = |x: i32, z: i32, h: f32| {
+            let top = h.floor() as i32;
+            for y in top - 4..=top + 1 {
+                if let Some(i) = place(IVec3::new(x, y, z)) {
+                    fill[i] = fill[i].max(((0.5 + (h - (y as f32 + 0.5)) * 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                }
+            }
+        };
+        // What the water is like at p: its velocity (if said), no less white than `white`, no less a fall than `fall`.
+        // (A velocity said `true` is the water's own there; said `false` it is a neighbour's, lent
+        // to a place that has none of its own.)
+        let mut owned = vec![false; kind.len() / 4];
+        let mut say = |p: IVec3, vel: Option<(f32, f32, bool)>, white: f32, fall: f32| {
+            let Some(_) = place(p) else { return };
+            let q = (p - origin) / 2;
+            let i = ((q.x + size.x / 2 * (q.y + size.y / 2 * q.z)) * 4) as usize;
+            if let Some((vx, vz, own)) = vel.filter(|v| v.2 || !owned[i / 4]) {
+                kind[i] = (128.0 + 127.0 * (vx / chunk::WATER_SPEED).clamp(-1.0, 1.0)) as u8;
+                kind[i + 1] = (128.0 + 127.0 * (vz / chunk::WATER_SPEED).clamp(-1.0, 1.0)) as u8;
+                owned[i / 4] |= own;
+            }
+            kind[i + 2] = kind[i + 2].max((white.clamp(0.0, 1.0) * 255.0) as u8);
+            kind[i + 3] = kind[i + 3].max((fall.clamp(0.0, 1.0) * 255.0) as u8);
+        };
+        // A box to draw round a place where the surface is.
+        let mut cube = |c: Vec3| {
+            let at = c - origin.as_vec3();
+            if at.cmpgt(Vec3::ONE).all() && at.cmplt(size.as_vec3() - 1.0).all() {
+                boxed.insert(key(c.floor().as_ivec3()), 12u8);
+            }
+        };
+        // The falls: from each lip, the cell beyond it and those under that one, down to what the
+        // water lands on, hold a curtain of water (not full: read between the cells it is two thirds
+        // of a cell thick), which the shader frays into strands. White at the lip and where it lands.
+        let mut lipped: Map<f32> = Map::default();
+        let mut landed: Vec<IVec3> = Vec::new();
+        let mut curtains: Vec<(IVec3, f32)> = Vec::new();
+        for &k in tops.keys() {
             let v = unkey(k);
-            if let Some(t) = top(v) {
-                by_chunk.entry(v.div_euclid(IVec3::splat(t::CHUNK))).or_default().push((v, *c, t));
-                // (All the falls first: which lips are part of a fall from higher up must be known before any is drawn.)
-                for n in 0..4 {
-                    if let Some((foot, out)) = falls(self, v, n) {
-                        lips.borrow_mut().insert(k, ());
-                        let land = (v + DIRS[n] * (1 + out as i32)).with_y((foot - 0.01).floor() as i32);
-                        for (i, j) in (-1..=1).flat_map(|i| (-1..=1).map(move |j| (i, j))) {
-                            lips_by.borrow_mut().insert(key(IVec3::new((v.x >> 3) + i, 0, (v.z >> 3) + j)), ());
-                            lips_by.borrow_mut().insert(key(IVec3::new((land.x >> 3) + i, 0, (land.z >> 3) + j)), ());
-                            for y in -1..=1 {
-                                lands.borrow_mut().insert(key(land + IVec3::new(i, y, j)), ());
-                            }
-                        }
+            for n in 0..4 {
+                if !lip(self, v, n) {
+                    continue;
+                }
+                let fade = fades.borrow().get(&(k, n)).copied().unwrap_or(1.0);
+                let q = v + DIRS[n];
+                let mut hung = vec![(q, fade)];
+                let mut land = None;
+                for y in (v.y - 120..v.y).rev() {
+                    let p = q.with_y(y);
+                    if top(p).is_some() || self.solid(p) {
+                        land = Some(p);
+                        break;
                     }
+                    hung.push((p, fade));
+                }
+                // (A step of one or two cells is no fall: the surface, evened out, slopes down
+                // it already, and its foam is the stream's, which runs with the water. As
+                // curtains, a rapid was a string of round white blobs, one per step.)
+                // (Nor is its lip made white: on an even slope there is such a step every 16 cm
+                // of height, each a line of cells across the stream, and the foam was even
+                // white bars across it. The slope of the surface makes a rapid white.)
+                if hung.len() <= 2 {
+                    continue;
+                }
+                lipped.insert(k, 1.0);
+                landed.extend(land);
+                curtains.extend(hung);
+            }
+        }
+        // The surface: each column's height is evened out with the eight round it (those that have a
+        // surface within two rows): the cells' own heights are stairs on a slope.
+        // The water's velocity, column by column: each cell's own is what went through it in
+        // one tick over what it holds, which differs wildly from a cell to the next (one runs
+        // at 80 cm/s beside one at 20). The foam and the ripples are carried by this velocity
+        // (composite.wgsl): where it changes over 16 cm they are squeezed into bars across the
+        // stream. So it is evened out over 5 x 5 columns (80 cm).
+        // And with it the surface's slope there, which makes the water white: taken over six
+        // columns (the cells' heights are stairs: over two, the slope was nil on each tread
+        // and steep at each riser, and the foam was bars across the stream, one per stair),
+        // and evened out like the velocity.
+        let own_speed: Map<(f32, f32, f32, f32)> = tops.iter().map(|(&k, &own)| {
+            let c = &cells[&k];
+            let v = unkey(k);
+            let per = S as f32 * TICKS / c.m.clamp(0.2, 1.0);
+            let at = |i: i32, j: i32| within(v.x + i, v.y, v.z + j, 4).map_or(own, |s| s.0);
+            (key(v.with_y(0)), (c.fx * per, c.fz * per, (at(3, 0) - at(-3, 0)) / 6.0, (at(0, 3) - at(0, -3)) / 6.0))
+        }).collect();
+        let mut beyond: Map<f32> = Map::default();
+        let mut lent: Vec<(IVec3, f32, f32)> = Vec::new();
+        for (&k, _) in &tops {
+            let v = unkey(k);
+            let (mut sum, mut weight) = (0.0, 0.0);
+            for (i, j) in (-1..=1).flat_map(|j| (-1..=1).map(move |i| (i, j))) {
+                if let Some(s) = within(v.x + i, v.y, v.z + j, 2) {
+                    let w = [1.0, 2.0, 1.0][(i + 1) as usize] * [1.0, 2.0, 1.0][(j + 1) as usize];
+                    (sum, weight) = (sum + s.0 * w, weight + w);
+                }
+            }
+            let h = sum / weight;
+            column(v.x, v.z, h);
+            cube(Vec3::new(v.x as f32 + 0.5, h, v.z as f32 + 0.5));
+            // The water goes on one column beyond the last that holds any, 0.4 of a cell lower
+            // (as water bends over an edge, and thins out on a shore): the smoothing shows more
+            // water than there is, not less; the ground that is drawn cuts it where it stands higher.
+            for (i, j) in (-1..=1).flat_map(|j| (-1..=1).map(move |i| (i, j))) {
+                if within(v.x + i, v.y, v.z + j, 2).is_none() {
+                    let low = h - 0.4;
+                    let e = beyond.entry(key(IVec3::new(v.x + i, low.floor() as i32, v.z + j))).or_insert(low);
+                    *e = e.max(low);
+                }
+            }
+            // How white: by the slope of the (evened) surface where the water moves; all white at a
+            // lip. Followed over half a second: redone ten times a second it flickered.
+            let (mut vx, mut vz, mut n, mut sx, mut sz) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for (i, j) in (-2..=2).flat_map(|j| (-2..=2).map(move |i| (i, j))) {
+                if let Some(o) = own_speed.get(&key(IVec3::new(v.x + i, 0, v.z + j))) {
+                    (vx, vz, n, sx, sz) = (vx + o.0, vz + o.1, n + 1.0, sx + o.2, sz + o.3);
+                }
+            }
+            let (vx, vz, sx, sz) = (vx / n, vz / n, sx / n, sz / n);
+            // Which way it runs: down the surface's slope, wherever there is one (above 1 in
+            // 100; all of it above 5 in 100), at the speed the cells say. The cells' own
+            // direction is what went through each in a tick: side to side as often as
+            // downstream in a thin sheet of water, and opposite on the two sides of a line down
+            // the middle of a channel. The foam was drawn out across the stream by it.
+            let slope = sx.hypot(sz);
+            let speed = vx.hypot(vz).min(250.0);
+            let turn = ((slope - 0.01) / 0.04).clamp(0.0, 1.0);
+            let (vx, vz) = if slope > 0.0 && speed > 0.0 {
+                let (dx, dz) = (vx / vx.hypot(vz) * (1.0 - turn) - sx / slope * turn, vz / vx.hypot(vz) * (1.0 - turn) - sz / slope * turn);
+                let d = dx.hypot(dz).max(1e-3);
+                (dx / d * speed, dz / d * speed)
+            } else {
+                (vx, vz)
+            };
+            let white = ((slope - 0.12) / 0.4).clamp(0.0, 1.0) * ((vx.hypot(vz) - 10.0) / 40.0).clamp(0.0, 1.0);
+            let white = white.max(lipped.get(&k).copied().unwrap_or(0.0));
+            let white = was_white.get(&k).map_or(white, |w| w + (white - w) * whiten);
+            whites.borrow_mut().insert(k, white);
+            let at = IVec3::new(v.x, h.floor() as i32, v.z);
+            for y in -2..=2 {
+                say(at + IVec3::Y * y, Some((vx, vz, true)), white, 0.0);
+            }
+            lent.push((at, vx, vz));
+        }
+        // The water's velocity is said two columns beyond the water too, and in the falls
+        // beside it: read between the cells, the velocity at the water's edge was half the
+        // water's and half the nothing beside it, and at the very edge nothing: the foam and
+        // the ripples there had no direction to run in, and stood where they were, changing.
+        for (at, vx, vz) in lent {
+            for (i, j) in (-2..=2).flat_map(|j| (-2..=2).map(move |i| (i, j))) {
+                for y in [-4, -2, 0, 2] {
+                    say(at + IVec3::new(i, y, j), Some((vx, vz, false)), 0.0, 0.0);
                 }
             }
         }
-        let mut edged: Map<()> = Map::default();
-        // The ground's height at a corner near row y: the mean of the floors of the four columns round it (those that have one within two rows).
-        let grounds: std::cell::RefCell<Map<Option<f32>>> = Default::default();
-        let floors = std::cell::RefCell::new(std::mem::take(&mut self.floors));
-        let floor_of = |sim: &mut Sim, x: i32, y: i32, z: i32| {
-            let k = key(IVec3::new(x, y, z));
-            if let Some(f) = floors.borrow().get(&k) {
-                return *f;
+        for (k, h) in beyond {
+            let v = unkey(k);
+            // (Not out over a drop: a column of water standing in the air beside a lip is a block. The fall's curtain is there.)
+            if !self.solid(v) && !self.solid(v - IVec3::Y) {
+                continue;
             }
-            let f = (y - 2..=y + 2).rev().find(|&f| !sim.solid(IVec3::new(x, f, z)) && sim.solid(IVec3::new(x, f - 1, z)));
-            floors.borrow_mut().insert(k, f);
-            f
-        };
-        let ground = |sim: &mut Sim, x: i32, y: i32, z: i32| {
-            let k = key(IVec3::new(x, y, z));
-            if let Some(g) = grounds.borrow().get(&k) {
-                return *g;
+            column(v.x, v.z, h);
+            cube(Vec3::new(v.x as f32 + 0.5, h, v.z as f32 + 0.5));
+        }
+        for (p, fade) in curtains {
+            if let Some(i) = place(p) {
+                fill[i] = fill[i].max((0.85 * fade * 255.0) as u8);
             }
-            let (mut sum, mut n) = (0.0, 0.0);
-            for (i, j) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
-                if let Some(f) = floor_of(sim, x + i, y, z + j) {
-                    (sum, n) = (sum + f as f32, n + 1.0);
+            say(p, None, 1.0, 1.0);
+            cube(p.as_vec3() + 0.5);
+        }
+        for p in landed {
+            // (Less white the further from where it lands: a round patch, not a square.)
+            for (i, j) in (-3..=3).flat_map(|j| (-3..=3).map(move |i| (i, j))) {
+                for y in 0..=2 {
+                    say(p + IVec3::new(i, y, j), None, 0.9 * (1.0 - (i as f32).hypot(j as f32) / 3.6).max(0.0), 0.0);
                 }
-            }
-            let g = (n > 0.0).then(|| sum / n);
-            grounds.borrow_mut().insert(k, g);
-            g
-        };
-        for (cc, tops) in by_chunk {
-            // (Counted from the chunk one below and before: a fall hangs down out of its
-            // own, and a vertex cannot say a place more than 4 cells before its chunk's corner.)
-            let home = (cc - IVec3::ONE) * t::CHUNK;
-            let inst = out.inst.len() as u32;
-            out.inst.push([cc.x - 1, cc.y - 1, cc.z - 1, ring as i32]);
-            let (mut base, mut first) = (out.verts.len(), out.idx.len());
-            for (v, c, t) in tops {
-                if out.verts.len() - base > 65_000 {
-                    out.draws.push((first as u32, (out.idx.len() - first) as u32, base as i32, inst));
-                    (base, first) = (out.verts.len(), out.idx.len());
-                }
-                // A face through four points (in cells; with each what the shader is told there), seen from the side `want` points to.
-                let mut quad = |mut p: [(Vec3, Vec4); 4], want: Vec3| {
-                    if (p[1].0 - p[0].0).cross(p[2].0 - p[0].0).dot(want) < 0.0 {
-                        p.reverse();
-                    }
-                    let n = (out.verts.len() - base) as u16;
-                    out.verts.extend(p.map(|(p, say)| chunk::pack_x(p - home.as_vec3(), say.truncate(), t::WATER_SURFACE, 0, say.w)));
-                    out.idx.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
-                };
-                // The four corners of a column's square, at the water's height (or `other` where there is none round a corner).
-                // (Where there is no water round a corner: half a cell over the ground there, as a
-                // film is drawn, but no higher than `other`, this cell's water: it does not climb a bank.
-                // And where there is no ground either, over a drop: 0.6 of a cell lower, as water bends
-                // over an edge.)
-                let square = |sim: &mut Sim, x: i32, z: i32, other: f32| {
-                    [(0, 0), (0, 1), (1, 1), (1, 0)].map(|(i, j)| {
-                        let (h, say) = corner(x + i, v.y, z + j);
-                        let h = h.unwrap_or_else(|| ground(sim, x + i, v.y, z + j).map_or(other - 0.6, |g| other.min(g + 0.5)));
-                        (Vec3::new((x + i) as f32, h, (z + j) as f32), say)
-                    })
-                };
-                let sq = square(self, v.x, v.z, t);
-                quad(sq, Vec3::Y);
-                // The mesh goes on one column beyond the water all round, over ground, into
-                // rock and out over a drop (the water's edge there was the cells' outline
-                // too, and a hole dug in a stream was a sharp square in it): the shader ends
-                // the water somewhere on that, and the ground that is drawn cuts it where it
-                // stands higher. (Two columns took twice the time: 28 ms of the mesh's.)
-                if (-1..=1).any(|i| (-1..=1).any(|j| surface(v.x + i, v.y, v.z + j).is_none())) {
-                    for (i, j) in (-1..=1).flat_map(|i| (-1..=1).map(move |j| (i, j))) {
-                        let q = v + IVec3::new(i, 0, j);
-                        if edged.contains_key(&key(q)) || surface(q.x, v.y, q.z).is_some() {
-                            continue;
-                        }
-                        if edged.insert(key(q), ()).is_none() {
-                            let beyond = square(self, q.x, q.z, t);
-                            quad(beyond, Vec3::Y);
-                        }
-                    }
-                }
-                for n in 0..4 {
-                    let q = v + DIRS[n];
-                    if c.open >> n & 1 == 1 && surface(q.x, v.y, q.z).is_some() {
-                        continue;
-                    }
-                    let rock = c.open >> n & 1 == 0;
-                    if rock || self.solid(q - IVec3::Y) {
-                        continue;
-                    }
-                    // The floor ends here. If water goes over, a fall: from the lip (the edge of
-                    // this cell's square on that side) out in a curve and down to what it lands
-                    // on; closed at the side where the next cell has no fall. Where the next
-                    // cell has one too, the two share their edge: it falls as far, and as far
-                    // out, as the longer of them (separate, each cell's fall was a block of
-                    // its own, with gaps). A short fall stands out less from the rock.
-                    if under.borrow().contains(&(key(v), n)) {
-                        continue;
-                    }
-                    let Some(own) = falls(self, v, n) else { continue };
-                    let (a, b) = match n {
-                        0 => (sq[0], sq[1]),
-                        1 => (sq[3], sq[2]),
-                        2 => (sq[0], sq[3]),
-                        _ => (sq[1], sq[2]),
-                    };
-                    let face = DIRS[n].as_vec3();
-                    // What a fall does at an end of its lip belongs to that corner of the grid,
-                    // not to the cell: every fall that touches the corner (the next cell's along
-                    // the lip, or this cell's other side where the lip turns) goes the same way
-                    // out from it (between theirs), as far down and as far out as the longest.
-                    // So they meet in one line. Each on its own, a lip that runs askew across
-                    // the grid, in steps, gave a fall folded like a screen with points on top.
-                    let round = |sim: &mut Sim, p: Vec3| {
-                        let (cx, cz) = (p.x as i32, p.z as i32);
-                        let (mut dir, mut to, mut n_falls) = (Vec3::ZERO, own, 0);
-                        for (i, j) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
-                            for y in v.y - 1..=v.y + 1 {
-                                for m in 0..4 {
-                                    let (w, d) = (IVec3::new(cx + i, y, cz + j), DIRS[m]);
-                                    let touches = if d.x != 0 { w.x + (d.x > 0) as i32 == cx } else { w.z + (d.z > 0) as i32 == cz };
-                                    if !touches || under.borrow().contains(&(key(w), m)) {
-                                        continue;
-                                    }
-                                    if let Some(f) = falls(sim, w, m) {
-                                        (dir, to, n_falls) = (dir + d.as_vec3(), (to.0.min(f.0), to.1.max(f.1)), n_falls + 1);
-                                    }
-                                }
-                            }
-                        }
-                        (dir.try_normalize().unwrap_or(face), to, n_falls > 1)
-                    };
-                    let (round_a, round_b) = (round(self, a.0), round(self, b.0));
-                    let fade = fades.borrow().get(&(key(v), n)).copied().unwrap_or(1.0);
-                    // (An end no other fall touches reaches half a cell further along the lip, and the shader
-                    // frays it there, on every sheet: a fall is wider than the cells say, with no ruled side.)
-                    let wider = |end: (Vec3, Vec4), other: (Vec3, Vec4), joined: bool| {
-                        if joined { end } else { (end.0 + (end.0 - other.0).with_y(0.0).normalize_or_zero() * 0.5, end.1) }
-                    };
-                    let (a, b) = (wider(a, b, round_a.2), wider(b, a, round_b.2));
-                    const CURVE: [(f32, f32); 4] = [(0.0, 0.0), (0.45, -0.12), (0.8, -0.55), (1.0, -1.3)];
-                    // Three sheets, one in front of the other (`shell` 0, 0.5, 1: 6 cm apart
-                    // below the lip): the shader cuts holes in the outer two, more in the
-                    // outermost and towards a free side (`edge` 0), so the fall has depth
-                    // and a ragged outline, and all three dissolve towards the foot.
-                    // It is told (edge, (2 * shell + 0.9 * how far the fall is in view) / 3,
-                    // 0.51 + 0.49 * how far down) for the velocity.
-                    let at = |p: (Vec3, Vec4), (outward, (foot, out), joined): (Vec3, (f32, f32), bool), k: usize, shell: f32| {
-                        let far = ((p.0.y - foot) / 4.0).clamp(0.25, 1.0);
-                        // (Never further out than 0.7 of its height: where one end of a lip goes on
-                        // over ledges and the other does not, the sheet between them was a spike.)
-                        let out = out.min(0.7 * (p.0.y - foot).max(0.0));
-                        // (It ends a cell under what it lands on: so the pool or the rock cuts its
-                        // foot, and not the squares of the cells it happens to land on.)
-                        let place = match CURVE.get(k) {
-                            Some((o, d)) => p.0 + outward * *o * far + Vec3::Y * (*d * far).max(foot - p.0.y),
-                            None => Vec3::new(p.0.x, foot.min(p.0.y) - 1.0, p.0.z) + outward * (far + out),
-                        };
-                        let down = ((p.0.y - place.y) / (p.0.y - foot).max(0.5)).clamp(0.0, 1.0);
-                        let edge = if joined { 1.0 } else { 0.0 };
-                        (place + outward * (shell * 0.75 * k.min(2) as f32 / 2.0), Vec4::new(edge, (shell * 2.0 + 0.9 * fade) / 3.0, 0.51 + 0.49 * down, 1.0))
-                    };
-                    for shell in [0.0, 0.5, 1.0] {
-                        for k in 0..4 {
-                            quad(
-                                [at(a, round_a, k, shell), at(b, round_b, k, shell), at(b, round_b, k + 1, shell), at(a, round_a, k + 1, shell)],
-                                Vec3::Y * if k < 3 { 1.0 } else { 0.3 } + face,
-                            );
-                        }
-                    }
-                    // (Closed at an end no other fall touches: there it goes straight out.)
-                    for (end, other, rounded) in [(a, b, round_a), (b, a, round_b)] {
-                        if rounded.2 {
-                            continue;
-                        }
-                        let side = (end.0 - other.0).with_y(0.0).normalize();
-                        let back = |p: (Vec3, Vec4)| (p.0 - face * (p.0 - end.0).dot(face), p.1);
-                        for k in 0..4 {
-                            quad([at(end, rounded, k, 0.0), at(end, rounded, k + 1, 0.0), back(at(end, rounded, k + 1, 0.0)), back(at(end, rounded, k, 0.0))], side);
-                        }
-                    }
-                }
-            }
-            if out.idx.len() > first {
-                out.draws.push((first as u32, (out.idx.len() - first) as u32, base as i32, inst));
             }
         }
+        // ---- Steadied in time. The volume does not jump to its new state: each value goes
+        // four tenths of the way there with each new picture of the water (ten a second), so
+        // any change, whatever its cause (a cell that fills or dries, a column that joins the
+        // evening out of its neighbours, a fall that starts), is a slide over a third of a
+        // second and not a jump. A shore on flat ground flickered without this: a millimetre
+        // of water more or less in a cell moves the water's edge by centimetres there, ten
+        // times a second. (The cells' own slow following of the water, `seen` and `grow`, did
+        // not cover what the evening out between columns adds.)
+        if let Some((was, old_fill, old_kind)) = self.shown.take().filter(|_| settle < 0.9) {
+            let d = origin - was;
+            ease(&mut fill, &shifted(&old_fill, size, d, &[0]), settle);
+            ease(&mut kind, &shifted(&old_kind, size / 2, d / 2, &[128, 128, 0, 0]), settle);
+        }
+        self.shown = Some((origin, fill.clone(), kind.clone()));
+        let boxes = boxed.keys().filter_map(|&k| {
+            let at = unkey(k).as_vec3() + 0.5 - origin.as_vec3();
+            (at.cmpgt(Vec3::ONE).all() && at.cmplt(size.as_vec3() - 1.0).all()).then_some([at.x, at.y, at.z, 0.0])
+        }).collect();
+        self.boxed = boxed;
+        let out = FlowMesh { fill, kind, boxes, origin };
         self.cells = cells;
-        self.floors = floors.into_inner();
         self.fades = fades.into_inner();
         self.whites = whites.into_inner();
         self.mesh_ms = began.elapsed().as_secs_f32() * 1000.0;
@@ -1151,8 +1031,57 @@ pub fn reloaded() {
 }
 
 /// The newest surface, if there is one the renderer has not had.
+/// Moves `new` only the share `k` of the way from `old` (by one step of 255 at least, so it arrives).
+fn ease(new: &mut [u8], old: &[u8], k: f32) {
+    let step: [u8; 256] = std::array::from_fn(|d| ((d as f32 * k).ceil() as u8).max(1).min(d as u8));
+    for (n, o) in new.chunks_mut(64).zip(old.chunks(64)) {
+        if n == o {
+            continue;
+        }
+        for (n, &o) in n.iter_mut().zip(o) {
+            *n = if *n >= o { o + step[(*n - o) as usize] } else { o - step[(o - *n) as usize] };
+        }
+    }
+}
+
+/// A volume of `size` cells (`empty.len()` bytes each) moved by `d` cells: what was at p + d is at p.
+fn shifted<'a>(old: &'a [u8], size: IVec3, d: IVec3, empty: &[u8]) -> std::borrow::Cow<'a, [u8]> {
+    if d == IVec3::ZERO {
+        return old.into();
+    }
+    let b = empty.len();
+    let mut out = empty.repeat((size.x * size.y * size.z) as usize);
+    let (x0, x1) = ((-d.x).max(0), (size.x - d.x).min(size.x));
+    for z in (-d.z).max(0)..(size.z - d.z).min(size.z) {
+        for y in (-d.y).max(0)..(size.y - d.y).min(size.y) {
+            if x0 < x1 {
+                let to = (x0 + size.x * (y + size.y * z)) as usize * b;
+                let from = (x0 + d.x + size.x * (y + d.y + size.y * (z + d.z))) as usize * b;
+                let n = (x1 - x0) as usize * b;
+                out[to..to + n].copy_from_slice(&old[from..from + n]);
+            }
+        }
+    }
+    out.into()
+}
+
 pub fn take_mesh() -> Option<FlowMesh> {
-    SHARED.lock().unwrap().mesh.take()
+    let mesh = SHARED.lock().unwrap().mesh.take();
+    if let Some(m) = &mesh {
+        *ORIGIN.lock().unwrap() = m.origin;
+    }
+    mesh
+}
+
+/// The corner of the volume that was last taken for drawing, in cells of the world.
+static ORIGIN: Mutex<IVec3> = Mutex::new(IVec3::ZERO);
+
+/// For the shader: that corner from the camera (cm) with a cell's size, and the corner in cells, wrapped.
+pub fn volume(cam: DVec3) -> ([f32; 4], [f32; 4]) {
+    let o = *ORIGIN.lock().unwrap();
+    let rel = (o.as_dvec3() * S as f64 - cam).as_vec3();
+    let at = o.rem_euclid(IVec3::splat(4096)).as_vec3();
+    ([rel.x, rel.y, rel.z, S as f32], [at.x, at.y, at.z, 0.0])
 }
 
 /// Does `ticks` ticks at once and waits for them (for pictures made without a window).
@@ -1198,7 +1127,7 @@ mod tests {
         for k in keys {
             assert!(!sim.solid(unkey(k)), "water in rock at {:?}", unkey(k));
         }
-        assert!(!sim.mesh(1).draws.is_empty());
+        assert!(!sim.mesh(1).boxes.is_empty());
     }
 
     /// A pit dug beside the water and opened to it fills.
