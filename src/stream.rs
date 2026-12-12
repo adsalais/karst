@@ -978,6 +978,7 @@ impl Streamer {
         if let Some(m) = crate::flow::take_volume() {
             gpu.set_volume(&m.fill, &m.kind, &m.boxes, m.used);
         }
+        self.reflood(false);
         let t0 = Instant::now();
         let mut changed = std::mem::take(&mut self.redraw);
         for i in std::mem::take(&mut self.taken_back) {
@@ -1197,6 +1198,15 @@ impl Streamer {
         self.ops.write().unwrap().push(op);
         self.invalidate(&[op]);
         crate::flow::edited(op);
+    }
+
+    /// Where a lake has gone on into a hole, or left one (flow.rs), the chunks are made again:
+    /// the lake's surface is theirs. `now`: without waiting for more to change.
+    pub fn reflood(&mut self, now: bool) {
+        if let Some([x0, z0, x1, z1]) = crate::flow::flood_changes(now) {
+            let r = (x1 - x0).max(z1 - z0) as f32 * 0.5;
+            self.invalidate(&[Op { c: IVec3::new((x0 + x1) / 2, t::WATER as i32 - 8, (z0 + z1) / 2), r, mat: t::AIR, shape: crate::chunk::BOX }]);
+        }
     }
 
     /// Regenerate the resident chunks these edits touch. Each chunk is queued

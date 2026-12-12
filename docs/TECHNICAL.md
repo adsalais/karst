@@ -283,12 +283,15 @@ comes into its cells (a river ends there) and is never emptied or raised.
 Where digging opens it to what is not the lake, its cells there become
 sources: cells of running water that always hold what standing water
 holds at their depth (`Sim::shore` in flow.rs). And the lake goes on into
-the hole: a full cell of water under the lake's level beside such a cell
-is one too. So the hole fills to the lake's level and no higher, as fast
-as the water runs in: a pit by the shore, or a shaft joined to the lake's
-bed by 10 m of tunnel (a U), within 2 s. An edit makes the cells the lake
-went on into plain water again; those still joined to it are the lake's
-again within a few ticks, and a pool that was walled off can be drained.
+the hole: a full cell of water under the lake's level beside a lake's
+cell becomes the lake's own, no cell of water any more. So the hole fills
+to the lake's level and no higher, as fast as the water runs in (a pit by
+the shore, or a shaft joined to the lake's bed by 10 m of tunnel, a U,
+within 2 s), and once full it is lake: nothing in it is simulated or
+drawn as running water, the lake's surface is laid over it by the chunks
+(made again a second and a half after the water reached the level), at
+any distance, and one swims in it. When something is built, what it cuts
+off from the lake is running water again, a pool that can be drained.
 
 **Rivers** (`water.rs`) are a pure function of position, like the terrain.
 Each 1024 m tile may have one hashed spring on a hillside. Its course is
@@ -581,9 +584,9 @@ those options and ffmpeg.
   like syrup, having no momentum), is drawn as plain faces lifted to at
   least half a cell, and exists only within 205 m. Leaving and coming
   back puts the generated rivers' water there again. Walking does not
-  know it. A hole opened to a lake fills with running water, which
-  is drawn only within 41 m of the camera and 10 m above or below it:
-  from farther off the hole looks dry. The walls of a hole dug in the
+  know it. A hole opened to a lake fills only while it is within the
+  205 m, and where the lake has gone is not saved with the edits: a
+  flooded hole fills again when it is next come to. The walls of a hole dug in the
   land and flooded from a lake do not get a lake bed's light. Rivers do
   not join. Under the surface the camera sees no water,
   and a mirror shows lakes but not rivers.
