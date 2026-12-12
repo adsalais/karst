@@ -82,8 +82,11 @@ struct Cell {
     dirs: u8,
     /// A spring: this much water rises in it every tick, while it is not full.
     src: f32,
-    /// A lake's cell (see `Sim::shore`): the amount it always holds. 0: not one.
+    /// A lake's cell (see `Sim::shore`): the amount it always holds (0: not one), and the lake's level, in cells.
     lake: f32,
+    top: f32,
+    /// Such a cell in one of the lake's own columns: under the lake's surface, which is drawn over it.
+    under_lake: bool,
     /// What it passed on sideways lately, cells of water a tick (x, z): for the look of the surface.
     fx: f32,
     fz: f32,
@@ -329,6 +332,8 @@ pub struct Sim {
     eye: IVec3,
     tiles: HashMap<(i32, i32), t::Tile>,
     centre: Option<(i32, i32)>,
+    /// The level of the highest lake that has been opened by digging, in cells (see `shore`); none: no lake is open.
+    opened: Option<f32>,
     /// How long the last tick and the last volume took, ms.
     pub tick_ms: f32,
     /// How many cells the last tick looked at.
@@ -339,6 +344,13 @@ pub struct Sim {
     /// and lost: dried up, into a lake, over the edge of what moves.
     pub tally: [f32; 5],
     pub volume_ms: f32,
+}
+
+/// What a cell in row y of a lake that stands at `top` (in cells) holds: one cell's worth (less
+/// in the lake's top row, if its level is not a whole cell), and a fiftieth more for each
+/// cell of water over it, as standing water does (see `stable`).
+fn lake_holds(top: f32, y: i32) -> f32 {
+    (top - y as f32).min(1.0) + (top.ceil() - 1.0 - y as f32) * SQUEEZE
 }
 
 /// How much of `total` (the water of a cell and of the one above it) the lower one holds at rest.
@@ -354,7 +366,7 @@ fn stable(total: f32) -> f32 {
 
 impl Sim {
     pub fn new(ops: Arc<RwLock<OpLog>>) -> Self {
-        Sim { ops, cells: Cells::default(), awake: Vec::new(), now: 0, cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), shown: None, spare: None, boxed: Map::default(), eye: IVec3::ZERO, geos: Map::default(), tiles: HashMap::new(), centre: None, tick_ms: 0.0, looked: 0, since: 24, tally: [0.0; 5], volume_ms: 0.0 }
+        Sim { ops, cells: Cells::default(), awake: Vec::new(), now: 0, cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), shown: None, spare: None, boxed: Map::default(), eye: IVec3::ZERO, geos: Map::default(), tiles: HashMap::new(), centre: None, opened: None, tick_ms: 0.0, looked: 0, since: 24, tally: [0.0; 5], volume_ms: 0.0 }
     }
 
     pub fn cells(&self) -> usize {
@@ -475,12 +487,21 @@ impl Sim {
     /// that was dug: beside a lake the ground stands higher than the water).
     ///
     /// Such a cell holds what a cell at its depth holds in standing water
-    /// (one cell's worth, and a fiftieth more for each cell of water over
-    /// it: see `stable`), whatever it gives. So the hole fills as from a
-    /// pond that never falls, up to the lake's level and no higher: a
-    /// trench dug down from the shore, and a shaft that comes up from the
-    /// lake's bed like the other arm of a U. What comes back into it is the
+    /// (`lake_holds`), whatever it gives: a source that stops giving only
+    /// when what is beside it is as full. What comes back into it is the
     /// lake's.
+    ///
+    /// And the lake goes on into the hole: a cell of water beside a lake's
+    /// cell, under the lake's level and full, is the lake's from then on,
+    /// a source like the first (see `tick`). So the water does not have to
+    /// be pushed through the hole from the opening, cell to cell (a shaft
+    /// joined to the lake's bed by 10 m of tunnel took 100 s to fill that
+    /// way): every cell the water has reached gives to the next, and it
+    /// rises in the far arm of a U as fast as it runs in, up to the lake's
+    /// level, where no cell is the lake's any more. An edit makes all such
+    /// cells plain water again (`edited`): those still joined to the lake
+    /// are the lake's again within a few ticks, and a pool that was walled
+    /// off is a pool, which can be drained.
     fn shore(&mut self, lo: IVec3, hi: IVec3) {
         for z in lo.z..=hi.z {
             for x in lo.x..=hi.x {
@@ -492,7 +513,7 @@ impl Sim {
                     let v = IVec3::new(x, y, z);
                     let k = key(v);
                     let open_to_land = !self.solid(v) && (0..4).any(|n| !self.solid(v + DIRS[n]) && !self.in_lake(v + DIRS[n]));
-                    let was = self.cells.get(&k).is_some_and(|c| c.lake > 0.0);
+                    let was = self.cells.get(&k).is_some_and(|c| c.under_lake);
                     if !open_to_land {
                         if was {
                             self.cells.remove(&k);
@@ -508,9 +529,10 @@ impl Sim {
                     }
                     // (Nor does it run towards a drop that lies that way.)
                     let dirs = dirs & open;
-                    let m = (top - y as f32).min(1.0) + (top.ceil() - 1.0 - y as f32) * SQUEEZE;
+                    let m = lake_holds(top, y);
                     let runs = self.moving(v);
-                    self.cells.insert(k, Cell { m, open, dirs, src: 0.0, lake: m, fx: 0.0, fz: 0.0, ax: 0.0, az: 0.0, avg_at: self.now, seen: 0.0, vis: false, grow: 0.0, runs, last: -1.0, woke: 0, done: 0 });
+                    self.opened = Some(self.opened.map_or(top, |o| o.max(top)));
+                    self.cells.insert(k, Cell { m, open, dirs, src: 0.0, lake: m, top, under_lake: true, fx: 0.0, fz: 0.0, ax: 0.0, az: 0.0, avg_at: self.now, seen: 0.0, vis: false, grow: 0.0, runs, last: -1.0, woke: 0, done: 0 });
                     self.wake(k);
                 }
             }
@@ -630,7 +652,7 @@ impl Sim {
                         // at the edge of what moves sends on (see `tick`) until the cell has run a while
                         // and has its own.
                         let per = a.speed / (S as f32 * TICKS) * m;
-                        self.cells.insert(key(v), Cell { m, open, dirs, src, lake: 0.0, fx: 0.0, fz: 0.0, ax: a.dir.0 * per, az: a.dir.1 * per, avg_at: self.now, seen: m, vis: true, grow: 1.0, runs: false, last: -1.0, woke: 0, done: 0 });
+                        self.cells.insert(key(v), Cell { m, open, dirs, src, lake: 0.0, top: 0.0, under_lake: false, fx: 0.0, fz: 0.0, ax: a.dir.0 * per, az: a.dir.1 * per, avg_at: self.now, seen: m, vis: true, grow: 1.0, runs: false, last: -1.0, woke: 0, done: 0 });
                     }
                 }
             }
@@ -645,12 +667,25 @@ impl Sim {
         let (clo, chi) = ((lo - 1).div_euclid(IVec3::splat(t::CHUNK)), (hi + 1).div_euclid(IVec3::splat(t::CHUNK)));
         self.masks.retain(|k, _| !(k.cmpge(clo).all() && k.cmple(chi).all()));
         self.geos.retain(|k, _| { let v = unkey(*k); !(v.cmpge(lo).all() && v.cmple(hi).all()) });
+        // The cells a lake had gone on into are water again: the edit may have cut them off (see `shore`).
+        if self.opened.is_some() {
+            let mut again = Vec::new();
+            self.cells.each_mut(|k, c| {
+                if c.lake > 0.0 && !c.under_lake {
+                    c.lake = 0.0;
+                    again.push(k);
+                }
+            });
+            for k in again {
+                self.wake(k);
+            }
+        }
         let near: Vec<u64> = self.cells.keys().copied().filter(|k| { let v = unkey(*k); v.cmpge(lo).all() && v.cmple(hi).all() }).collect();
         for k in near {
             let v = unkey(k);
             if self.solid(v) {
                 self.cells.remove(&k);
-            } else if self.cells[&k].lake > 0.0 {
+            } else if self.cells[&k].under_lake {
                 // (A lake's cell keeps the sides it is shut on; `shore`, below, looks at those the edit may have changed.)
                 self.wake(k);
             } else {
@@ -750,8 +785,18 @@ impl Sim {
             if changed {
                 c.last = c.m;
             }
-            let c = *c;
+            let mut c = *c;
             let v = unkey(k);
+            // The lake goes on into a hole that was opened to it (see `shore`): a full cell under
+            // the lake's level, beside one of the lake's, is the lake's.
+            if c.lake == 0.0 && c.runs && self.opened.is_some_and(|top| (v.y as f32) < top) {
+                let top = near.iter().filter_map(|&o| self.cells.cell(o)).filter(|o| o.lake > 0.0).map(|o| o.top).fold(0.0, f32::max);
+                if (v.y as f32) < top && c.m >= 0.98 * (top - v.y as f32).min(1.0) {
+                    let e = &mut self.cells.held[s as usize].cell;
+                    (e.lake, e.top, e.m) = (lake_holds(top, v.y), top, lake_holds(top, v.y));
+                    c = *e;
+                }
+            }
             if changed {
                 for o in near {
                     self.wake_cell(o);
@@ -919,7 +964,8 @@ impl Sim {
             (e.ax, e.az, e.avg_at) = (e.ax * keep + fx * SLOW, e.az * keep + fz * SLOW, self.now);
             if still && e.fx.abs() + e.fz.abs() < 1e-6 {
                 (e.fx, e.fz) = (0.0, 0.0);
-                if !pond && c.src == 0.0 {
+                // (A lake's cell that gives nothing sleeps, top of a pond or not: its neighbours wake it.)
+                if (!pond || c.lake > 0.0) && c.src == 0.0 {
                     continue;
                 }
             }
@@ -954,7 +1000,7 @@ impl Sim {
             self.tally[if lake { 3 } else if !self.moving(v) { 4 } else if m <= MIN { 2 } else { 0 }] += if !lake && self.moving(v) && m > MIN { 0.0 } else { m };
             if m > MIN && !lake && self.moving(v) {
                 let (open, dirs) = self.geo(v);
-                self.cells.insert(k, Cell { m, open, dirs, src: 0.0, lake: 0.0, fx: 0.0, fz: 0.0, ax: 0.0, az: 0.0, avg_at: self.now, seen: 0.0, vis: false, grow: 0.0, runs: true, last: -1.0, woke: self.now + 1, done: 0 });
+                self.cells.insert(k, Cell { m, open, dirs, src: 0.0, lake: 0.0, top: 0.0, under_lake: false, fx: 0.0, fz: 0.0, ax: 0.0, az: 0.0, avg_at: self.now, seen: 0.0, vis: false, grow: 0.0, runs: true, last: -1.0, woke: self.now + 1, done: 0 });
                 self.awake.push(k);
             }
         }
@@ -1007,11 +1053,11 @@ impl Sim {
             c.seen += (c.m - c.seen) * follow;
             let needs = if c.dirs != 0 { 0.012 } else { SHOW } * if c.vis { 0.5 } else { 1.0 };
             // (A lake's cell is not drawn: the lake's own surface is over it.)
-            c.vis = c.seen >= needs && c.lake == 0.0;
+            c.vis = c.seen >= needs && !c.under_lake;
         });
         let filled: Vec<u64> = cells
             .iter()
-            .filter(|(_, c)| !c.vis && c.open & DOWN == 0 && c.lake == 0.0)
+            .filter(|(_, c)| !c.vis && c.open & DOWN == 0 && !c.under_lake)
             .filter(|(k, _)| {
                 let v = unkey(**k);
                 let round = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
@@ -1711,7 +1757,7 @@ mod tests {
 
     /// The water in the cells within 6 m of a place (cm), in cells of water.
     fn water_near(sim: &Sim, p: IVec3) -> f32 {
-        sim.cells.iter().filter(|(k, c)| c.lake == 0.0 && (unkey(**k) * S - p).abs().max_element() < 600).map(|(_, c)| c.m).sum()
+        sim.cells.iter().filter(|(k, c)| !c.under_lake && (unkey(**k) * S - p).abs().max_element() < 600).map(|(_, c)| c.m).sum()
     }
 
     fn dig(sim: &mut Sim, ops: &Arc<RwLock<OpLog>>, c: IVec3, r: f32) {
@@ -1749,7 +1795,7 @@ mod tests {
         // A bucket of water in it stays there.
         let k = key(floor.div_euclid(IVec3::splat(S)));
         let (open, dirs) = sim.geo(unkey(k));
-        sim.cells.insert(k, Cell { m: 1.0, open, dirs, src: 0.0, lake: 0.0, fx: 0.0, fz: 0.0, ax: 0.0, az: 0.0, avg_at: 0, seen: 0.0, vis: false, grow: 0.0, runs: true, last: -1.0, woke: 0, done: 0 });
+        sim.cells.insert(k, Cell { m: 1.0, open, dirs, src: 0.0, lake: 0.0, top: 0.0, under_lake: false, fx: 0.0, fz: 0.0, ax: 0.0, az: 0.0, avg_at: 0, seen: 0.0, vis: false, grow: 0.0, runs: true, last: -1.0, woke: 0, done: 0 });
         sim.wake(k);
         for _ in 0..600 {
             sim.tick();
@@ -1760,14 +1806,25 @@ mod tests {
         for i in 0..=(lake.x - pit.x).abs() / 40 {
             dig(&mut sim, &ops, IVec3::new(pit.x - back.x * i * 40, t::WATER as i32 - 50, pit.z), 45.0);
         }
-        for _ in 0..4800 {
+        for _ in 0..1200 {
             sim.tick();
         }
         let full = water_at(&sim, floor);
         let top = water_at(&sim, pit.with_y(t::WATER as i32 - S / 2));
         let over = water_at(&sim, pit.with_y(t::WATER as i32 + S + S / 2));
-        assert!(full > 0.95 && top > 0.5, "the pit opened to the lake holds {full} at its floor and {top} just under the lake's level");
+        assert!(full > 0.95 && top > 0.95, "the pit opened to the lake holds {full} at its floor and {top} just under the lake's level");
         assert!(over < 0.05, "the pit holds {over} in the second cell over the lake's level");
+        // The trench walled up again, half way: the pit keeps its water, which is no longer the lake's.
+        let lakes = |sim: &Sim| sim.cells.iter().filter(|(k, c)| c.lake > 0.0 && (unkey(**k) * S - pit).abs().max_element() < 100).count();
+        assert!(lakes(&sim) > 50, "the full pit is not the lake's: {} of its cells are", lakes(&sim));
+        let wall = Op { c: IVec3::new((pit.x + land.x) / 2, t::WATER as i32 - 50, pit.z), r: 90.0, mat: t::STONE, shape: chunk::BOX };
+        ops.write().unwrap().push(wall);
+        sim.edited(&wall);
+        for _ in 0..600 {
+            sim.tick();
+        }
+        assert_eq!(lakes(&sim), 0, "the pit is walled off and still the lake's");
+        assert!(water_at(&sim, floor) > 0.95, "the walled-off pit lost its water");
     }
 
     /// A shaft dug down inland and a tunnel from its foot that comes up through the lake's bed:
@@ -1794,14 +1851,14 @@ mod tests {
         for y in (foot..t::WATER as i32 - 100).step_by(40) {
             dig(&mut sim, &ops, under.with_y(y), 45.0);
         }
-        // (Two minutes: the lake's push comes through 10 m of tunnel, cell to cell.)
-        for _ in 0..28800 {
+        for _ in 0..2400 {
             sim.tick();
         }
+        assert_eq!(sim.looked, 0, "the water in the full shaft is not at rest");
         let at_foot = water_at(&sim, shaft.with_y(foot));
         let top = water_at(&sim, shaft.with_y(t::WATER as i32 - S / 2));
         let over = water_at(&sim, shaft.with_y(t::WATER as i32 + S + S / 2));
-        assert!(at_foot > 0.95 && top > 0.5, "the shaft holds {at_foot} at its foot and {top} just under the lake's level");
+        assert!(at_foot > 0.95 && top > 0.95, "the shaft holds {at_foot} at its foot and {top} just under the lake's level");
         assert!(over < 0.05, "the shaft holds {over} in the second cell over the lake's level");
     }
 

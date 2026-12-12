@@ -277,10 +277,14 @@ level are the lake, full and still, and a surface is drawn over them. A
 hole dug lower than that elsewhere is dry. A lake takes whatever water
 comes into its cells (a river ends there) and is never emptied or raised.
 Where digging opens it to what is not the lake, its cells there become
-cells of running water that always hold what standing water holds at
-their depth (`Sim::shore` in flow.rs): the hole fills to the lake's level
-and no higher, a trench from the shore within seconds, a shaft joined to
-the lake's bed by 10 m of tunnel in about a minute and a half.
+sources: cells of running water that always hold what standing water
+holds at their depth (`Sim::shore` in flow.rs). And the lake goes on into
+the hole: a full cell of water under the lake's level beside such a cell
+is one too. So the hole fills to the lake's level and no higher, as fast
+as the water runs in: a pit by the shore, or a shaft joined to the lake's
+bed by 10 m of tunnel (a U), within 2 s. An edit makes the cells the lake
+went on into plain water again; those still joined to it are the lake's
+again within a few ticks, and a pool that was walled off can be drained.
 
 **Rivers** (`water.rs`) are a pure function of position, like the terrain.
 Each 1024 m tile may have one hashed spring on a hillside. Its course is
