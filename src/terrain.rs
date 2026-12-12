@@ -117,18 +117,22 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// The eight gradients of the 2D noise: the two numbers x and y are
+/// multiplied by, and which of the results count (0: their sum, 1: x's
+/// alone, 2: y's alone). A table, not a `match` on the hash: that compiled
+/// to a jump on a random number, which the processor cannot guess (16.9 ns
+/// a value became 13.6). The values are the same to the last bit, the sign
+/// of a zero included (see the test `grad2_is_what_it_was`): the plain
+/// `g[0] * x + g[1] * y` is faster still (11.9 ns) but gives +0 for -0
+/// where a gradient along one axis adds a zero, 203 times in 15 million.
+const GRAD2: [[f32; 2]; 8] = [[1.0, 1.0], [-1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [GRAD_AXIS, 0.0], [-GRAD_AXIS, 0.0], [0.0, GRAD_AXIS], [0.0, -GRAD_AXIS]];
+const GRAD2_KIND: [u8; 8] = [0, 0, 0, 0, 1, 1, 2, 2];
+
 #[inline]
 fn grad2(h: u32, x: f32, y: f32) -> f32 {
-    match h & 7 {
-        0 => x + y,
-        1 => -x + y,
-        2 => x - y,
-        3 => -x - y,
-        4 => x * GRAD_AXIS,
-        5 => -x * GRAD_AXIS,
-        6 => y * GRAD_AXIS,
-        _ => -y * GRAD_AXIS,
-    }
+    let i = (h & 7) as usize;
+    let (a, b) = (GRAD2[i][0] * x, GRAD2[i][1] * y);
+    [a + b, a, b][GRAD2_KIND[i] as usize]
 }
 
 #[inline]
@@ -878,6 +882,29 @@ pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table gives what the `match` it replaced gave, bit for bit.
+    #[test]
+    fn grad2_is_what_it_was() {
+        let was = |h: u32, x: f32, y: f32| match h & 7 {
+            0 => x + y,
+            1 => -x + y,
+            2 => x - y,
+            3 => -x - y,
+            4 => x * GRAD_AXIS,
+            5 => -x * GRAD_AXIS,
+            6 => y * GRAD_AXIS,
+            _ => -y * GRAD_AXIS,
+        };
+        let vals = [0.0f32, -0.0, 1.0, -1.0, 0.5, -0.5, 0.123, -0.987, 1.0 / 3.0, 31.0 / 130.0 - 1.0];
+        for h in 0..8 {
+            for x in vals {
+                for y in vals {
+                    assert_eq!(grad2(h, x, y).to_bits(), was(h, x, y).to_bits(), "gradient {h} of ({x}, {y})");
+                }
+            }
+        }
+    }
 
     /// Measures the steepest change of the 3D noise per lattice unit, to
     /// validate the constant K used by `cave_possible`.
