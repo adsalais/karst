@@ -4,7 +4,7 @@
 //!
 //! Controls
 //!   Click or Tab   turn mouse look on      Esc or Tab  release the mouse
-//!   WASD           walk (Space jumps, Shift runs). F switches to flying:
+//!   WASD           walk (Space jumps, Shift runs; in a lake one swims the way one looks, C sinks). F switches to flying:
 //!                  Space/C up/down, Shift = 10x faster, Ctrl = 100x faster
 //!   K              run the day and night cycle     H / J  one hour forward / back
 //!   O / P          weather: fairer / worse         U / I  colder / warmer     Y  both back to themselves
@@ -759,6 +759,10 @@ impl App {
             // On foot: gravity, collision, Space jumps.
             let wish = Vec3::new(v.x, 0.0, v.z).normalize_or_zero() * speed;
             let before = self.cam.pos;
+            // (In the water one swims the way one looks, down to dive; C sinks. On the lake's ice one walks.)
+            let ahead = k(KeyCode::KeyW) as i32 - k(KeyCode::KeyS) as i32;
+            self.walker.dive = ((fwd.y * ahead as f32 - k(KeyCode::KeyC) as i32 as f32) * speed) as f64;
+            self.walker.ice = self.settings.weather.ice;
             self.cam.pos = self.walker.step(before, wish.as_dvec3(), k(KeyCode::Space), dt as f64);
             changed = (self.cam.pos - before).length_squared() > 1e-6;
         } else if v != Vec3::ZERO {

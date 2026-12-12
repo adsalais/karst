@@ -98,7 +98,7 @@ Click in the window for mouse look; `Esc` releases it.
 
 | Key | |
 |---|---|
-| `W` `A` `S` `D`, `Space`, `Shift` | walk, jump, run; `F` switches to flying |
+| `W` `A` `S` `D`, `Space`, `Shift` | walk, jump, run; `F` switches to flying. In a lake you float, and swim the way you look: down to dive (`C` sinks) |
 | Left / right click, wheel | dig / build, size of the tool |
 | `K`, `H` / `J`, `M` / `L` | run the clock; an hour, a month on or back |
 | `O` / `P`, `U` / `I`, `Y` | weather clearer / worse, colder / warmer, back to itself |

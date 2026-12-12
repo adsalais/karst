@@ -33,12 +33,18 @@ pub struct Walker {
     feet_y: Option<f64>,
     /// How many chunks' occupancy is kept before all of it is thrown away.
     pub mask_cap: usize,
+    /// In the water: the speed one wishes to go up (down to dive), cm/s. Nothing: one floats up.
+    pub dive: f64,
+    /// How far the lakes have frozen over, 0 to 1 (weather.rs).
+    pub ice: f32,
+    /// Is the lake frozen where the feet are? (Worked out once a frame.)
+    frozen: bool,
 }
 
 impl Walker {
     /// `ops` is the edit log shared with the streamer.
     pub fn new(level: u32, ops: Arc<RwLock<OpLog>>) -> Self {
-        Walker { level, tiles: HashMap::new(), masks: HashMap::new(), ops, vy: 0.0, on_ground: false, feet_y: None, mask_cap: 600 }
+        Walker { level, tiles: HashMap::new(), masks: HashMap::new(), ops, vy: 0.0, on_ground: false, feet_y: None, mask_cap: 600, dive: 0.0, ice: 0.0, frozen: false }
     }
 
     /// Follow another edit log (the streamer's, once it exists).
@@ -133,6 +139,7 @@ impl Walker {
                 t::want_tile(self.level, cx + dx, cz + dz);
             }
         }
+        self.frozen = self.ice > 0.0 && self.frozen_at(feet);
         let fastest = wish.length().max(self.vy.abs() + 1500.0 * dt);
         let n = ((fastest * dt / MAX_MOVE).ceil() as usize).clamp(1, 64);
         for _ in 0..n {
@@ -147,16 +154,43 @@ impl Walker {
         DVec3::new(feet.x, view, feet.z)
     }
 
+    /// The level of the lake over a place, if there is one: as it was made, or where it has
+    /// gone on into a hole opened to it (flow.rs). A hole dug lower than the lakes stand is dry.
+    fn lake(feet: DVec3) -> Option<f32> {
+        let (x, z) = (feet.x.floor() as i32, feet.z.floor() as i32);
+        t::lake_level(t::surface_height(x, z)).or(crate::flow::flooded_at(x, z).then_some(t::WATER))
+    }
+
+    /// Is the lake frozen over the feet? As it is drawn (composite.wgsl): where the water is
+    /// no deeper than a depth that grows with the cold, the shallows first. The drawn edge
+    /// of the ice wanders by a noise that is not known here: this is the least it reaches,
+    /// so one never stands on open water, and may go through the last of the ice at its edge.
+    fn frozen_at(&mut self, feet: DVec3) -> bool {
+        let Some(water) = Self::lake(feet) else { return false };
+        let reach = self.ice * self.ice * 900.0 / (1.0 - self.ice).max(0.004) * 0.7 - 15.0;
+        let s = t::cell_size(self.level) as f64;
+        let mut deep = 0.0;
+        while (deep as f32) < reach && deep < 4000.0 {
+            if self.solid(DVec3::new(feet.x, water as f64 - deep - s * 0.5, feet.z)) {
+                return true;
+            }
+            deep += s;
+        }
+        false
+    }
+
     fn substep(&mut self, mut feet: DVec3, wish: DVec3, jump: bool, dt: f64) -> DVec3 {
-        // Swimming: float with the head above water instead of falling.
+        // Swimming: float with the head above water instead of falling, or go the way one
+        // looks: down to dive (`dive`). On a frozen lake one walks.
         // (The water is the lake's level, or a river's where one stands higher.)
         // (Rivers are voxel water now, see flow.rs: not swum in yet.)
         let river: Option<(f32, (f32, f32))> = None;
-        // (Only in a lake, or where one has gone on into a hole opened to it: a hole dug lower than the lakes stand is dry.)
-        let (x, z) = (feet.x.floor() as i32, feet.z.floor() as i32);
-        let lake = t::lake_level(t::surface_height(x, z)).or(crate::flow::flooded_at(x, z).then_some(t::WATER));
+        let lake = Self::lake(feet);
         let water = river.map(|(top, _)| top).or(lake).unwrap_or(f32::MIN) as f64;
-        let swimming = feet.y + 125.0 < water;
+        // (The ice is a floor to whoever is on it or steps onto it, and a ceiling to whoever is under it.)
+        let ice = (self.frozen && lake.is_some()).then_some(water);
+        let on_ice = ice.is_some_and(|top| feet.y > top - STEP_UP);
+        let swimming = feet.y + 125.0 < water && !on_ice;
         let speed_scale = if swimming { 0.55 } else { 1.0 };
         // A river carries you along: with all its speed when you swim, less
         // the shallower you stand in it (nothing at the ankles).
@@ -180,8 +214,12 @@ impl Walker {
 
         // Vertical.
         if swimming {
-            self.vy = ((water - 128.0) - feet.y) * 3.0;
-            if jump {
+            // (Left alone one comes up, at 60 cm/s at most, and floats.)
+            let float = ((water - 128.0) - feet.y) * 3.0;
+            self.vy = if self.dive != 0.0 { (self.dive * 0.55).min(float.max(0.0)) } else { float.min(60.0) };
+            if ice.is_some() {
+                self.vy = self.vy.min(((water - 190.0) - feet.y) * 3.0);
+            } else if jump {
                 self.vy += 60.0;
             }
         } else {
@@ -204,6 +242,11 @@ impl Walker {
             if self.vy < 0.0 {
                 self.vy = 0.0;
             }
+            self.on_ground = true;
+        }
+        if on_ice && let Some(top) = ice && feet.y <= top {
+            feet.y = top;
+            self.vy = self.vy.max(0.0);
             self.on_ground = true;
         }
         feet.y = feet.y.max(4.0);
@@ -279,6 +322,52 @@ mod tests {
             assert!(fastest < -2500.0, "the fall was not fast enough to test anything: {fastest}");
             assert!(w.on_ground && (eye.y - EYE - top as f64).abs() < 6.0, "dt {dt}: ended {} cm from the slab top", eye.y - EYE - top as f64);
         }
+    }
+
+    /// A place in a lake where the water is at least `deep` cm deep, near the house.
+    fn in_lake(deep: f32) -> DVec3 {
+        for z in (t::HOUSE_Z - 12000..t::HOUSE_Z + 12000).step_by(200) {
+            for x in (t::HOUSE_X - 12000..t::HOUSE_X + 12000).step_by(200) {
+                if t::surface_height(x, z) < t::WATER - deep {
+                    return DVec3::new(x as f64 + 0.5, t::WATER as f64, z as f64 + 0.5);
+                }
+            }
+        }
+        panic!("no lake near the house");
+    }
+
+    /// In a lake one floats with the head out, dives when one wishes to go down, comes up
+    /// again left alone; and walks on the lake when it is frozen.
+    #[test]
+    fn one_floats_dives_and_walks_on_the_ice() {
+        let p = in_lake(400.0);
+        let water = t::WATER as f64;
+        let mut w = Walker::new(0, Default::default());
+        let after = |w: &mut Walker, eye: DVec3, seconds: f64| {
+            walk(w, eye, DVec3::ZERO, seconds);
+            w.feet_y.unwrap()
+        };
+        let eye = p + DVec3::Y * (EYE - 128.0);
+        let floats = after(&mut w, eye, 2.0);
+        assert!((floats - (water - 128.0)).abs() < 3.0, "floating, the feet are {} cm under the water", water - floats);
+        w.dive = -300.0;
+        let dived = after(&mut w, eye, 1.5);
+        assert!(dived < water - 300.0, "after diving for 1.5 s the feet are {} cm under the water", water - dived);
+        w.dive = 0.0;
+        let up = after(&mut w, eye, 6.0);
+        assert!((up - (water - 128.0)).abs() < 3.0, "left alone, the feet are {} cm under the water", water - up);
+        // The shallows freeze first: the deep middle is not frozen with the first ice.
+        w.ice = 0.3;
+        assert!(!w.frozen_at(p), "4 m of water are frozen over at once");
+        // All frozen: dropped from over it, one stands on the ice.
+        w.ice = 1.0;
+        w.reset();
+        let stands = after(&mut w, p + DVec3::Y * (EYE + 50.0), 2.0);
+        assert!((stands - water).abs() < 0.5 && w.on_ground, "on the frozen lake the feet are {} cm over the water", stands - water);
+        // And from under it one does not come up through it.
+        w.reset();
+        let under = after(&mut w, p + DVec3::Y * (EYE - 300.0), 4.0);
+        assert!(under < water - 180.0, "from under the ice the feet came up to {} cm under the water", water - under);
     }
 }
 
