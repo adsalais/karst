@@ -38,6 +38,7 @@
 //!   voxel_terrain --screenshot out.png [--width 1280 --height 720 --spp 64]
 //!                 [--dig N --radius cm --build] [--smiley cm] [--dam cm] [--trench M] [--fly metres] [--voxel-view]
 //!                 [--film seasons|weather|day --dump DIR --frames N --sub K]   (see tools/readme-media.sh)
+//!                 [--run M_PER_S --metres M]    (go forward in real time; says how streaming kept up)
 //!                 [--moving N] [--no-denoise]   (N frames with a moving camera; saves the last one)
 //!                 [--settle M]                  (the camera stands still for the last M of them)
 //!                 [--strafe CM | --turn RAD]    (per frame: step sideways only, or look around on the spot)
@@ -1534,6 +1535,38 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
         }
         wait_loaded(&mut st, &mut r);
         println!("flew {metres} m in {:.1} s: {} chunks, {:.0} MB used on GPU", t.elapsed().as_secs_f64(), st.loaded_chunks, st.gpu_bytes_used() as f64 / 1e6);
+    }
+
+    // Optional: `--run SPEED --metres M`: go forward at SPEED m/s, in real
+    // time at 60 steps a second as the window does, and say how streaming
+    // kept up: for how much of the way a coarser ring had to stand in for
+    // the finest one inside its reach, and how near that came.
+    if let Some(speed) = arg::<f64>(args, "--run") {
+        let metres: f64 = arg(args, "--metres").unwrap_or(100.0);
+        let (fwd, _, _) = cam.basis();
+        let dir = DVec3::new(fwd.x as f64, 0.0, fwd.z as f64).normalize();
+        let frame = Duration::from_secs_f64(1.0 / 60.0);
+        let steps = (metres / speed * 60.0).ceil() as usize;
+        let reach = st.fade_radius(0);
+        let (mut late, mut nearest, mut backlog) = (0usize, f32::MAX, 0usize);
+        for _ in 0..steps {
+            let t = Instant::now();
+            cam.pos += dir * (speed * 100.0 / 60.0);
+            st.set_camera(cam.pos);
+            st.pump(&mut r, Duration::from_millis(4));
+            let d = st.nearest_unready(0);
+            late += (d < reach) as usize;
+            nearest = nearest.min(d);
+            backlog = backlog.max(st.outstanding);
+            std::thread::sleep(frame.saturating_sub(t.elapsed()));
+        }
+        println!(
+            "ran {metres} m at {speed} m/s: fine chunks missing within their reach ({:.0} m) for {:.0} % of the way, nearest at {:.1} m; up to {backlog} columns waiting",
+            reach / 100.0,
+            100.0 * late as f64 / steps as f64,
+            nearest.min(reach) / 100.0
+        );
+        wait_loaded(&mut st, &mut r);
     }
 
     // Optional: dig at the crosshair to show edits (alternating dig / build with --build).
