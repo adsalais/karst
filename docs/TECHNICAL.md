@@ -17,11 +17,12 @@ otherwise.
 8. [Water](#water)
 9. [Night sky](#night-sky)
 10. [Editing, saving, walking](#editing-saving-walking)
-11. [Keeping the picture steady](#keeping-the-picture-steady)
-12. [Cost](#cost)
-13. [Source map](#source-map)
-14. [Running, options, tests, tools](#running-options-tests-tools)
-15. [Known limits](#known-limits)
+11. [Felling trees](#felling-trees)
+12. [Keeping the picture steady](#keeping-the-picture-steady)
+13. [Cost](#cost)
+14. [Source map](#source-map)
+15. [Running, options, tests, tools](#running-options-tests-tools)
+16. [Known limits](#known-limits)
 
 ## Overview
 
@@ -439,6 +440,64 @@ Walking (`walk.rs`) is gravity, collision, steps up to 44 cm, jumping and
 swimming, tested against the same voxels that are drawn, at most 8 cm a
 move.
 
+## Felling trees
+
+A tree is a list of shapes, most of them sticks, and that list is what is
+reasoned on: no voxel is looked at to know what holds to what.
+
+**What comes away** (`felled.rs`). After a dig, each tree in reach is
+looked at as it is at its finest (4 cm cells). A stick is *cut through*
+where its whole section is dug away (its axis and two rings of points
+round it, every 2 cm along it); what is left of it are parts. Two parts
+hold together when their axes come within their radii of each other at a
+place that is not dug away. The sets of parts that hold to nothing under
+the ground come away, each as a *piece*, with the foliage nearest to its
+wood; a notch, or a hole built full again, frees nothing. The generator
+itself leaves small gaps at some joints (a bough that starts a little off
+its limb): the joints a whole tree needs in order to hold are found once
+per tree and count as wood, so only a cut parts it. Telling takes 4 to
+9 ms for a big oak. Pieces under 3 kg (twigs, leaves) are not followed:
+they go.
+
+**The record.** A cut tree has a record, found by the tree's number (its
+layer and grid cell): its pieces, each the shapes it is made of (stretches
+of sticks where they were cut), a state and a pose. The generator asks it
+for every tree it grows, at every level: what still stands is made as
+before, a piece that *lies* is made where its pose puts it, a piece that
+is *moving* or *gone* is left out. A coarser level grows the same tree
+with fewer shapes: a stick that is also a fine one is divided as that one
+is, any other shape goes with the fine stick nearest it. A stick lying on
+its side is still a stick (sawn off flat where it was cut: three shapes
+were added for that, see `STICK_FROM`). A ball of foliage turned over
+becomes the upright ball as wide and high as it then is. So a tree at
+rest is voxels again: lit, casting shadow, walked on, dug into.
+
+**The fall** (`fall.rs`). The piece's mesh is made by the chunk mesher,
+for the chunks it stands in with nothing else in them (0.26 s on other
+threads for an 11 ton oak: 198 chunks, 0.46 M triangles; 6 ms to take
+in). Then the generator is told to leave it out, the chunks are made
+again, and the mesh is drawn in their place: the instance of a loose mesh
+carries the number of a pose, and `vs` in mesh.wgsl turns and moves it
+(4.26 ms for the mesh pass before, 4.23 after, at the start view: no
+cost). It falls as one rigid body in Rapier: its sticks capsules, its
+foliage weight that touches nothing. It comes down on the ground as
+generated, on the trunks of the trees around and what is left of its own,
+on boulders and the house. At rest (slower than 8 cm/s for 0.8 s, or
+asleep, or after 30 s) the record takes its pose, the chunks it lies in
+are made, and the mesh goes when they are there.
+
+Two things stand in for what is not modelled yet. A tree sawn straight
+through stands on its stump (its weight is over the cut): a piece that
+stands on a cut end is drawn sideways, the way its weight hangs, by a
+fifth of its weight until it leans 14 degrees. And nothing standing
+breaks: so only wood thick enough for the falling weight stops it (radius
+at least 1.6 cm times the cube root of the kilograms), or an oak hangs in
+its neighbour's twigs.
+
+A save holds the cut trees after the edits (`FELL`, then for each its
+number and pieces; whole shapes as runs of numbers): 101 bytes for the
+oak above. What is on its way down is brought to rest before saving.
+
 ## Keeping the picture steady
 
 Most of the work in a renderer that traces one sample a pixel is stopping
@@ -502,6 +561,8 @@ lighting rays, coarser voxels for bounce rays, link-time optimisation.
 | `src/shapes_gpu.rs`, `shaders/shapes.wgsl` | applying shapes to chunks on the GPU |
 | `src/stream.rs` | rings, worker threads, GPU pools, the draw list |
 | `src/edits.rs` | the edit log and its index |
+| `src/felled.rs` | trees that were cut: what came away, where it lies; the generator asks it |
+| `src/fall.rs` | pieces on their way down: their meshes, the physics, coming to rest |
 | `src/occlusion.rs`, `shaders/occlusion.wgsl` | occlusion culling |
 | `src/walk.rs` | walking and collision |
 | `src/weather.rs` | the weather's state and rules; the scripts of the README's animations |
@@ -525,7 +586,7 @@ lighting rays, coarser voxels for bounce rays, link-time optimisation.
 ```
 cargo run --release                 # the world (or ./karst.sh, karst.cmd)
 cargo run --release --bin viewer    # every material and tree, one at a time (tools/viewer.sh)
-cargo test --release                # 32 unit tests, no GPU needed
+cargo test --release                # 46 unit tests, no GPU needed
 cargo test --release -- --ignored   # 2 picture tests against tests/ref (UPDATE_REF=1 stores new ones)
 ```
 
@@ -562,7 +623,11 @@ Headless: `--screenshot out.png` with `--width --height --spp N`, or
 `--moving N` frames of a moving camera (prints GPU time per pass) with
 `--settle --hold --freeze --strafe --turn --dump --dump-last`. For
 pictures: `--flash --mist --fog --rays --ui --voxel-view --dig N --radius
---build --smiley CM`. `--river-map out.png`
+--build --smiley CM`. `--fell S` cuts the tree nearest the camera (or
+nearest `--fell-at " x,z"`) through, `--fell-height` cm up, and gives it S
+seconds to fall before the picture (`--fell rest`: until it lies);
+`--fell-save FILE` then saves and loads again; with `FELL_TRACE` set, the
+fall is printed every quarter second. `--river-map out.png`
 draws the rivers of the region at 8 m a pixel and lists them. `--film seasons|weather|day --dump DIR --frames N
 --sub K` renders a scripted animation (`Weather::film`).
 
@@ -570,6 +635,15 @@ draws the rivers of the region at 8 m a pixel and lists them. `--film seasons|we
 those options and ffmpeg.
 
 ## Known limits
+
+- **Felled trees**: a piece falls whole (nothing breaks, on it or under
+  it), and falls on the generated ground: a hole dug under it is not
+  fallen into, a block built there is gone through. While it falls it
+  casts no shadow and is lit as if alone; there is a small change of
+  shape when it comes to rest and becomes voxels. A piece at rest that is
+  dug into does not fall again, nor does one whose support is cut. It does
+  not push the walker, float, or mind the season lying down (it leafs
+  each spring). Only trees: a rock overhang or a wall cut loose stays.
 
 - **Shadow detail is one voxel**: 4 cm near you, coarser with distance, so
   far slopes catch the first sun slightly late and block edges look

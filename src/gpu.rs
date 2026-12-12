@@ -105,6 +105,13 @@ fn shader(parts: &[&str]) -> String {
     src
 }
 
+/// Meshes that are not a chunk of the world's: the pieces of a tree on its way down
+/// (fall.rs). Their entries in the instance buffer come after the chunks'.
+pub const LOOSE_INSTANCES: usize = 4096;
+/// How many things can be on their way down at once, each with a pose of its own for
+/// `vs` in mesh.wgsl (pose 0 is "where it was made": the chunks').
+pub const BODIES: usize = 16;
+
 /// One chunk mesh to draw.
 #[derive(Clone, Copy)]
 pub struct Draw {
@@ -211,6 +218,7 @@ pub struct Renderer {
     verts_buf: wgpu::Buffer,
     idx_buf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
+    bodies_buf: wgpu::Buffer,
     /// The running water's surface (flow.rs): vertices, indices, an instance
     /// per chunk of water, and the draws (first index, count, first vertex, instance).
     /// Running water (water_vol.wgsl): how full each cell near the camera is, what the water is
@@ -485,11 +493,11 @@ impl Renderer {
         let menu_buf = buffer("menu", ((8 + MENU_ROWS * MENU_COLS + MENU_ROWS) * 4) as u64, wgpu::BufferUsages::STORAGE | dst);
         let verts_buf = buffer("mesh vertices", (32u64 << 20).min(max_mesh_bytes), VERT_USAGE);
         let idx_buf = buffer("mesh indices", (16u64 << 20).min(max_mesh_bytes), IDX_USAGE);
-        let inst_buf = buffer("chunk instances", slots as u64 * 16, wgpu::BufferUsages::VERTEX | dst);
+        let inst_buf = buffer("chunk instances", (slots as usize + LOOSE_INSTANCES) as u64 * 16, wgpu::BufferUsages::VERTEX | dst);
         let batch = device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) && std::env::var_os("VOXEL_NO_BATCH").is_none();
         println!("chunk draws: {}", if batch { "batched into one call" } else { "one call per chunk" });
         // Room for two draws per chunk: its one-sided and its two-sided triangles.
-        let indirect_buf = batch.then(|| buffer("chunk draws", slots as u64 * 60, wgpu::BufferUsages::INDIRECT | dst));
+        let indirect_buf = batch.then(|| buffer("chunk draws", (slots as usize + LOOSE_INSTANCES) as u64 * 60, wgpu::BufferUsages::INDIRECT | dst));
         let gbuffer = Self::make_gbuffer(&device, width, height);
         let occl = DepthReduce::new(&device, &gbuffer.pos, width, height);
         let hist = [Self::make_hist(&device, width, height), Self::make_hist(&device, width, height)];
@@ -503,8 +511,10 @@ impl Renderer {
         // Mesh -> G-buffer pipeline.
         let mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mesh bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT)],
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT), uniform_entry(1, wgpu::ShaderStages::VERTEX)],
         });
+        // The poses of what is on its way down: three rows of four numbers each (see `write_bodies`).
+        let bodies_buf = buffer("bodies", BODIES as u64 * 48, wgpu::BufferUsages::UNIFORM | dst);
         let mesh_module = shader_module(&device, "mesh", shader(&[include_str!("shaders/mesh.wgsl")]));
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh layout"),
@@ -594,7 +604,7 @@ impl Renderer {
         let mesh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh bg"),
             layout: &mesh_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: bodies_buf.as_entire_binding() }],
         });
 
         // Running water, out of a volume: see water_vol.wgsl.
@@ -759,6 +769,7 @@ impl Renderer {
             verts_buf,
             idx_buf,
             inst_buf,
+            bodies_buf,
             vol_tex,
             vol_bg,
             vol_pipeline,
@@ -1162,6 +1173,12 @@ impl Renderer {
             }));
         }
         self.queue.write_buffer(self.vol_boxes.as_ref().unwrap(), 0, data);
+    }
+    /// Where each thing on its way down is, for this frame: a point of it that was at
+    /// `p` from the camera when it was made is now at `m * p + d`, given as the three
+    /// rows of `m`, each followed by its part of `d` (cm).
+    pub fn write_bodies(&self, poses: &[[f32; 12]; BODIES]) {
+        self.queue.write_buffer(&self.bodies_buf, 0, bytemuck::cast_slice(poses));
     }
     pub fn write_instance(&self, slot: usize, data: [i32; 4]) {
         self.queue.write_buffer(&self.inst_buf, slot as u64 * 16, bytemuck::cast_slice(&data));

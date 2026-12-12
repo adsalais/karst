@@ -265,6 +265,14 @@ struct Slot {
     blade_level: u8,
 }
 
+/// A mesh that is not a chunk's (see `Streamer::add_loose`): where it is in the GPU pools.
+struct Loose {
+    verts: (u32, u32),
+    idx: (u32, u32),
+    idx_count: u32,
+    one_sided: u32,
+}
+
 /// A chunk that left its ring's window, kept as it was in the GPU pools in
 /// case the window comes back over it (see `Streamer::kept`).
 struct Kept {
@@ -298,6 +306,7 @@ pub struct Streamer {
     inited: bool,
     cam: DVec3,
     slots: Vec<Slot>,
+    loose: Vec<Option<Loose>>,
     /// One bit per slot: set while the slot holds a mesh. The draw list is
     /// made every frame, and most slots are empty (air, or deep underground).
     meshed: Vec<u64>,
@@ -398,6 +407,7 @@ impl Streamer {
             inited: false,
             cam: DVec3::ZERO,
             slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, water: 0, fade: false, turf: None, blade_verts: None, blade_idx: None, blade_count: 0, blade_level: 0 }; n],
+            loose: Vec::new(),
             meshed: vec![0; n.div_ceil(64)],
             // Everything starts "not loaded".
             grid: vec![NOT_LOADED; n],
@@ -1212,17 +1222,27 @@ impl Streamer {
     /// Regenerate the resident chunks these edits touch. Each chunk is queued
     /// once, however many of the edits touch it.
     fn invalidate(&mut self, ops: &[Op]) {
-        // The chunks that left a window and that these edits touch are no longer what they were.
+        let boxes: Vec<(IVec3, IVec3)> = ops
+            .iter()
+            .map(|op| {
+                let r = IVec3::splat(op.r.ceil().min(1e9) as i32);
+                (op.c.saturating_sub(r), op.c.saturating_add(r))
+            })
+            .collect();
+        self.remake(&boxes);
+    }
+
+    /// Regenerate the resident chunks that these boxes (cm) touch: what is in them is
+    /// no longer what the chunks were made from.
+    pub fn remake(&mut self, boxes: &[(IVec3, IVec3)]) {
+        // The chunks that left a window and that these boxes touch are no longer what they were.
         let stale: Vec<(usize, IVec3)> = self
             .kept
             .keys()
             .filter(|(ring, c)| {
                 let s = self.cell(*ring) as i64;
                 let size = CHUNK as i64 * s;
-                ops.iter().any(|op| {
-                    let reach = op.r.ceil() as i64 + 2 * s;
-                    (0..3).all(|a| (op.c[a] as i64 + reach).div_euclid(size) >= c[a] as i64 && (op.c[a] as i64 - reach).div_euclid(size) <= c[a] as i64)
-                })
+                boxes.iter().any(|(lo, hi)| (0..3).all(|a| (hi[a] as i64 + 2 * s).div_euclid(size) >= c[a] as i64 && (lo[a] as i64 - 2 * s).div_euclid(size) <= c[a] as i64))
             })
             .copied()
             .collect();
@@ -1237,11 +1257,10 @@ impl Streamer {
             let size = CHUNK as i64 * s;
             let (wlo, whi) = (self.origins[ring].max(IVec3::new(i32::MIN, 0, i32::MIN)), self.origins[ring] + IVec3::splat(self.r - 1));
             let mut chunks: HashSet<IVec3> = HashSet::new();
-            for op in ops {
-                // 64-bit, and clamped to the window: a far-away or huge edit costs nothing.
-                let reach = op.r.ceil() as i64 + 2 * s;
-                let axis = |c: i32, lo: i32, hi: i32| ((c as i64 - reach).div_euclid(size).max(lo as i64) as i32, (c as i64 + reach).div_euclid(size).min(hi as i64) as i32);
-                let (x, y, z) = (axis(op.c.x, wlo.x, whi.x), axis(op.c.y, wlo.y, whi.y), axis(op.c.z, wlo.z, whi.z));
+            for (lo, hi) in boxes {
+                // 64-bit, and clamped to the window: a far-away or huge box costs nothing.
+                let axis = |a: usize| (((lo[a] as i64 - 2 * s).div_euclid(size).max(wlo[a] as i64)) as i32, ((hi[a] as i64 + 2 * s).div_euclid(size).min(whi[a] as i64)) as i32);
+                let (x, y, z) = (axis(0), axis(1), axis(2));
                 for cy in y.0..=y.1 {
                     for cz in z.0..=z.1 {
                         for cx in x.0..=x.1 {
@@ -1260,6 +1279,40 @@ impl Streamer {
             self.enqueue(ring, cols, When::Edit);
         }
         self.prune_queue();
+    }
+
+    /// Put a mesh that is not a chunk of the world's into the GPU pools, to be drawn
+    /// with the chunks: a chunk-sized part of a piece of a tree on its way down
+    /// (fall.rs), made as the chunk `c` of the finest ring and drawn with the pose of
+    /// body `body` (see `vs` in mesh.wgsl). Returns its number, or None if there is
+    /// no room for it.
+    pub fn add_loose(&mut self, gpu: &mut Renderer, c: IVec3, body: u32, verts: &[chunk::Vert], idx: &[u16], one_sided: u32) -> Option<usize> {
+        let k = self.loose.iter().position(Option::is_none).or_else(|| {
+            (self.loose.len() < crate::gpu::LOOSE_INSTANCES).then(|| {
+                self.loose.push(None);
+                self.loose.len() - 1
+            })
+        })?;
+        let va = Self::reserve(&mut self.verts, verts.len(), |n| gpu.grow_verts(n))?;
+        let Some(ia) = Self::reserve(&mut self.idx, idx.len(), |n| gpu.grow_idx(n)) else {
+            self.verts.release(va);
+            return None;
+        };
+        gpu.write_verts(va.0, verts);
+        gpu.write_idx(ia.0, idx);
+        gpu.write_instance(self.slots.len() + k, [c.x, c.y, c.z, (body as i32) << 16]);
+        self.loose[k] = Some(Loose { verts: va, idx: ia, idx_count: idx.len() as u32, one_sided });
+        self.redraw = true;
+        Some(k)
+    }
+
+    /// Take a mesh given to `add_loose` away again.
+    pub fn free_loose(&mut self, k: usize) {
+        if let Some(l) = self.loose.get_mut(k).and_then(Option::take) {
+            self.verts.release(l.verts);
+            self.idx.release(l.idx);
+            self.redraw = true;
+        }
     }
 
     /// Replace all edits (after loading a save) and regenerate what they touch.
@@ -1393,6 +1446,12 @@ impl Streamer {
         // by the depth test before any shading work is spent on it.
         found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         out.extend(found.into_iter().map(|(_, d)| d));
+        // What is on its way down: few, and never hidden for long.
+        for (k, l) in self.loose.iter().enumerate() {
+            if let Some(l) = l {
+                out.push(Draw { first_index: l.idx.0, index_count: l.idx_count, one_sided: l.one_sided, water: 0, base_vertex: l.verts.0 as i32, instance: (self.slots.len() + k) as u32 });
+            }
+        }
         hidden
     }
 }
