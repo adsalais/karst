@@ -113,6 +113,29 @@ struct Job {
     cx: i32,
     cz: i32,
     items: Vec<(i32, u32)>, // (cy, slot version)
+    when: When,
+}
+
+/// How pressing a job is.
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    /// An edit: before everything else, so that it shows at once.
+    Edit,
+    /// Chunks that are not there yet: by distance from the camera.
+    New,
+    /// Chunks made again for their grass blades (`update_detail`). The old
+    /// ones are on screen meanwhile, so these wait for all that is new.
+    ///
+    /// They used to go by distance like the rest, and being near they went
+    /// first: some 70 columns of them for every 2.5 m walked, against 32
+    /// new ones at the edge of the finest ring, which is wanted the moment
+    /// it is asked for. Running through a wood at 7.2 m/s (`--run 7.2`), the
+    /// finest ring had chunks missing within its reach for 87 % of the way,
+    /// as near as 12 m, and the coarser ring that stands in for them showed
+    /// (trees without their leaves, then leaves all at once). With the
+    /// blades last: a third of the way, none nearer than 24 m. At a walk,
+    /// 15 % and 26 m before, 4 % and 31 m now.
+    Blades,
 }
 
 impl PartialEq for Job {
@@ -425,23 +448,26 @@ impl Streamer {
     }
 
     /// How soon a column should be generated: its distance from the camera in chunks.
-    fn priority(&self, ring: usize, cx: i32, cz: i32) -> f32 {
+    fn priority(&self, ring: usize, cx: i32, cz: i32, when: When) -> f32 {
+        if when == When::Edit {
+            return -1.0 + ring as f32 * 0.01;
+        }
         let size = (CHUNK * self.cell(ring)) as f64;
         let dx = (cx as f64 + 0.5) * size - self.cam.x;
         let dz = (cz as f64 + 0.5) * size - self.cam.z;
-        ((dx * dx + dz * dz).sqrt() / size) as f32
+        ((dx * dx + dz * dz).sqrt() / size) as f32 + if when == When::Blades { 1000.0 } else { 0.0 }
     }
 
-    fn enqueue(&mut self, ring: usize, cols: Columns, urgent: bool) {
+    fn enqueue(&mut self, ring: usize, cols: Columns, when: When) {
         if cols.is_empty() {
             return;
         }
         let shared = self.shared.clone();
         let mut q = shared.queue.lock().unwrap();
         for ((cx, cz), items) in cols {
-            let key = if urgent { -1.0 + ring as f32 * 0.01 } else { self.priority(ring, cx, cz) };
+            let key = self.priority(ring, cx, cz, when);
             let detail = if ring == 0 { self.detail_cols.get(&(cx, cz)).copied().unwrap_or(0) } else { 0 };
-            q.push(Job { key, ring: ring as u32, level: self.base + ring as u32, mesh: self.mesh, detail, cx, cz, items });
+            q.push(Job { key, ring: ring as u32, level: self.base + ring as u32, mesh: self.mesh, detail, cx, cz, items, when });
             self.outstanding += 1;
         }
         drop(q);
@@ -463,9 +489,7 @@ impl Streamer {
                 self.outstanding -= 1;
                 continue;
             }
-            if job.key >= 0.0 {
-                job.key = self.priority(ring, job.cx, job.cz);
-            }
+            job.key = self.priority(ring, job.cx, job.cz, job.when);
             job.detail = if ring == 0 { self.detail_cols.get(&(job.cx, job.cz)).copied().unwrap_or(0) } else { 0 };
             q.push(job);
         }
@@ -502,7 +526,7 @@ impl Streamer {
         if ring + 1 < self.num_rings {
             self.fade_rescan[ring + 1] = true;
         }
-        self.enqueue(ring, cols, false);
+        self.enqueue(ring, cols, When::New);
     }
 
     /// Recentre the rings on the camera (position in cm).
@@ -583,7 +607,10 @@ impl Streamer {
         // Regenerate the changed columns (the old version stays visible meanwhile).
         let o = self.origins[0];
         let mut cols = Columns::new();
+        // (Columns with a chunk that has never been made are new, not redone.)
+        let mut new_cols = Columns::new();
         for (cx, cz) in changed {
+            let mut new = false;
             for y in o.y.max(0)..o.y + self.r {
                 let cc = IVec3::new(cx, y, cz);
                 if !self.in_window(0, cc) {
@@ -592,13 +619,18 @@ impl Streamer {
                 let i = self.slot_index(0, cc);
                 // Only chunks that hold (or may still get) a mesh need redoing.
                 if self.slots[i].verts.is_some() || self.grid[i] == NOT_LOADED {
+                    new |= self.grid[i] == NOT_LOADED;
                     self.slots[i].ver = self.slots[i].ver.wrapping_add(1);
                     cols.entry((cx, cz)).or_default().push((y, self.slots[i].ver));
                 }
             }
+            if new && let Some(items) = cols.remove(&(cx, cz)) {
+                new_cols.insert((cx, cz), items);
+            }
         }
-        let any = !cols.is_empty();
-        self.enqueue(0, cols, false);
+        let any = !cols.is_empty() || !new_cols.is_empty();
+        self.enqueue(0, cols, When::Blades);
+        self.enqueue(0, new_cols, When::New);
         any
     }
 
@@ -922,7 +954,7 @@ impl Streamer {
                 self.slots[i].ver = self.slots[i].ver.wrapping_add(1);
                 cols.entry((c.x, c.z)).or_default().push((c.y, self.slots[i].ver));
             }
-            self.enqueue(ring, cols, true);
+            self.enqueue(ring, cols, When::Edit);
         }
         self.prune_queue();
     }
@@ -945,6 +977,34 @@ impl Streamer {
     pub fn ring_triangles(&self) -> Vec<u64> {
         let per = (self.r * self.r * self.r) as usize;
         (0..self.num_rings).map(|r| self.slots[r * per..(r + 1) * per].iter().map(|s| s.idx_count as u64 / 3).sum()).collect()
+    }
+
+    /// How near the camera (cm, along the axes, as the hand-over between
+    /// rings measures it) the nearest group of chunks of `ring` is that has
+    /// not all loaded, among those within 10 m of the camera's height. Where
+    /// that is less than `fade_radius`, the coarser ring is standing in for
+    /// this one in view. (For `--run`, which measures how streaming keeps up.)
+    pub fn nearest_unready(&self, ring: usize) -> f32 {
+        let size = (CHUNK * self.cell(ring)) as f64 * 4.0;
+        let o = self.origins[ring] >> 2i32;
+        let mut best = f32::MAX;
+        for y in 0..self.r / 4 {
+            for z in 0..self.r / 4 {
+                for x in 0..self.r / 4 {
+                    let g = o + IVec3::new(x, y, z);
+                    if self.group_ready(ring, g * 4) {
+                        continue;
+                    }
+                    let lo = (g.as_dvec3() * size - self.cam).as_vec3();
+                    let hi = lo + Vec3::splat(size as f32);
+                    if lo.y > 1000.0 || hi.y < -1000.0 {
+                        continue;
+                    }
+                    best = best.min(lo.max(-hi).max(Vec3::ZERO).max_element());
+                }
+            }
+        }
+        best
     }
 
     fn group_ready(&self, ring: usize, c: IVec3) -> bool {
