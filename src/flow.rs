@@ -173,6 +173,9 @@ pub struct Sim {
     boxed: Map<u8>,
     /// What `geo` found for a cell: open sides, and the sides towards the nearest drop << 8.
     geos: Map<u16>,
+    /// The lowest cell of generated water in each column of a river, with the river and the
+    /// stretch of it the column is in: where a river's water rises (see `sources`).
+    lows: Vec<(u64, u32, u32)>,
     /// The cell the camera is in.
     eye: IVec3,
     tiles: HashMap<(i32, i32), t::Tile>,
@@ -204,7 +207,7 @@ fn stable(total: f32) -> f32 {
 
 impl Sim {
     pub fn new(ops: Arc<RwLock<OpLog>>) -> Self {
-        Sim { ops, cells: Map::default(), awake: Vec::new(), now: 0, cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), shown: None, boxed: Map::default(), eye: IVec3::ZERO, geos: Map::default(), tiles: HashMap::new(), centre: None, lake: (t::WATER as i32).div_euclid(S), tick_ms: 0.0, looked: 0, since: 24, tally: [0.0; 5], volume_ms: 0.0 }
+        Sim { ops, cells: Map::default(), awake: Vec::new(), now: 0, cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), shown: None, boxed: Map::default(), eye: IVec3::ZERO, geos: Map::default(), lows: Vec::new(), tiles: HashMap::new(), centre: None, lake: (t::WATER as i32).div_euclid(S), tick_ms: 0.0, looked: 0, since: 24, tally: [0.0; 5], volume_ms: 0.0 }
     }
 
     pub fn cells(&self) -> usize {
@@ -334,6 +337,8 @@ impl Sim {
         self.masks.retain(|k, _| within(&(k.x, k.z), FAR + 1));
         self.geos.retain(|k, _| { let v = unkey(*k); within(&(v.x >> 6, v.z >> 6), FAR + 1) });
         self.tiles.retain(|k, _| within(k, FAR + 1));
+        let cols = &self.cols;
+        self.lows.retain(|(k, ..)| { let v = unkey(*k); cols.contains_key(&col(v.x >> 6, v.z >> 6)) });
         for cz in c.1 - FAR..=c.1 + FAR {
             for cx in c.0 - FAR..=c.0 + FAR {
                 if !self.cols.contains_key(&col(cx, cz)) {
@@ -344,6 +349,51 @@ impl Sim {
         }
         // (Which water moves has changed: every cell looks again.)
         self.wake_all();
+        self.sources();
+    }
+
+    /// Where each river's water rises: in the first stretch of it that lies where water moves.
+    ///
+    /// That is the river's spring when the spring is within reach. When it is not (the camera
+    /// is more than `ACTIVE` chunks down the river from it), the water rises where the river
+    /// comes into what moves instead, as much of it as at the spring. Without this a river
+    /// whose spring was out of reach ran dry: the standing water at the edge feeds what moves
+    /// only by the difference in level, and a stream carries on from there what it is given.
+    /// Measured 100 m down the brook by the house: 0.016 cells of water a tick came in, where
+    /// the spring gives 0.32, and of the 4900 cells of water it began with 1260 were left
+    /// after two minutes, a trickle.
+    fn sources(&mut self) {
+        // The first stretch of each river that moves...
+        let mut first: HashMap<u32, u32> = HashMap::new();
+        let mut moving: std::collections::HashSet<(u32, u32)> = Default::default();
+        for &(k, river, stretch) in &self.lows {
+            if self.moving(unkey(k)) {
+                moving.insert((river, stretch));
+                let e = first.entry(river).or_insert(stretch);
+                *e = (*e).min(stretch);
+            }
+        }
+        // (...or the one after it, unless that first one is the spring itself: the edge of what
+        // moves cuts through the first, and the part of it that moves may be a few columns.)
+        for (river, stretch) in first.iter_mut() {
+            if *stretch > 0 && moving.contains(&(*river, *stretch + 1)) {
+                *stretch += 1;
+            }
+        }
+        for i in 0..self.lows.len() {
+            let (k, river, stretch) = self.lows[i];
+            let v = unkey(k);
+            let src = if self.moving(v) && first.get(&river) == Some(&stretch) { SPRING } else { 0.0 };
+            // (A cell that ran dry while no water rose in it is gone: it comes back.)
+            if src > 0.0 && !self.cells.contains_key(&k) && !self.solid(v) {
+                let (open, dirs) = self.geo(v);
+                self.cells.insert(k, Cell { m: 0.0, open, dirs, src, fx: 0.0, fz: 0.0, seen: 0.0, vis: false, grow: 0.0, runs: true, last: -1.0, woke: self.now + 1, done: 0 });
+                self.awake.push(k);
+            }
+            if let Some(c) = self.cells.get_mut(&k) {
+                c.src = src;
+            }
+        }
     }
 
     /// The generated rivers' water in one chunk column: every cell between
@@ -364,10 +414,12 @@ impl Sim {
                     let m = (top - y as f32).clamp(0.0, 1.0);
                     if m > MIN && y >= self.lake && !self.solid(v) {
                         let (open, dirs) = self.geo(v);
-                        // A spring is the lowest cell of each column of the river's first stretch.
-                        let src = if a.k == 0 && lowest { SPRING } else { 0.0 };
+                        // (The lowest cell of each column is where the river's water may rise: see `sources`.)
+                        if lowest {
+                            self.lows.push((key(v), a.river, a.k));
+                        }
                         lowest = false;
-                        self.cells.insert(key(v), Cell { m, open, dirs, src, fx: 0.0, fz: 0.0, seen: m, vis: true, grow: 1.0, runs: false, last: -1.0, woke: 0, done: 0 });
+                        self.cells.insert(key(v), Cell { m, open, dirs, src: 0.0, fx: 0.0, fz: 0.0, seen: m, vis: true, grow: 1.0, runs: false, last: -1.0, woke: 0, done: 0 });
                     }
                 }
             }
@@ -403,6 +455,7 @@ impl Sim {
         self.cols.clear();
         self.masks.clear();
         self.geos.clear();
+        self.lows.clear();
         let c = self.centre.take();
         if let Some(c) = c {
             self.camera(DVec3::new(((c.0 << 6) * S) as f64, 0.0, ((c.1 << 6) * S) as f64));
