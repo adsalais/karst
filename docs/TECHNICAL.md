@@ -271,7 +271,16 @@ sun rays in damp air, lightning with the cloud lit from inside.
 
 ## Water
 
-**Lakes** are one level (56 m): everything below it is under water.
+**Lakes** stand at one level (56 m), over the columns where the generated
+land lies lower (`terrain::lake_level`): there the open cells up to that
+level are the lake, full and still, and a surface is drawn over them. A
+hole dug lower than that elsewhere is dry. A lake takes whatever water
+comes into its cells (a river ends there) and is never emptied or raised.
+Where digging opens it to what is not the lake, its cells there become
+cells of running water that always hold what standing water holds at
+their depth (`Sim::shore` in flow.rs): the hole fills to the lake's level
+and no higher, a trench from the shore within seconds, a shaft joined to
+the lake's bed by 10 m of tunnel in about a minute and a half.
 
 **Rivers** (`water.rs`) are a pure function of position, like the terrain.
 Each 1024 m tile may have one hashed spring on a hillside. Its course is
@@ -304,7 +313,8 @@ outward it takes as much. So a river runs wherever it enters the moving
 part though its spring is out of reach (0.20 cells a tick reach the lake
 against the spring's 0.24), and a diverted one stays diverted. Within
 four columns of such a cell the edge is a bank. Water that leaves the moving
-part or reaches the lakes' level is gone; a spring adds a fixed amount
+part or comes into a lake's cell is gone (not all water under the lakes'
+level, as it used to be: it runs down a shaft or into a cave below it); a spring adds a fixed amount
 each tick (315 l/s for the brook by the house). Beds have banks 40 cm above the generated water and no
 boulders in them, so that cells of 16 cm can hold the stream. The top of a pond also evens out with
 water up to 10 cells away, or a pool cannot pass on what a fall brings.
@@ -563,8 +573,10 @@ those options and ffmpeg.
   like syrup, having no momentum), is drawn as plain faces lifted to at
   least half a cell, and exists only within 205 m. Leaving and coming
   back puts the generated rivers' water there again. Walking does not
-  know it. Anything dug below the lakes' level fills, joined to a lake
-  or not. Rivers do not join. Under the surface the camera sees no water,
+  know it. A hole opened to a lake fills with running water, which
+  is drawn only within 41 m of the camera and 10 m above or below it:
+  from farther off the hole looks dry. Ground within 24 cm over the
+  lakes' level looks wet anywhere, in a dry pit too. Rivers do not join. Under the surface the camera sees no water,
   and a mirror shows lakes but not rivers.
 - **Snow and ice are drawn, not built**: you walk at the old ground level
   through deep snow and swim through the ice. The ground is raised by
