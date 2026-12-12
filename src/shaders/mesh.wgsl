@@ -23,6 +23,8 @@ struct VOut {
     @location(7) canopy: f32,                     // ground: how far under a broadleaf crown it lies (0 to 1)
 };
 
+const RIVER_NEARER: f32 = 1.0;
+
 @vertex
 fn vs(v: VIn) -> VOut {
     let ring = u32(v.inst.w) & 255u;
@@ -68,6 +70,15 @@ fn vs(v: VIn) -> VOut {
         rel.y += lying * smoothstep(0.45, 0.9, v.n.y) * smoothstep(0.0, 40.0, alt);
     }
 
+    if (mat == 31u && v.n.z > -0.5) {
+        // A river's surface (chunk.rs: `water_mesh`) is brought RIVER_NEARER of its ring's
+        // cells nearer the camera, along the line of sight. It is the generated surface, and
+        // the ground it lies on is this ring's, evened out over cells of 16 cm, 64 cm or more:
+        // in a thin stream or down a fall the two are within centimetres of each other, and
+        // which was in front changed from one frame to the next with the camera's shift
+        // inside the pixel. A far fall was there in one frame and gone in the next.
+        rel -= normalize(rel) * min(RIVER_NEARER * r.cell, 0.5 * length(rel));
+    }
     let w = dot(params.cam_fwd.xyz, rel);
     let t = params.cam_fwd.w;
     let aspect = f32(params.width) / f32(params.height);
