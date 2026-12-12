@@ -265,6 +265,23 @@ struct Slot {
     blade_level: u8,
 }
 
+/// A chunk that left its ring's window, kept as it was in the GPU pools in
+/// case the window comes back over it (see `Streamer::kept`).
+struct Kept {
+    /// The slot as it was. (Its `ver` and `fade` are not used again.)
+    slot: Slot,
+    /// Its word in the grid: `EMPTY`, or where its voxels are.
+    word: u32,
+    bytes: u64,
+    /// When it left: the smallest is the first to go.
+    stamp: u64,
+}
+
+/// How much of the GPU pools the chunks that left may hold.
+const KEPT_BYTES: u64 = 512 << 20;
+/// And how many of them there may be (most are empty air, and hold nothing but their name).
+const KEPT_CHUNKS: usize = 400_000;
+
 /// Chunks whose grass blades are to be made again: by column, (cy, slot version, the turf).
 type TurfColumns = HashMap<(i32, i32), Vec<(i32, u32, Arc<chunk::GrassGround>)>>;
 
@@ -315,6 +332,25 @@ pub struct Streamer {
     pub ops: Arc<RwLock<OpLog>>,
     /// Jobs queued or running whose results have not been applied yet.
     pub outstanding: usize,
+    /// The chunks that left the finest ring's window lately, by (ring,
+    /// chunk), as they were: up to `KEPT_BYTES` of the GPU pools, the longest
+    /// gone given up first. A window that comes back over one takes it as it
+    /// is, with nothing to generate: turning back, or pacing up and down,
+    /// costs nothing. (Going on in one direction it does nothing: everything
+    /// ahead is new.) An edit that touches one throws it away.
+    ///
+    /// Only the finest ring's: its window moves every 10 m, and it is its
+    /// chunks whose late arrival shows, near the camera. The next ring's
+    /// moves every 41 m, and the one after every 164 m: they would take a
+    /// quarter of the room for something seldom needed and seen from afar.
+    kept: HashMap<(usize, IVec3), Kept>,
+    kept_order: BTreeMap<u64, (usize, IVec3)>,
+    kept_bytes: u64,
+    kept_stamp: u64,
+    /// Chunks taken back from `kept` by the last move of a window: `pump` gives them their place in the picture.
+    taken_back: Vec<usize>,
+    /// How many chunks were taken back from `kept` in all (for `--run`).
+    pub taken_back_count: u64,
     /// Grass blades came or went since the last `pump`: the picture has changed.
     redraw: bool,
     /// Columns of the finest ring that carry real grass blades (those near the camera).
@@ -382,6 +418,12 @@ impl Streamer {
             rx,
             ops,
             outstanding: 0,
+            kept: HashMap::new(),
+            kept_order: BTreeMap::new(),
+            kept_bytes: 0,
+            kept_stamp: 0,
+            taken_back: Vec::new(),
+            taken_back_count: 0,
             redraw: false,
             detail_cols: Default::default(),
             detail_centre: None,
@@ -493,6 +535,85 @@ impl Streamer {
         self.slots[i].blade_count = 0;
     }
 
+    /// A chunk leaves its window: keep what it holds (see `kept`), if it had finished loading.
+    fn keep(&mut self, ring: usize, i: usize) {
+        let word = self.grid[i];
+        let c = self.slots[i].coord;
+        // (The finest ring only: see `kept`.)
+        if ring != 0 || word == NOT_LOADED || c.x == i32::MIN || c.y < 0 {
+            self.free_slot(i);
+            return;
+        }
+        // The slot's books are closed as `free_slot` would, but its ranges in the pools stay taken.
+        let empty = Slot { coord: c, ver: self.slots[i].ver, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, water: 0, fade: false, turf: None, blade_verts: None, blade_idx: None, blade_count: 0, blade_level: 0 };
+        let slot = std::mem::replace(&mut self.slots[i], empty);
+        if slot.nodes.is_some() {
+            self.loaded_chunks -= 1;
+        }
+        self.meshed[i / 64] &= !(1 << (i % 64));
+        self.triangles -= (slot.idx_count + slot.blade_count) as u64 / 3;
+        let len = |a: Option<(u32, u32)>| a.map_or(0, |a| a.1 as u64);
+        let bytes = len(slot.nodes) * 16 + len(slot.mats) * 4 + (len(slot.verts) + len(slot.blade_verts)) * 12 + (len(slot.idx) + len(slot.blade_idx)) * 2;
+        self.kept_stamp += 1;
+        self.kept_bytes += bytes;
+        self.kept_order.insert(self.kept_stamp, (ring, c));
+        if let Some(old) = self.kept.insert((ring, c), Kept { slot, word, bytes, stamp: self.kept_stamp }) {
+            self.kept_order.remove(&old.stamp);
+            self.give_up(old);
+        }
+        while self.kept_bytes > KEPT_BYTES || self.kept.len() > KEPT_CHUNKS {
+            if !self.give_up_oldest() {
+                break;
+            }
+        }
+    }
+
+    /// Release what a kept chunk holds in the pools.
+    fn give_up(&mut self, k: Kept) {
+        self.kept_bytes -= k.bytes;
+        let s = k.slot;
+        s.nodes.into_iter().for_each(|a| self.nodes.release(a));
+        s.mats.into_iter().for_each(|a| self.mats.release(a));
+        s.verts.into_iter().chain(s.blade_verts).for_each(|a| self.verts.release(a));
+        s.idx.into_iter().chain(s.blade_idx).for_each(|a| self.idx.release(a));
+    }
+
+    fn give_up_oldest(&mut self) -> bool {
+        let Some((_, key)) = self.kept_order.pop_first() else { return false };
+        if let Some(k) = self.kept.remove(&key) {
+            self.give_up(k);
+        }
+        true
+    }
+
+    /// A window comes over chunk `c` (slot `i`, empty, already named `c`):
+    /// if it was kept, it is back as it was. Returns whether it was.
+    fn take_back(&mut self, ring: usize, i: usize, c: IVec3) -> bool {
+        let Some(k) = self.kept.remove(&(ring, c)) else { return false };
+        self.kept_order.remove(&k.stamp);
+        self.kept_bytes -= k.bytes;
+        let ver = self.slots[i].ver;
+        self.slots[i] = Slot { ver, ..k.slot };
+        if self.slots[i].nodes.is_some() {
+            self.loaded_chunks += 1;
+        }
+        self.triangles += (self.slots[i].idx_count + self.slots[i].blade_count) as u64 / 3;
+        // (It is drawn once `pump` has told the GPU where it stands.)
+        if self.slots[i].verts.is_some() {
+            self.taken_back.push(i);
+        }
+        if self.set_grid(i, k.word) && ring + 1 < self.num_rings {
+            self.fade_check.push((ring + 1, c >> 2i32));
+        }
+        self.taken_back_count += 1;
+        true
+    }
+
+    /// How much of the GPU pools the chunks that left a window hold, in bytes.
+    pub fn kept_bytes(&self) -> u64 {
+        self.kept_bytes
+    }
+
     /// Replace a chunk's grass blades.
     fn set_blades(&mut self, gpu: &mut Renderer, i: usize, level: u8, mesh: &BladeMesh) {
         self.drop_blades(i);
@@ -595,6 +716,7 @@ impl Streamer {
     fn shift(&mut self, ring: usize, origin: IVec3) {
         self.origins[ring] = origin;
         let mut cols = Columns::new();
+        let mut turfs = TurfColumns::new();
         for y in 0..self.r {
             for z in 0..self.r {
                 for x in 0..self.r {
@@ -603,11 +725,24 @@ impl Streamer {
                     if self.slots[i].coord == c {
                         continue;
                     }
-                    self.free_slot(i);
+                    self.keep(ring, i);
                     self.slots[i].coord = c;
                     self.slots[i].ver = self.slots[i].ver.wrapping_add(1);
                     if c.y < 0 {
                         self.set_grid(i, EMPTY); // below the world floor
+                    } else if self.take_back(ring, i, c) {
+                        // Its grass may be wanted at another density by now.
+                        let want = self.blades_wanted(ring, c.x, c.z);
+                        if let Some(turf) = self.slots[i].turf.clone()
+                            && self.slots[i].blade_level != want
+                        {
+                            if want == 0 {
+                                self.drop_blades(i);
+                                self.slots[i].blade_level = 0;
+                            } else {
+                                turfs.entry((c.x, c.z)).or_default().push((c.y, self.slots[i].ver, turf));
+                            }
+                        }
                     } else {
                         self.set_grid(i, NOT_LOADED);
                         cols.entry((c.x, c.z)).or_default().push((c.y, self.slots[i].ver));
@@ -623,6 +758,7 @@ impl Streamer {
             self.fade_rescan[ring + 1] = true;
         }
         self.enqueue(ring, cols, When::New);
+        self.enqueue_blades(turfs);
     }
 
     /// Recentre the rings on the camera (position in cm).
@@ -844,6 +980,17 @@ impl Streamer {
         }
         let t0 = Instant::now();
         let mut changed = std::mem::take(&mut self.redraw);
+        for i in std::mem::take(&mut self.taken_back) {
+            // (Unless it left again, or was replaced, before this came round.)
+            if self.slots[i].verts.is_some() && self.meshed[i / 64] >> (i % 64) & 1 == 0 {
+                let (ring, c) = (i / self.per_ring(), self.slots[i].coord);
+                let fade = self.wants_fade(ring, c);
+                self.slots[i].fade = fade;
+                gpu.write_instance(i, [c.x, c.y, c.z, ring as i32 | (fade as i32) << 8]);
+                self.meshed[i / 64] |= 1 << (i % 64);
+                changed = true;
+            }
+        }
         let mut late = TurfColumns::new();
         while let Ok(res) = self.rx.try_recv() {
             self.outstanding -= 1;
@@ -857,7 +1004,14 @@ impl Streamer {
                 self.free_slot(i);
                 let word = match &data {
                     None => EMPTY,
-                    Some(d) => self.upload(gpu, i, ring, c, d).unwrap_or_else(|| {
+                    Some(d) => self.upload(gpu, i, ring, c, d).or_else(|| {
+                        // No room: not while chunks that left are kept.
+                        if self.kept.is_empty() {
+                            return None;
+                        }
+                        while self.give_up_oldest() {}
+                        self.upload(gpu, i, ring, c, d)
+                    }).unwrap_or_else(|| {
                         if !self.oom_warned {
                             self.oom_warned = true;
                             eprintln!("GPU pool is full: some chunks stay at coarser detail (try --ring 16)");
@@ -1048,6 +1202,26 @@ impl Streamer {
     /// Regenerate the resident chunks these edits touch. Each chunk is queued
     /// once, however many of the edits touch it.
     fn invalidate(&mut self, ops: &[Op]) {
+        // The chunks that left a window and that these edits touch are no longer what they were.
+        let stale: Vec<(usize, IVec3)> = self
+            .kept
+            .keys()
+            .filter(|(ring, c)| {
+                let s = self.cell(*ring) as i64;
+                let size = CHUNK as i64 * s;
+                ops.iter().any(|op| {
+                    let reach = op.r.ceil() as i64 + 2 * s;
+                    (0..3).all(|a| (op.c[a] as i64 + reach).div_euclid(size) >= c[a] as i64 && (op.c[a] as i64 - reach).div_euclid(size) <= c[a] as i64)
+                })
+            })
+            .copied()
+            .collect();
+        for key in stale {
+            if let Some(k) = self.kept.remove(&key) {
+                self.kept_order.remove(&k.stamp);
+                self.give_up(k);
+            }
+        }
         for ring in 0..self.num_rings {
             let s = self.cell(ring) as i64;
             let size = CHUNK as i64 * s;
