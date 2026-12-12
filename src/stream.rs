@@ -332,12 +332,17 @@ pub struct Streamer {
     pub ops: Arc<RwLock<OpLog>>,
     /// Jobs queued or running whose results have not been applied yet.
     pub outstanding: usize,
-    /// The chunks that left a window lately, by (ring, chunk), as they
-    /// were: up to `KEPT_BYTES` of the GPU pools, the longest gone given up
-    /// first. A window that comes back over one takes it as it is, with
-    /// nothing to generate: turning back, or pacing up and down, costs
-    /// nothing. (Going on in one direction it does nothing: everything
+    /// The chunks that left the finest ring's window lately, by (ring,
+    /// chunk), as they were: up to `KEPT_BYTES` of the GPU pools, the longest
+    /// gone given up first. A window that comes back over one takes it as it
+    /// is, with nothing to generate: turning back, or pacing up and down,
+    /// costs nothing. (Going on in one direction it does nothing: everything
     /// ahead is new.) An edit that touches one throws it away.
+    ///
+    /// Only the finest ring's: its window moves every 10 m, and it is its
+    /// chunks whose late arrival shows, near the camera. The next ring's
+    /// moves every 41 m, and the one after every 164 m: they would take a
+    /// quarter of the room for something seldom needed and seen from afar.
     kept: HashMap<(usize, IVec3), Kept>,
     kept_order: BTreeMap<u64, (usize, IVec3)>,
     kept_bytes: u64,
@@ -534,7 +539,8 @@ impl Streamer {
     fn keep(&mut self, ring: usize, i: usize) {
         let word = self.grid[i];
         let c = self.slots[i].coord;
-        if word == NOT_LOADED || c.x == i32::MIN || c.y < 0 {
+        // (The finest ring only: see `kept`.)
+        if ring != 0 || word == NOT_LOADED || c.x == i32::MIN || c.y < 0 {
             self.free_slot(i);
             return;
         }
