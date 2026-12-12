@@ -905,6 +905,48 @@ fn pixel_surface(lp: vec2<u32>) {
     px_tw = water_t(vec2<u32>(fpx), rd, dist);
 }
 
+// The same for a pixel that `light_find` queued, in `light_rays`: as
+// `light_find` found it, read back from where it was left (`hist_cur`, and
+// `job_out` until the pixel's rays overwrite it with their findings).
+//
+// `light_rays` used to work the surface out again with `pixel_surface`. A
+// thread of it does that when it takes a pixel off the queue, at a moment of
+// its own, and the other threads of its group wait meanwhile: the relief of
+// the surface alone (`bumped`) is 64 cell hashes, and it had been worked out
+// once already. Now it is worked out in `light_find`, where every thread
+// does the same thing at the same time.
+// (Not in the pure voxel view: there `job_out` holds what the camera ray found.)
+fn pixel_found(lp: vec2<u32>, pixel: u32) {
+    let i = pixel * HS;
+    let e1 = hist_cur[i + 1u];
+    let e2 = hist_cur[i + 2u];
+    let ns_tw = job_out[pixel * 3u];
+    let pos_ring = job_out[pixel * 3u + 1u];
+    let starts = job_out[pixel * 3u + 2u];
+    let info = u32(e2.w);
+    var s: Surf;
+    s.ok = e1.w >= 0.0;
+    var rd = pixel_dir(light_sample_px(lp), vec2<f32>(0.5));
+    if (s.ok) {
+        s.pos = pos_ring.xyz;
+        s.ring = u32(pos_ring.w);
+        s.n = e2.xyz;
+        s.ns = ns_tw.xyz;
+        s.foliage = (info & 0xffu) == 14u || (info & 0xffu) == 15u;
+        s.crown = s.foliage && ((info >> 9u) & 1u) == 0u;
+        s.lift = starts.x;
+        s.t_min = starts.y;
+        rd = e1.xyz / e1.w;
+    }
+    px_s = s;
+    px_rel = e1.xyz;
+    px_dist = e1.w;
+    px_info = info;
+    px_grass = hist_cur[i + 4u].y;
+    px_rd = rd;
+    px_tw = ns_tw.w;
+}
+
 // Look up what history holds for the pixel's surface point, and decide
 // whether the pixel sits this frame out (true: it has been stored already).
 fn pixel_history(lp: vec2<u32>) -> bool {
@@ -1171,6 +1213,12 @@ fn light_find(@builtin(global_invocation_id) gid: vec3<u32>) {
     hist_cur[i + 3u] = vec4<f32>(px_h.count, f32(px_h.ok), f32(px_settled), 1.0);
     hist_cur[i + 4u] = vec4<f32>(0.0, px_grass, px_h.busy, px_h.lamp);
     hist_cur[i + 5u] = vec4<f32>(px_h.open, px_h.open_n, 0.0, 0.0);
+    if (params.mode != 1u) {
+        // The rest of the surface, for `pixel_found`.
+        job_out[pixel * 3u] = vec4<f32>(px_s.ns, px_tw);
+        job_out[pixel * 3u + 1u] = vec4<f32>(px_s.pos, f32(px_s.ring));
+        job_out[pixel * 3u + 2u] = vec4<f32>(px_s.lift, px_s.t_min, 0.0, 0.0);
+    }
     let k = atomicAdd(&jobs[0], 1u);
     atomicStore(&jobs[4u + k], pixel);
 }
@@ -1196,8 +1244,10 @@ fn light_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Not the numbers the camera ray was aimed with.
                 rand();
                 rand();
+                pixel_surface(lp);
+            } else {
+                pixel_found(lp, pixel);
             }
-            pixel_surface(lp);
             job_begin(px_s, px_rd, px_tw, lp, px_info, px_rel.y);
             // Is anything falling, or lying, or wet, that a roof would have
             // kept off? Then ask whether this point is under one: every
