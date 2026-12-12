@@ -643,6 +643,9 @@ impl Renderer {
         });
         // (The far sides of the boxes are drawn, so that a box the camera stands in is drawn too;
         // each pixel writes the depth of the water it finds, not the box's.)
+        // (Only the far sides: `vs_vol` winds the faces clockwise seen from outside, so those are
+        // the front faces here. With both sides drawn every pixel of a box followed its ray twice,
+        // to the same answer.)
         let vol_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("running water"),
             layout: Some(&vol_layout),
@@ -662,7 +665,7 @@ impl Renderer {
                 compilation_options: Default::default(),
                 targets: &[Some(GPOS_FORMAT.into())],
             }),
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),

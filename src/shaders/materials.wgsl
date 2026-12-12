@@ -1132,11 +1132,15 @@ fn recipe(m: u32, n: vec3<f32>) -> Recipe {
 }
 
 fn detail_read(tex: u32, uvw: vec3<f32>, level: f32) -> vec4<f32> {
-    // (All three are read: a texture lookup may not sit inside a branch.)
-    let a = textureSampleLevel(detail_tex, detail_samp, uvw, level);
-    let b = textureSampleLevel(grain_tex, detail_samp, uvw, level);
-    let c = textureSampleLevel(fibre_tex, detail_samp, uvw, level);
-    return select(select(c, b, tex == 2u), a, tex == 1u);
+    // (Only the one that is wanted is read. All three used to be, for fear
+    // that a texture lookup may not sit inside a branch: that holds for
+    // `textureSample`, which works out the level itself, not for this one,
+    // which is told it.)
+    switch tex {
+        case 1u: { return textureSampleLevel(detail_tex, detail_samp, uvw, level); }
+        case 2u: { return textureSampleLevel(grain_tex, detail_samp, uvw, level); }
+        default: { return textureSampleLevel(fibre_tex, detail_samp, uvw, level); }
+    }
 }
 
 // Returns the slope in xyz and the height (0..1, 0.5 on average) in w.
