@@ -66,7 +66,7 @@ answers, so nothing settles under a roof and less under a tree. It is
 
 ## Water
 
-![A fall of the river above the lake](docs/media/river.jpg)
+![The brook by the house, falling from pool to pool](docs/media/river.jpg)
 
 Rivers are a pure function of position: a hashed spring per square
 kilometre, routed to the cheapest lake by Dijkstra over a 48 m grid, its
@@ -74,16 +74,32 @@ bed carved into the terrain and never rising. Width, depth and speed come
 from Manning's formula, steep reaches are stepped into pools and falls,
 and the shader turns speed, depth and slope into a calm clear stream, a
 foaming torrent or a white fall (foam where the Froude number passes 1).
-The water's surface is part of each chunk's mesh, drawn after the ground
-into a picture of its own that the lighting and shading read.
 
-Near the camera the running water is voxels of 16 cm that pass their
-water down and sideways: it backs up behind a boulder or a built block,
-fills a hole dug in its bed and runs down a channel dug lower. It is
-drawn without a mesh: the cells fill a 3D texture with their distance to
-the water's surface, and the shader follows each pixel's ray to where it
-enters the water, so the surface is smooth at any angle and falls are
-curtains frayed into strands.
+That is where a river begins, not what it is. Within 80 m of the camera
+the water is simulated: an amount in each voxel of 16 cm, passed down and
+sideways 240 times a second by a cellular automaton that asks only which
+of its neighbours are solid. So it runs where the ground lets it. It
+backs up behind a boulder or a built block, fills a hole dug in its bed,
+spills over the lowest point of a bank, and follows a channel dug lower
+than its bed.
+
+![The same brook turned out of its bed down a channel dug by hand](docs/media/diverted.jpg)
+
+A stream can be dammed or turned aside for good: the old bed runs dry
+below the cut and the water keeps to the new one. The simulation is
+local, and its spring is often out of reach; where the moving part ends,
+the standing water sends on a slow average of the flow that last ran
+through it, in and out, so a river runs at every place it enters and
+goes on the way it last went. (Saved edits bring the diversion back; the
+water finds it again in a few seconds.)
+
+It is drawn twice over. Out to 40 m the cells fill a 3D texture with
+their distance to the water's surface, and the shader follows each
+pixel's ray to where it enters the water: a smooth surface at any angle,
+falls as curtains frayed into strands. Beyond that the river is the
+generated one, part of each chunk's mesh at every level of detail like
+the ground, so a fall shows from across the valley; between 30 m and
+38 m the one gives way to the other pixel by pixel.
 
 ## Destructible
 
