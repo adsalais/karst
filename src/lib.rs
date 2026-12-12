@@ -1112,6 +1112,7 @@ impl ApplicationHandler for App {
                     let sun_h = self.settings.sky_light().2;
                     let (month, hour) = (self.settings.month, self.settings.tod);
                     self.settings.weather.update(dt, month, hour, sun_h, self.cam.pos, self.cam.yaw);
+                    flow::freeze(self.settings.weather.ice);
                 }
                 if !self.loading {
                     // Where it is dry (shelter.rs). Less time for it while nothing falls.
@@ -1339,6 +1340,8 @@ pub fn run(scene: Scene) {
     };
     settings.weather.held = [arg(&args, "--mist"), arg(&args, "--fog"), arg(&args, "--rays")];
     settings.weather.hold();
+    // (Before the water starts: in a frost it stands still from the first.)
+    flow::freeze(settings.weather.ice);
     // Hybrid: 4 cm cells, smoothed. --voxels: the earlier 1 cm ray traced demo.
     settings.base = arg(&args, "--base").unwrap_or(if settings.mesh { 1 } else { 0 });
     settings.rings = arg(&args, "--rings").unwrap_or(if settings.mesh { 5 } else { 6 });
@@ -1692,6 +1695,7 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
     }
     // The running water is given time to find its level (`--water TICKS`, 240 to a second).
     st.set_camera(cam.pos);
+    flow::freeze(settings.weather.ice);
     flow::run(arg(args, "--water").unwrap_or(2400));
     // (Where a lake has gone on into a hole, its surface is the chunks': made again.)
     st.reflood(true);

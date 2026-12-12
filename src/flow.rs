@@ -1614,6 +1614,49 @@ pub fn flood_changes(now: bool) -> Option<[i32; 4]> {
     f.changed.take().map(|b| [b[0] * S, b[1] * S, (b[2] + 1) * S, (b[3] + 1) * S])
 }
 
+/// How far the lakes must have frozen over (weather.rs, 0 to 1) for the running water to be
+/// frozen: about -1 C held. (The shader's `stream_ice` in composite.wgsl goes by the same.)
+pub const FREEZES: f32 = 0.16;
+/// Is the running water frozen? Then nothing of it moves: no tick is done, so no spring gives
+/// water and none runs, falls, dries or reaches a lake, until it thaws and goes on from
+/// where it was. It is still drawn (as ice), round wherever the camera goes.
+static FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The frozen water round the camera, to walk on: the last picture of how full each cell is
+/// (`Volume::fill`) and its corner in cells. None while the water runs.
+static ICE: RwLock<Option<(IVec3, Arc<Vec<u8>>)>> = RwLock::new(None);
+
+/// Tells the water how far the lakes have frozen over.
+pub fn freeze(ice: f32) {
+    FROZEN.store(ice >= FREEZES, Ordering::SeqCst);
+}
+
+/// Is this place (cm) inside frozen running water, as it is drawn?
+pub fn ice_at(p: DVec3) -> bool {
+    let ice = ICE.read().unwrap();
+    let Some((origin, fill)) = ice.as_ref() else { return false };
+    let size = IVec3::from_array(VOL);
+    let q = (p / S as f64).floor().as_ivec3() - *origin;
+    q.cmpge(IVec3::ZERO).all() && q.cmplt(size).all() && fill[(q.x + size.x * (q.y + size.y * q.z)) as usize] > 127
+}
+
+/// For a test of walking: frozen water in the cells from `lo` to `hi` (cm), and nowhere else.
+#[cfg(test)]
+pub fn test_ice(lo: IVec3, hi: IVec3) {
+    let size = IVec3::from_array(VOL);
+    let (lo, hi) = (lo.div_euclid(IVec3::splat(S)), hi.div_euclid(IVec3::splat(S)));
+    let origin = (lo + hi) / 2 - size / 2;
+    let mut fill = vec![0u8; (size.x * size.y * size.z) as usize];
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let q = IVec3::new(x, y, z) - origin;
+                fill[(q.x + size.x * (q.y + size.y * q.z)) as usize] = 255;
+            }
+        }
+    }
+    *ICE.write().unwrap() = Some((origin, Arc::new(fill)));
+}
+
 /// Ticks to do at once, without waiting for the clock (`run`).
 static AHEAD: AtomicUsize = AtomicUsize::new(0);
 
@@ -1648,11 +1691,15 @@ pub fn camera(cam: DVec3, ops: &Arc<RwLock<OpLog>>) {
                 for op in &edits {
                     sim.edited(op);
                 }
-                sim.tick();
+                let frozen = FROZEN.load(Ordering::SeqCst);
+                if !frozen {
+                    sim.tick();
+                }
                 n += 1;
                 let ahead = AHEAD.load(Ordering::SeqCst);
                 if ahead <= 1 && (ahead == 1 || n.is_multiple_of(24)) {
                     let volume = sim.volume();
+                    *ICE.write().unwrap() = frozen.then(|| (volume.origin, volume.fill.clone()));
                     SHARED.lock().unwrap().volume = Some(volume);
                 }
                 if log && (n.is_multiple_of(120) || ahead == 1) {

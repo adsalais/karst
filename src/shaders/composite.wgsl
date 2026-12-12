@@ -633,6 +633,10 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         var white = 0.0;
         var relief = 1.0;
         var matt = 0.0;
+        // How much a rapid or a fall it is, whatever the moment: for its ice.
+        var rapid = 0.0;
+        // Running water frozen (see flow.rs: the simulation stands still then): 0 to 1.
+        let stream_ice = smoothstep(0.14, 0.18, params.wx1.z);
         if (flow.x > 0.5) {
             let speed = length(flow.yz);
             let down = flow.yz / max(speed, 1.0);
@@ -672,7 +676,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // out as a pixel grows from 4 cm of it to 9 (see below).
             let still = smoothstep(3000.0, 3800.0, tw);
             let px_cm = tw * 2.0 * params.cam_fwd.w / f32(params.height);
-            nw = normalize(vec3<f32>((n0.xz * even.x + n1.xz * even.y) * rough * (1.0 - still) - tilt * smoothstep(47.0, 65.0, depth), 1.0).xzy);
+            nw = normalize(vec3<f32>((n0.xz * even.x + n1.xz * even.y) * rough * (1.0 - still) * (1.0 - stream_ice) - tilt * smoothstep(47.0, 65.0, depth), 1.0).xzy);
             // How deep it is straight down, and how fast for that depth (the
             // Froude number: above 1 the water shoots, breaks and turns white).
             let deep = max(depth * abs(rd.y), 2.0);
@@ -737,6 +741,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // stands upright showed the sky and the far bank smeared down its strands, blue
             // and see-through from close by.
             white = max(white, sheet * 0.8);
+            rapid = max(min(amount * 1.4, 1.0), sheet);
             // (And nothing from where the water begins to fall, not only where it is all sheet.
             // A fall comes into view and goes out of it over a second and a half (flow.rs),
             // and its edges are part fall: there it was still a mirror, as much as it was not
@@ -772,8 +777,8 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             surface = mix(surface, foam * relief, white);
         }
         surface = mix(bed, surface, shore);
-        // (Running water does not freeze over.)
-        if (params.wx1.z > 0.0 && flow.x < 0.5) {
+        // (Running water freezes all at once, when the lake's shallows have: `stream_ice`.)
+        if (params.wx1.z > 0.0 && (flow.x < 0.5 || stream_ice > 0.0)) {
             // Ice. The lake freezes from its shores in: the shallows first,
             // then further and further out, and last the deep middle. Thin
             // new ice is dark and you see the water through it; older ice
@@ -784,9 +789,15 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             let deep = select(depth * max(-rd.y, 0.02), 1.0e5, g1.w <= 0.0);   // water under this spot, cm
             let reach = ice * ice * 900.0 / max(1.0 - ice, 0.004) * (0.7 + 0.6 * vnoise(wb, wl, 400));
             let edge_px = max(tw * 2.0 * params.cam_fwd.w / f32(params.height), 0.5);
-            let frozen = 1.0 - smoothstep(reach - 3.0 * edge_px - 4.0, reach, deep + (vnoise(wb, wl, 60) - 0.5) * 30.0 * min(ice * 4.0, 1.0));
+            var frozen = 1.0 - smoothstep(reach - 3.0 * edge_px - 4.0, reach, deep + (vnoise(wb, wl, 60) - 0.5) * 30.0 * min(ice * 4.0, 1.0));
+            var old = smoothstep(0.0, 0.6, (reach - deep) / max(reach, 1.0));   // how long this spot has been frozen
+            if (flow.x > 0.5) {
+                // A stream: ice over all of it, thinning out at its edge like the water; white
+                // where it was a rapid or a fall.
+                frozen = stream_ice * shore;
+                old = mix(0.55, 1.0, rapid);
+            }
             if (frozen > 0.0) {
-                let old = smoothstep(0.0, 0.6, (reach - deep) / max(reach, 1.0));   // how long this spot has been frozen
                 // Cracks: thin pale lines where two noise fields cross their middle.
                 let crack = (1.0 - smoothstep(0.0, 0.012 + 0.004 * edge_px, abs(vnoise(wb, wl, 230) - 0.5))) * old * (1.0 - smoothstep(4.0, 12.0, edge_px));
                 var ice_c = mix(vec3<f32>(0.20, 0.30, 0.36), vec3<f32>(0.56, 0.68, 0.74), old) * (0.85 + 0.3 * vnoise(wb, wl, 90));
@@ -794,6 +805,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let lying = snow_depth(0.0);
                 let white = smoothstep(1.0, 3.0, lying - 2.5 * vnoise(wb, wl, 140)) * old;
                 ice_c = mix(ice_c, vec3<f32>(0.90, 0.93, 0.98), white);
+                ice_c = mix(ice_c, vec3<f32>(0.82, 0.90, 0.95), rapid * select(0.0, 0.85, flow.x > 0.5));
                 // (Lit by the open sky and by the sun through the clouds. The
                 // shadows of the shore are not on it: taken from the bed under
                 // the ice, they came out as blue blots where the bed is dark.)
