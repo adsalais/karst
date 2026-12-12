@@ -49,7 +49,7 @@ struct Node {
 // Per-pixel history, 4 entries per pixel:
 //   (bounce light rgb, sun visibility), (camera-relative position, distance or -1 for sky),
 //   (normal, material info), (sample count, water reflection rgb),
-//   (sun shaft amount, grass blend weight).
+//   (unused, grass blend weight, busy, lamp light).
 @group(0) @binding(8) var<storage, read> hist_prev: array<vec4<f32>>;
 @group(0) @binding(9) var<storage, read_write> hist_cur: array<vec4<f32>>;
 // Fine surface detail (see detail.rs): rgb = slope, a = height, repeating.
@@ -74,11 +74,9 @@ const NOT_LOADED: u32 = 0xfffffffeu;
 const EMPTY_NEAR: u32 = 0xffffff00u;
 const PI: f32 = 3.14159265;
 const HS: u32 = 6u;            // history entries per pixel
-const SHAFT_RANGE: f32 = 6000.0; // sun shafts are traced through the nearest 60 m
 const MIST: f32 = 1.0 / 42000.0;
 const LAMP_COLOR: vec3<f32> = vec3<f32>(15.0, 10.0, 5.2);
 // Feature switches (for measuring what each one costs).
-const F_SHAFTS: u32 = 1u;
 const F_PARALLAX_GRASS: u32 = 2u;
 const F_CONTACT: u32 = 4u;
 const F_REFLECT: u32 = 8u;

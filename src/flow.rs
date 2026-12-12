@@ -8,7 +8,7 @@
 //! all. A hollow fills and runs over, a block in a stream backs it up, and
 //! a channel dug lower leads it away, because each cell only asks which of
 //! its six neighbours are solid: the voxels of the world as it is, with
-//! boulders, trunks, caves and every edit (`chunk_mask`).
+//! boulders, trunks and every edit (`chunk_mask`).
 //!
 //! It is local. Only the chunk columns within `ACTIVE` chunks of the camera
 //! are simulated. Out to `FAR` the generated rivers (water.rs) stand as
@@ -241,7 +241,7 @@ impl Sim {
             let m = match chunk::chunk_mask(L, cc, tile, &ops) {
                 Mask::Air => Solid::None,
                 Mask::Solid => Solid::All,
-                Mask::Mixed(cols, _) => Solid::Some(cols),
+                Mask::Mixed(cols) => Solid::Some(cols),
             };
             self.masks.insert(cc, m);
         }

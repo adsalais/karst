@@ -64,7 +64,7 @@ centimetre is exact anywhere.
 **Generator** (`terrain.rs`). Pure functions of integer centimetre
 coordinates, evaluated on integer lattices: identical on every thread, at
 every level, any distance from the origin. Hills, ridged ranges to about
-400 m, stepped limestone outcrops, boulders and pebbles, caves, a lake
+400 m, stepped limestone outcrops, boulders and pebbles, a lake
 level with sandy shores, surface kinds (turf, meadow, soil, litter, sand,
 rock, alpine snow) with wandering borders, and one stone house with a lamp.
 Trees, boulders and the house are lists of simple shapes (ellipsoid, box,
@@ -73,9 +73,7 @@ cylinder, cone, prism) applied to the field by the same code as edits.
 **Chunks** (`chunk.rs`). Occupancy is one `u128` per column, so filling,
 carving and the "is this voxel exposed" test are bit operations. Only
 exposed voxels are stored. One height tile serves a whole vertical stack;
-chunks wholly above or below the surface cost nothing. Caves use a proven
-bound on the noise gradient to reject most underground chunks with one
-sample. The hottest loop, applying the shapes near each surface point,
+chunks wholly above or below the surface cost nothing. The hottest loop, applying the shapes near each surface point,
 runs as a compute pass (`shapes_gpu.rs`, `shapes.wgsl`): worker threads
 hand their chunks to one service thread that batches them. `--cpu-gen`
 does it on the CPU.
@@ -134,7 +132,7 @@ the voxel staircase under a smooth slope does not shadow it.
 glossy surface; a sun ray to a random point of the disc; a lamp ray when
 the lamp is within 18 m; one bounce path, continued by chance according to
 the light it still carries; on the shaded side of a crown, whether the
-crown itself is in the sun; in the mist, one ray for sun shafts; and, when
+crown itself is in the sun; and, when
 anything is falling, lying or wet, a ray up into the weather (see
 [Weather](#weather)). The sun and the lamp are stored as *visibility*
 only: their light is computed later per screen pixel with the detailed
@@ -264,7 +262,7 @@ melts only above 0 C. The composite pass turns depth into cover (patches
 first, steep faces last) and the mesh pass raises ground vertices by up to
 60 cm. Where it can lie is traced: each lit point sends a ray up, leaning
 a little into the wind and spread over some 20 degrees, and the last 64
-answers are averaged. Nothing lies or gets wet under a roof or in a cave;
+answers are averaged. Nothing lies or gets wet under a roof;
 less lies under a tree.
 
 **Also**: wet ground, rings on the lake, lake ice from the
@@ -296,7 +294,7 @@ voxels and kept), half of what is there each tick, so it follows the lowest line
 a sheet. Less than 0.004 of a cell does not enter an empty cell, so a
 film stops spreading and no water is lost at wet edges. A cell
 asks only which of its six neighbours are solid, in the voxels as they
-are (`chunk_mask` at 16 cm: boulders, trunks, caves, edits). It moves
+are (`chunk_mask` at 16 cm: boulders, trunks, edits). It moves
 within 8 chunks (82 m) of the camera, at 240 ticks a second on a thread
 of its own; out to 20 chunks the generated rivers' water stands still.
 At the edge of the moving part a standing cell sends on what last ran
@@ -577,6 +575,5 @@ those options and ffmpeg.
   keeps a simpler course, so the moon's lit side can be a little off at
   dusk. No eclipses. With the clock running, stars are drawn slightly long
   by the anti-aliasing.
-- **Far caves** are mouths only; generation and meshing are mostly on the
-  CPU.
+- **Generation and meshing** are mostly on the CPU.
 - **Memory**: about 1 GB of GPU memory at the default view distance.
