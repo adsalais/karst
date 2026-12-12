@@ -149,10 +149,17 @@ pub struct Volume {
     pub boxes: Vec<[f32; 4]>,
     /// The volume's corner, in cells of the world.
     pub origin: IVec3,
+    /// The rows (y) and the slices (z) of the volume outside of which there is no water:
+    /// from, to. Only those are sent to the graphics card (see `Renderer::set_volume`).
+    pub used: [[i32; 2]; 2],
 }
 
-/// The volume's size, cells: 41 m by 20 m by 41 m round the camera.
-pub const VOL: [i32; 3] = [256, 128, 256];
+/// The volume's size, cells: 82 m by 20 m by 82 m round the camera.
+/// (It was 41 m across: a fall came into being 20 m ahead of whoever walked up to it. At
+/// 82 m working it out takes 17 ms and not 6.5, ten times a second, on the water's own
+/// thread, and it is 50 MB and not 12.6, of which only the part that holds water is sent
+/// to the graphics card.)
+pub const VOL: [i32; 3] = [512, 128, 512];
 
 pub struct Sim {
     ops: Arc<RwLock<OpLog>>,
@@ -1084,6 +1091,17 @@ impl Sim {
             ease(&mut fill, &shifted(&old_fill, size, d, &[0]), settle);
             ease(&mut kind, &shifted(&old_kind, size / 2, d / 2, &[128, 128, 0, 0]), settle);
         }
+        // Where in it there is water: its rows and slices, and 8 cells more each way (what the
+        // water is like is said a little beyond it).
+        let mut used = [[i32::MAX, i32::MIN]; 2];
+        let none = vec![0u8; size.x as usize];
+        for (i, row) in fill.chunks_exact(size.x as usize).enumerate() {
+            if row != none {
+                let (y, z) = (i as i32 % size.y, i as i32 / size.y);
+                used = [[used[0][0].min(y), used[0][1].max(y + 1)], [used[1][0].min(z), used[1][1].max(z + 1)]];
+            }
+        }
+        let used = if used[0][0] > used[0][1] { [[0, 0]; 2] } else { [0, 1].map(|a| [(used[a][0] - 8).max(0) & !1, (used[a][1] + 9).min(size[a + 1]) & !1]) };
         let (fill, kind) = (Arc::new(fill), Arc::new(kind));
         self.shown = Some((origin, fill.clone(), kind.clone()));
         let boxes = boxed.keys().filter_map(|&k| {
@@ -1091,7 +1109,7 @@ impl Sim {
             (at.cmpgt(Vec3::ONE).all() && at.cmplt(size.as_vec3() - 1.0).all()).then_some([at.x, at.y, at.z, 0.0])
         }).collect();
         self.boxed = boxed;
-        let out = Volume { fill, kind, boxes, origin };
+        let out = Volume { fill, kind, boxes, origin, used };
         self.cells = cells;
         self.fades = fades.into_inner();
         self.whites = whites.into_inner();

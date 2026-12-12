@@ -21,7 +21,7 @@
 @group(0) @binding(5) var noise_samp: sampler;   // blends, repeats
 
 const VOL_NEAR: f32 = 5.0;                                // cm; as in mesh.wgsl
-const VOL_SIZE: vec3<f32> = vec3<f32>(256.0, 128.0, 256.0);   // cells
+const VOL_SIZE: vec3<f32> = vec3<f32>(512.0, 128.0, 512.0);   // cells (`VOL` in flow.rs)
 const BOX: vec3<f32> = vec3<f32>(1.3, 1.3, 1.3);          // half a box, cells
 const STEPS: i32 = 14;
 
