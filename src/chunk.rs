@@ -1395,135 +1395,13 @@ fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool], keep_bo
     if tris.len() == surface_tris {
         n_base = out.len();
     }
-    // (Each list for itself: the two are drawn apart.)
-    cache_order(&mut idx, out.len());
-    cache_order(&mut both_sides, out.len());
+    // (The triangles stay in the order they came. Put in the order a graphics card's memory
+    // of vertices likes (Forsyth's), 0.68 vertices were worked out per triangle and not 1.02,
+    // and the mesh pass was 3.42 ms and not 3.47: nothing. It cost 42 s of the 265 s of work
+    // of loading in a wood, and chunks, foliage with them, came that much later to a runner.)
     let one_sided = idx.len() as u32;
     idx.extend(both_sides);
     ChunkMesh { verts: out, idx, n_base, one_sided }
-}
-
-/// How many vertices the graphics card is taken to remember having worked out.
-const CACHE: usize = 32;
-
-/// Puts triangles in an order in which each uses vertices that those just before it used
-/// (Tom Forsyth's "Linear-speed vertex cache optimisation"): a vertex still remembered by
-/// the graphics card is not worked out again. As the net comes, row by row, a triangle's
-/// neighbours in the next row are a whole row away. Triangles are moved whole: which corner
-/// comes first says what a triangle is made of, and their winding which side is out.
-fn cache_order(idx: &mut [u16], nv: usize) {
-    let nt = idx.len() / 3;
-    if nt < 3 {
-        return;
-    }
-    // The triangles of each vertex, one after the other in `of`, from `first[v]`.
-    let mut live = vec![0u32; nv];
-    for &v in idx.iter() {
-        live[v as usize] += 1;
-    }
-    let mut first = vec![0u32; nv + 1];
-    for v in 0..nv {
-        first[v + 1] = first[v] + live[v];
-    }
-    let mut of = vec![0u32; idx.len()];
-    let mut fill = first.clone();
-    for (i, &v) in idx.iter().enumerate() {
-        of[fill[v as usize] as usize] = (i / 3) as u32;
-        fill[v as usize] += 1;
-    }
-    // A vertex is worth more the more lately it was used (but the last triangle's three
-    // all the same, or strips run on in one direction), and the fewer triangles still need it.
-    let worth = |place: usize, live: u32| -> f32 {
-        if live == 0 {
-            return -1.0;
-        }
-        let lately = match place {
-            0..=2 => 0.75,
-            p if p < CACHE => (1.0 - (p - 3) as f32 / (CACHE - 3) as f32).powf(1.5),
-            _ => 0.0,
-        };
-        lately + 2.0 / (live as f32).sqrt()
-    };
-    let mut place = vec![usize::MAX; nv];
-    let mut vscore: Vec<f32> = (0..nv).map(|v| worth(usize::MAX, live[v])).collect();
-    let mut tscore: Vec<f32> = (0..nt).map(|t| (0..3).map(|k| vscore[idx[t * 3 + k] as usize]).sum()).collect();
-    let mut done = vec![false; nt];
-    let mut cache: Vec<u16> = Vec::with_capacity(CACHE + 3);
-    let mut out: Vec<u16> = Vec::with_capacity(idx.len());
-    let mut best: Option<usize> = None;
-    let mut scan = 0;
-    for _ in 0..nt {
-        let t = match best.take() {
-            Some(t) => t,
-            None => {
-                // (Nothing remembered leads on: the next that is left, as they came. Not the
-                // best of all: blades of grass share no vertex with anything, each of them
-                // would be such a search, and it changes little elsewhere.)
-                while done[scan] {
-                    scan += 1;
-                }
-                scan
-            }
-        };
-        done[t] = true;
-        let tri = [idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]];
-        out.extend(tri);
-        for &v in &tri {
-            let v = v as usize;
-            live[v] -= 1;
-            // (The triangle leaves the vertex's list: the last live one takes its place.)
-            let list = &mut of[first[v] as usize..(first[v] + live[v] + 1) as usize];
-            let at = list.iter().position(|&x| x as usize == t).unwrap();
-            list.swap(at, live[v] as usize);
-        }
-        // The three go to the front of what is remembered; what falls off the end is forgotten.
-        cache.retain(|v| !tri.contains(v));
-        for (k, &v) in tri.iter().enumerate() {
-            if !tri[..k].contains(&v) {
-                cache.insert(0, v);
-            }
-        }
-        for (p, &v) in cache.iter().enumerate() {
-            place[v as usize] = if p < CACHE { p } else { usize::MAX };
-        }
-        // Their worth has changed, and so has that of the triangles they are in: the best of
-        // those is the next.
-        let mut top = -1.0f32;
-        for &v in &cache {
-            let v = v as usize;
-            let now = worth(place[v], live[v]);
-            let change = now - vscore[v];
-            vscore[v] = now;
-            for &u in &of[first[v] as usize..(first[v] + live[v]) as usize] {
-                let u = u as usize;
-                tscore[u] += change;
-                if place[v] != usize::MAX && (tscore[u] > top || (tscore[u] == top && best.is_some_and(|b| u < b))) {
-                    top = tscore[u];
-                    best = Some(u);
-                }
-            }
-        }
-        cache.truncate(CACHE);
-    }
-    idx.copy_from_slice(&out);
-}
-
-/// How many vertices are worked out per triangle, by a graphics card that remembers the
-/// last `CACHE` it worked out, in the order they came.
-#[cfg(test)]
-fn cache_misses(idx: &[u16]) -> f32 {
-    let mut cache: std::collections::VecDeque<u16> = Default::default();
-    let mut misses = 0;
-    for &v in idx {
-        if !cache.contains(&v) {
-            misses += 1;
-            cache.push_back(v);
-            if cache.len() > CACHE {
-                cache.pop_front();
-            }
-        }
-    }
-    misses as f32 / (idx.len() / 3) as f32
 }
 
 /// Surface nets: one vertex per grid cube that the surface passes through,
@@ -1914,31 +1792,6 @@ pub fn pick(l: u32, ro_cm: DVec3, rd: Vec3, max_cm: f32, ops: &[Op]) -> Option<(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A sheet of 64 by 64 squares, row by row as the net gives them: put in order for the
-    /// graphics card's memory of vertices, it is the same triangles, each with its corners
-    /// as they were, and far fewer vertices are worked out twice.
-    #[test]
-    fn triangles_in_cache_order() {
-        let n = 65u16;
-        let mut idx: Vec<u16> = Vec::new();
-        for j in 0..n - 1 {
-            for i in 0..n - 1 {
-                let v = j * n + i;
-                idx.extend([v, v + n, v + 1, v + 1, v + n, v + n + 1]);
-            }
-        }
-        let before = cache_misses(&idx);
-        let mut was: Vec<[u16; 3]> = idx.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
-        cache_order(&mut idx, (n * n) as usize);
-        let after = cache_misses(&idx);
-        let mut now: Vec<[u16; 3]> = idx.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
-        was.sort();
-        now.sort();
-        assert_eq!(was, now);
-        println!("vertices worked out per triangle: {before:.3} as it came, {after:.3} in order");
-        assert!(before > 0.95 && after < 0.75, "{before} -> {after}");
-    }
 
     fn cols_of(l: u32, cc: IVec3, ops: &[Op]) -> Vec<u128> {
         let tile = t::column_tile(l, cc.x, cc.z);
