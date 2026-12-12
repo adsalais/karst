@@ -286,7 +286,16 @@ fn storage_entry(binding: u32, vis: wgpu::ShaderStages, read_only: bool) -> wgpu
 /// message says neither) and stop.
 fn shader_module(device: &wgpu::Device, label: &str, source: String) -> wgpu::ShaderModule {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.as_str().into()) });
+    let desc = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.as_str().into()) };
+    // Without the counter that wgpu adds to every loop of a shader so that none can run for
+    // ever (64 bits, tested at each turn, in the rays' traversal too). These shaders are our
+    // own and every loop of theirs ends by its own count. Measured at 1280 x 720, three runs
+    // each: mesh 4.25 -> 3.43 ms, trace 4.68 -> 4.10, shade 2.94 -> 2.67, 1.8 ms a frame in
+    // all. (`KARST_LOOPS_BOUNDED=1` puts the counters back, to tell a loop that hangs the
+    // graphics card from anything else. Reads outside arrays are still checked.)
+    let checks = wgpu::ShaderRuntimeChecks { force_loop_bounding: std::env::var_os("KARST_LOOPS_BOUNDED").is_some(), ..wgpu::ShaderRuntimeChecks::checked() };
+    // SAFETY: the shaders are the program's own (src/shaders), and none has a loop without an end.
+    let module = unsafe { device.create_shader_module_trusted(desc, checks) };
     if pollster::block_on(scope.pop()).is_some() {
         for m in pollster::block_on(module.get_compilation_info()).messages {
             let line = m.location.map_or(0, |l| l.line_number as usize);
