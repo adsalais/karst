@@ -125,6 +125,137 @@ impl Hasher for Mul {
 }
 type Map<V> = HashMap<u64, V, BuildHasherDefault<Mul>>;
 
+/// No cell (in place of one's number: see `Cells`).
+const NONE: u32 = u32::MAX;
+
+/// A cell as it is kept: with the place it is at, and the numbers of the six cells next to it (`DIRS`; `NONE`: no cell there).
+struct Held {
+    cell: Cell,
+    key: u64,
+    near: [u32; 6],
+}
+
+/// The cells that hold water, by place.
+///
+/// They were the values of one table by place, and a cell that is looked at
+/// asks for its six neighbours, some of them several times, and adds to them:
+/// seventeen searches of the table for each cell, each tick. Now the cells are
+/// kept in a row and each has the numbers of its neighbours in it, which are
+/// set when a cell comes or goes (rarely, next to how often they are used).
+/// The table still says where each cell is, for whoever comes with a place,
+/// and it is still gone through in its own order, so that nothing is done in
+/// another order than it was.
+///
+/// By the brook (14 000 cells looked at each tick) a tick takes 1.45 ms
+/// instead of 1.9 ms, 240 times a second, and every cell and every picture
+/// is what it was to the last bit after 2880 ticks along the brook. Keeping
+/// the cells in the order of their places as well, and going through them
+/// in it, was tried and gains nothing more (1.44 to 1.51 ms): what is left
+/// of a tick is its sums, not the looking up.
+#[derive(Default)]
+struct Cells {
+    at: Map<u32>,
+    held: Vec<Held>,
+    free: Vec<u32>,
+}
+
+impl Cells {
+    fn len(&self) -> usize {
+        self.at.len()
+    }
+    /// The number of the cell at a place.
+    fn slot(&self, k: u64) -> u32 {
+        self.at.get(&k).copied().unwrap_or(NONE)
+    }
+    /// The cell with this number, if it is a cell's.
+    fn cell(&self, s: u32) -> Option<&Cell> {
+        (s != NONE).then(|| &self.held[s as usize].cell)
+    }
+    fn get(&self, k: &u64) -> Option<&Cell> {
+        self.at.get(k).map(|&s| &self.held[s as usize].cell)
+    }
+    fn get_mut(&mut self, k: &u64) -> Option<&mut Cell> {
+        self.at.get(k).map(|&s| &mut self.held[s as usize].cell)
+    }
+    fn insert(&mut self, k: u64, cell: Cell) {
+        if let Some(&s) = self.at.get(&k) {
+            self.held[s as usize].cell = cell;
+            return;
+        }
+        let v = unkey(k);
+        let near: [u32; 6] = std::array::from_fn(|n| self.slot(key(v + DIRS[n])));
+        let held = Held { cell, key: k, near };
+        let s = match self.free.pop() {
+            Some(s) => {
+                self.held[s as usize] = held;
+                s
+            }
+            None => {
+                self.held.push(held);
+                self.held.len() as u32 - 1
+            }
+        };
+        // (`DIRS` come in pairs of opposites: n ^ 1 is the way back.)
+        for (n, &o) in near.iter().enumerate().filter(|(_, o)| **o != NONE) {
+            self.held[o as usize].near[n ^ 1] = s;
+        }
+        self.at.insert(k, s);
+    }
+    /// Takes a cell out of the row (not out of the table): its neighbours no longer have it.
+    fn unlink(held: &mut [Held], free: &mut Vec<u32>, s: u32) {
+        let near = std::mem::replace(&mut held[s as usize].near, [NONE; 6]);
+        for (n, &o) in near.iter().enumerate().filter(|(_, o)| **o != NONE) {
+            held[o as usize].near[n ^ 1] = NONE;
+        }
+        // (No place has this key: whoever kept the number finds the cell is no longer the one meant.)
+        held[s as usize].key = u64::MAX;
+        free.push(s);
+    }
+    fn remove(&mut self, k: &u64) {
+        if let Some(s) = self.at.remove(k) {
+            Self::unlink(&mut self.held, &mut self.free, s);
+        }
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&u64, &mut Cell) -> bool) {
+        let (held, free) = (&mut self.held, &mut self.free);
+        self.at.retain(|k, s| {
+            let stays = keep(k, &mut held[*s as usize].cell);
+            if !stays {
+                Self::unlink(held, free, *s);
+            }
+            stays
+        });
+    }
+    fn clear(&mut self) {
+        self.at.clear();
+        self.held.clear();
+        self.free.clear();
+    }
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Cell)> {
+        self.at.iter().map(|(k, &s)| (k, &self.held[s as usize].cell))
+    }
+    fn keys(&self) -> impl Iterator<Item = &u64> {
+        self.at.keys()
+    }
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &Cell> {
+        self.at.values().map(|&s| &self.held[s as usize].cell)
+    }
+    /// Every cell, to change it (in the table's order).
+    fn each_mut(&mut self, mut f: impl FnMut(u64, &mut Cell)) {
+        for (&k, &s) in &self.at {
+            f(k, &mut self.held[s as usize].cell);
+        }
+    }
+}
+
+impl std::ops::Index<&u64> for Cells {
+    type Output = Cell;
+    fn index(&self, k: &u64) -> &Cell {
+        &self.held[self.at[k] as usize].cell
+    }
+}
+
 fn key(v: IVec3) -> u64 {
     (((v.x + (1 << 23)) as u64) << 40) | (((v.z + (1 << 23)) as u64) << 16) | (v.y + (1 << 15)) as u64
 }
@@ -173,7 +304,7 @@ pub const VOL: [i32; 3] = [512, 128, 512];
 
 pub struct Sim {
     ops: Arc<RwLock<OpLog>>,
-    cells: Map<Cell>,
+    cells: Cells,
     /// The cells to look at in the next tick (see `wake`), and the number of the tick that was last done.
     awake: Vec<u64>,
     now: u32,
@@ -223,7 +354,7 @@ fn stable(total: f32) -> f32 {
 
 impl Sim {
     pub fn new(ops: Arc<RwLock<OpLog>>) -> Self {
-        Sim { ops, cells: Map::default(), awake: Vec::new(), now: 0, cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), shown: None, spare: None, boxed: Map::default(), eye: IVec3::ZERO, geos: Map::default(), tiles: HashMap::new(), centre: None, lake: (t::WATER as i32).div_euclid(S), tick_ms: 0.0, looked: 0, since: 24, tally: [0.0; 5], volume_ms: 0.0 }
+        Sim { ops, cells: Cells::default(), awake: Vec::new(), now: 0, cols: Map::default(), masks: HashMap::new(), fades: HashMap::new(), whites: Map::default(), shown: None, spare: None, boxed: Map::default(), eye: IVec3::ZERO, geos: Map::default(), tiles: HashMap::new(), centre: None, lake: (t::WATER as i32).div_euclid(S), tick_ms: 0.0, looked: 0, since: 24, tally: [0.0; 5], volume_ms: 0.0 }
     }
 
     pub fn cells(&self) -> usize {
@@ -323,8 +454,9 @@ impl Sim {
     }
 
     /// The water in a cell, if the cell is where water moves (one look where `moving` and `mass` are two).
-    fn there(&self, v: IVec3) -> Option<f32> {
-        match self.cells.get(&key(v)) {
+    /// (`s`: the cell's number, as its neighbour has it.)
+    fn there(&self, s: u32, v: IVec3) -> Option<f32> {
+        match self.cells.cell(s) {
             Some(c) => c.runs.then_some(c.m),
             None => self.moving(v).then_some(0.0),
         }
@@ -339,9 +471,10 @@ impl Sim {
     /// (Looking at the one cell only, 0.24 cells a tick went back out of the 0.36 sent in:
     /// the water piled up beside the edge and left one row higher, one to three columns to
     /// the side, where nothing stands.)
-    fn beside(&self, q: IVec3, n: usize) -> Option<f32> {
+    /// (`s`: the number of the cell at q, as its neighbour has it.)
+    fn beside(&self, s: u32, q: IVec3, n: usize) -> Option<f32> {
         const BANK: i32 = 4;
-        match self.cells.get(&key(q)) {
+        match self.cells.cell(s) {
             Some(c) if c.runs => return Some(c.m),
             None if self.moving(q) => return Some(0.0),
             _ => {}
@@ -352,8 +485,9 @@ impl Sim {
         if (-BANK..=BANK).any(|i| (-4..=1).any(|y| sends(q + along * i + IVec3::Y * y))) { None } else { Some(0.0) }
     }
 
-    fn mass(&self, v: IVec3) -> f32 {
-        self.cells.get(&key(v)).map_or(0.0, |c| c.m)
+    /// The water in the cell with this number (none if it is no cell's).
+    fn mass(&self, s: u32) -> f32 {
+        self.cells.cell(s).map_or(0.0, |c| c.m)
     }
 
     /// The camera is here (cm): chunk columns that come within reach get
@@ -466,10 +600,16 @@ impl Sim {
     /// passes water on every tick and so never sleeps: asleep, what it is owed and what
     /// it owes would have to be remembered for it, which costs what looking at it does.)
     fn wake(&mut self, k: u64) {
-        if let Some(c) = self.cells.get_mut(&k) {
-            if c.woke != self.now + 1 {
-                c.woke = self.now + 1;
-                self.awake.push(k);
+        self.wake_cell(self.cells.slot(k));
+    }
+
+    /// The same for the cell with this number, if it is a cell's.
+    fn wake_cell(&mut self, s: u32) {
+        if s != NONE {
+            let h = &mut self.cells.held[s as usize];
+            if h.cell.woke != self.now + 1 {
+                h.cell.woke = self.now + 1;
+                self.awake.push(h.key);
             }
         }
     }
@@ -477,7 +617,8 @@ impl Sim {
     /// Every cell looks again, and at whether it is where water moves.
     fn wake_all(&mut self) {
         self.awake.clear();
-        for (k, c) in &mut self.cells {
+        for (k, &s) in &self.cells.at {
+            let c = &mut self.cells.held[s as usize].cell;
             let v = unkey(*k);
             let runs = self.cols.get(&col(v.x >> 6, v.z >> 6)).copied().unwrap_or(false);
             if c.runs && !runs {
@@ -500,10 +641,19 @@ impl Sim {
         let list = std::mem::take(&mut self.awake);
         // What each cell gains or loses.
         self.looked = 0;
-        let mut gain: Vec<(u64, f32)> = Vec::with_capacity(list.len() * 3);
+        // (With the number of the cell that gains, as the one that gives has it: `NONE` if there is no cell there yet.)
+        let mut gain: Vec<(u64, u32, f32)> = Vec::with_capacity(list.len() * 3);
         for &k in &list {
             // (Once: a cell that went and came back in one tick is in the list twice.)
-            let Some(c) = self.cells.get_mut(&k).filter(|c| c.done != self.now) else { continue };
+            let s = self.cells.slot(k);
+            if s == NONE {
+                continue;
+            }
+            let Held { cell: c, near, .. } = &mut self.cells.held[s as usize];
+            if c.done == self.now {
+                continue;
+            }
+            let near = *near;
             c.done = self.now;
             self.looked += 1;
             // (Its neighbours go by its amount: when that has changed, they look again.)
@@ -514,8 +664,8 @@ impl Sim {
             let c = *c;
             let v = unkey(k);
             if changed {
-                for d in DIRS {
-                    self.wake(key(v + d));
+                for o in near {
+                    self.wake_cell(o);
                 }
             }
             if !c.runs {
@@ -531,10 +681,10 @@ impl Sim {
                 for n in 0..4 {
                     let q = v + DIRS[n];
                     let f = c.ax * DIRS[n].x as f32 + c.az * DIRS[n].z as f32;
-                    let Some(there) = self.there(q).filter(|_| c.open >> n & 1 == 1) else { continue };
+                    let Some(there) = self.there(near[n], q).filter(|_| c.open >> n & 1 == 1) else { continue };
                     if f > TRICKLE {
                         self.tally[1] += f;
-                        gain.push((key(q), f));
+                        gain.push((key(q), near[n], f));
                         fed = true;
                     } else if f < -TRICKLE && there > 0.0 {
                         // Where the flow was the other way, out of what moves now, it takes that
@@ -543,12 +693,12 @@ impl Sim {
                         // a tick came down a brook whose spring gives 0.24.)
                         let t = (-f).min(there * 0.5);
                         self.tally[4] += t;
-                        gain.push((key(q), -t));
+                        gain.push((key(q), near[n], -t));
                         fed = true;
                     }
                 }
                 if fed {
-                    self.wake(k);
+                    self.wake_cell(s);
                 }
                 continue;
             }
@@ -556,20 +706,20 @@ impl Sim {
             if c.m < MIN && c.grow <= 0.0 && c.src == 0.0 {
                 self.tally[2] += c.m;
                 self.cells.remove(&k);
-                for d in DIRS {
-                    self.wake(key(v + d));
+                for o in near {
+                    self.wake_cell(o);
                 }
                 continue;
             }
             let sent = gain.len();
             let mut rem = c.m;
             if c.open & DOWN != 0 {
-                let below = self.mass(v - IVec3::Y);
+                let below = self.mass(near[4]);
                 let f = (stable(rem + below) - below).clamp(0.0, rem.min(1.0));
                 // (Never less than a cell can hold into an empty one: it would be lost there.
                 // Every edge of every wet patch leaked that way, a third of what the spring gave.)
                 if f > if below > 0.0 { TRICKLE } else { FILM } {
-                    gain.push((key(v - IVec3::Y), f));
+                    gain.push((key(v - IVec3::Y), near[4], f));
                     rem -= f;
                 }
             }
@@ -591,13 +741,13 @@ impl Sim {
                             continue;
                         }
                         let q = v + DIRS[n];
-                        let Some(there) = self.beside(q, n) else { continue };
+                        let Some(there) = self.beside(near[n], q, n) else { continue };
                         if there > had + 0.05 {
                             continue;
                         }
                         let f = (had * share).min(1.0 - there).min(rem);
                         if f > if there > 0.0 { TRICKLE } else { FILM } {
-                            gain.push((key(q), f));
+                            gain.push((key(q), near[n], f));
                             rem -= f;
                             fx += f * DIRS[n].x as f32;
                             fz += f * DIRS[n].z as f32;
@@ -610,7 +760,7 @@ impl Sim {
                 // `FAR_SIDE` cells away along its surface: next cell to next cell, a pond passes
                 // on so little that the pool under the first fall rose over its banks before
                 // its outlet took what the fall brought.
-                pond = c.open & DOWN != 0 && self.mass(v - IVec3::Y) >= 0.9;
+                pond = c.open & DOWN != 0 && self.mass(near[4]) >= 0.9;
                 let part = if pond { 9.0 } else { 5.0 };
                 for n in 0..4 {
                     if went || c.open >> n & 1 == 0 {
@@ -618,10 +768,10 @@ impl Sim {
                     }
                     let q = v + DIRS[n];
                     // (Past the edge of what moves the water is taken as gone.)
-                    let Some(there) = self.beside(q, n) else { continue };
+                    let Some(there) = self.beside(near[n], q, n) else { continue };
                     let f = ((had - there) / part).min(rem);
                     if f > if there > 0.0 { TRICKLE } else { FILM } {
-                        gain.push((key(q), f));
+                        gain.push((key(q), near[n], f));
                         rem -= f;
                         fx += f * DIRS[n].x as f32;
                         fz += f * DIRS[n].z as f32;
@@ -629,20 +779,22 @@ impl Sim {
                     if !pond {
                         continue;
                     }
-                    let mut far = q;
+                    let (mut far, mut far_s) = (q, near[n]);
                     for _ in 1..FAR_SIDE {
-                        let Some(mid) = self.cells.get(&key(far)).filter(|p| p.m >= 0.5 && p.open >> n & 1 == 1) else { break };
-                        let _ = mid;
+                        if self.cells.cell(far_s).filter(|p| p.m >= 0.5 && p.open >> n & 1 == 1).is_none() {
+                            break;
+                        }
                         if !self.moving(far + DIRS[n]) {
                             break;
                         }
                         far += DIRS[n];
+                        far_s = self.cells.held[far_s as usize].near[n];
                     }
                     if far != q {
-                        let there = self.mass(far);
+                        let there = self.mass(far_s);
                         let f = ((had - there) / part).min(rem);
                         if f > if there > 0.0 { TRICKLE } else { FILM } {
-                            gain.push((key(far), f));
+                            gain.push((key(far), far_s, f));
                             rem -= f;
                             fx += f * DIRS[n].x as f32;
                             fz += f * DIRS[n].z as f32;
@@ -651,10 +803,10 @@ impl Sim {
                 }
             }
             if rem > 1.0 && c.open & UP != 0 {
-                let above = self.mass(v + IVec3::Y);
+                let above = self.mass(near[5]);
                 let f = (rem - stable(rem + above)).clamp(0.0, rem.min(1.0));
                 if f > TRICKLE {
-                    gain.push((key(v + IVec3::Y), f));
+                    gain.push((key(v + IVec3::Y), near[5], f));
                     rem -= f;
                 }
             }
@@ -662,15 +814,15 @@ impl Sim {
             // further than its neighbours), or a spring, or has not yet forgotten what it passed.
             let still = gain.len() == sent;
             if !still {
-                gain.push((k, rem - c.m));
+                gain.push((k, s, rem - c.m));
             }
             // (By what is left after it has passed water on: by what it had before, a spring
             // rose only every other tick, full after one and emptied by the next.)
             if c.src > 0.0 && rem < 1.0 {
                 self.tally[0] += c.src;
-                gain.push((k, c.src));
+                gain.push((k, s, c.src));
             }
-            let e = self.cells.get_mut(&k).unwrap();
+            let e = &mut self.cells.held[s as usize].cell;
             (e.fx, e.fz) = (e.fx * 0.9 + fx * 0.1, e.fz * 0.9 + fz * 0.1);
             // (The ticks it slept through, it passed nothing on.)
             let keep = if self.now - e.avg_at == 1 { 1.0 - SLOW } else { (1.0 - SLOW).powi((self.now - e.avg_at) as i32) };
@@ -681,13 +833,16 @@ impl Sim {
                     continue;
                 }
             }
-            self.wake(k);
+            self.wake_cell(s);
         }
         let mut new: Map<f32> = Map::default();
-        for (k, dm) in gain {
+        for (k, s, dm) in gain {
+            // (The cell with that number, if it is still the cell at that place: it may have run dry
+            // and gone since. Where there was none, there is none yet: they come below.)
+            let there = if s != NONE && self.cells.held[s as usize].key == k { Some(&mut self.cells.held[s as usize].cell) } else { None };
             // (Standing water stays as it is: what is pushed at it has left what moves.
             // Added to it, it grew without end and would have burst out when it came to move.)
-            match self.cells.get_mut(&k) {
+            match there {
                 Some(c) if !c.runs => self.tally[4] += dm,
                 Some(c) => {
                     c.m = (c.m + dm).max(0.0);
@@ -754,11 +909,11 @@ impl Sim {
         let whites: std::cell::RefCell<Map<f32>> = Default::default();
         let settle = 1.0 - 0.6f32.powf(self.since as f32 / 24.0);
         self.since = 0;
-        for c in cells.values_mut() {
+        cells.each_mut(|_, c| {
             c.seen += (c.m - c.seen) * follow;
             let needs = if c.dirs != 0 { 0.012 } else { SHOW } * if c.vis { 0.5 } else { 1.0 };
             c.vis = c.seen >= needs;
-        }
+        });
         let filled: Vec<u64> = cells
             .iter()
             .filter(|(_, c)| !c.vis && c.open & DOWN == 0)
@@ -772,9 +927,7 @@ impl Sim {
         for k in filled {
             cells.get_mut(&k).unwrap().vis = true;
         }
-        for c in cells.values_mut() {
-            c.grow = (c.grow + if c.vis { step } else { -step }).clamp(0.0, 1.0);
-        }
+        cells.each_mut(|_, c| c.grow = (c.grow + if c.vis { step } else { -step }).clamp(0.0, 1.0));
         // (A dry cell was kept while it was still drawn, sinking out of view; it is asleep, so it goes here.)
         cells.retain(|_, c| c.m >= MIN || c.grow > 0.0 || c.src > 0.0);
         let cells = cells;
@@ -792,7 +945,7 @@ impl Sim {
         // no less than nothing next to deep water, a quarter of a cell two columns
         // from it, half a cell further off.
         let mut deep: Map<()> = Map::default();
-        for (&k, c) in &cells {
+        for (&k, c) in cells.iter() {
             let v = unkey(k);
             if c.open & DOWN != 0 && shown(v).is_some() && shown(v + IVec3::Y).is_none() {
                 for y in -1..=1 {
@@ -820,7 +973,7 @@ impl Sim {
         // anything below looks: the water moves out to 80 m from the camera, the volume is
         // 20 m of that, and all the rest was worked out ten times a second to be thrown away.)
         let mut tops: Map<f32> = Map::default();
-        for (&k, c) in &cells {
+        for (&k, c) in cells.iter() {
             let v = unkey(k);
             if (v - origin).cmplt(IVec3::splat(-8)).any() || (v - origin - size).cmpge(IVec3::splat(8)).any() {
                 continue;
@@ -1186,7 +1339,7 @@ pub fn camera(cam: DVec3, ops: &Arc<RwLock<OpLog>>) {
                 }
                 if log && (n.is_multiple_of(120) || ahead == 1) {
                     let (mut moving, mut shown, mut src, mut sum) = (0, 0, 0, 0.0);
-                    for (k, c) in &sim.cells {
+                    for (k, c) in sim.cells.iter() {
                         if sim.moving(unkey(*k)) {
                             moving += 1;
                             shown += (c.m >= SHOW) as u32;
@@ -1438,6 +1591,7 @@ mod tests {
         }
         let bottom = v - IVec3::Y * 3;
         assert!(!sim.solid(bottom), "the hole was not dug");
-        assert!(sim.mass(bottom) > 0.9, "the hole holds {} at its bottom", sim.mass(bottom));
+        let holds = sim.mass(sim.cells.slot(key(bottom)));
+        assert!(holds > 0.9, "the hole holds {holds} at its bottom");
     }
 }
