@@ -1623,7 +1623,8 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
 ///
 /// A vertex carries the water's velocity and what it is like where a normal
 /// would be (see `fs_water` in mesh.wgsl): -1 for still water; for a river
-/// 0, or from 0.5 to 1 as it is a fall.
+/// 0, or from 0.5 to 1 as it is a fall; and for a river how far across the
+/// stream it is, from the middle (0) to the water's edge (0.5) and beyond.
 pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u16>) {
     let none = (Vec::new(), Vec::new());
     if t::scene() != t::Scene::World {
@@ -1645,7 +1646,7 @@ pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u
     let (mut verts, mut idx) = (Vec::new(), Vec::new());
     // The squares of the surface `top` (its height and what the water is like, at each corner
     // of the chunk's columns; none: no water) that pass `wet`.
-    let mut lay = |top: &[Option<(f32, [f32; 3])>], wet: &dyn Fn(i32, i32, [f32; 4]) -> bool| {
+    let mut lay = |top: &[Option<(f32, [f32; 4])>], wet: &dyn Fn(i32, i32, [f32; 4]) -> bool| {
         let mut id = vec![u16::MAX; n * n];
         for j in 0..CHUNK {
             for i in 0..CHUNK {
@@ -1659,7 +1660,7 @@ pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u
                         id[v] = verts.len() as u16;
                         let (w, f) = top[v].unwrap();
                         let p = Vec3::new((v % n) as f32, w / sf - oc.y as f32, (v / n) as f32);
-                        verts.push(pack_x(p, Vec3::new((f[0] / WATER_SPEED).clamp(-1.0, 1.0), (f[1] / WATER_SPEED).clamp(-1.0, 1.0), f[2]), t::WATER_SURFACE, 0, 0.0));
+                        verts.push(pack_x(p, Vec3::new((f[0] / WATER_SPEED).clamp(-1.0, 1.0), (f[1] / WATER_SPEED).clamp(-1.0, 1.0), f[2]), t::WATER_SURFACE, 0, f[3]));
                     }
                 }
                 idx.extend([id[k[0]], id[k[2]], id[k[1]], id[k[1]], id[k[2]], id[k[3]]]);
@@ -1669,14 +1670,14 @@ pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u
     // The lakes.
     if rows.contains(&under(t::WATER)) {
         let y = under(t::WATER);
-        lay(&vec![Some((t::WATER, [0.0, 0.0, -1.0])); n * n], &|i, j, _| beside(i, j, y));
+        lay(&vec![Some((t::WATER, [0.0, 0.0, -1.0, 0.0])); n * n], &|i, j, _| beside(i, j, y));
     }
     // The rivers. (Not at the coarsest levels, whose cells are wider than a stream.)
     let (x0, z0) = (oc.x * s, oc.z * s);
     if s <= RIVER_CELL && crate::water::near_box(x0 - s, z0 - s, x0 + (CHUNK + 1) * s, z0 + (CHUNK + 1) * s) {
         let mut inside = vec![false; n * n];
         let mut any = false;
-        let top: Vec<Option<(f32, [f32; 3])>> = (0..n * n)
+        let top: Vec<Option<(f32, [f32; 4])>> = (0..n * n)
             .map(|v| {
                 let (x, z) = ((x0 + (v % n) as i32 * s) as f64, (z0 + (v / n) as i32 * s) as f64);
                 let a = crate::water::at(x, z)?;
@@ -1686,7 +1687,8 @@ pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u
                 }
                 inside[v] = a.r < a.half;
                 any |= inside[v] && a.top >= (rows.start * s) as f32 - sf && a.top <= (rows.end * s) as f32 + sf;
-                Some((a.top, [a.dir.0 * a.speed, a.dir.1 * a.speed, 0.0]))
+                // (Last: how far across the stream, 0.5 at the water's edge. See `fs_water`.)
+                Some((a.top, [a.dir.0 * a.speed, a.dir.1 * a.speed, 0.0, (a.r / (2.0 * a.half)).min(1.0)]))
             })
             .collect();
         if any {
@@ -1705,7 +1707,7 @@ pub fn water_mesh(l: u32, cc: IVec3, cols: Option<&[u128]>) -> (Vec<Vert>, Vec<u
                         _ => 0.0,
                     };
                     let fall = t::smoothstep(0.5, 1.2, drop);
-                    Some((w, [f[0], f[1], if fall > 0.0 { 0.5 + 0.5 * fall } else { 0.0 }]))
+                    Some((w, [f[0], f[1], if fall > 0.0 { 0.5 + 0.5 * fall } else { 0.0 }, f[3]]))
                 })
                 .collect();
             lay(&top, &|i, j, h| {
