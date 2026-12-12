@@ -298,8 +298,14 @@ film stops spreading and no water is lost at wet edges. A cell
 asks only which of its six neighbours are solid, in the voxels as they
 are (`chunk_mask` at 16 cm: boulders, trunks, caves, edits). It moves
 within 8 chunks (82 m) of the camera, at 240 ticks a second on a thread
-of its own; out to 20 chunks the generated rivers' water stands still
-and feeds the moving part at its edge; water that leaves the moving
+of its own; out to 20 chunks the generated rivers' water stands still.
+At the edge of the moving part a standing cell sends on what last ran
+through it: a slow average (1.5 s) of its own flow when it last moved,
+or, if it never has, the generated river's there; where that flow was
+outward it takes as much. So a river runs wherever it enters the moving
+part though its spring is out of reach (0.20 cells a tick reach the lake
+against the spring's 0.24), and a diverted one stays diverted. Within
+four columns of such a cell the edge is a bank. Water that leaves the moving
 part or reaches the lakes' level is gone; a spring adds a fixed amount
 each tick (315 l/s for the brook by the house). Beds have banks 40 cm above the generated water and no
 boulders in them, so that cells of 16 cm can hold the stream. The top of a pond also evens out with
@@ -312,8 +318,9 @@ stream never sleeps, so by the house nearly every cell is awake:
 13 000 cells, 1.4 ms a tick.
 
 **Drawing running water** (`Sim::volume`, `water_vol.wgsl`). Not a mesh:
-ten times a second the simulation fills a volume of 256 x 128 x 256 cells
-round the camera (41 m across; running water further off is not drawn)
+ten times a second the simulation fills a volume of 512 x 128 x 512 cells
+round the camera (82 m across; only its rows and slices that hold water
+are sent to the graphics card)
 with how far under the water's surface each cell is, half a unit per
 cell, so that read between the cells (the GPU blends the eight nearest)
 the surface is where the value passes one half, at any height and
@@ -333,14 +340,28 @@ do. It is steadied in time: the amount shown follows a cell's over two
 thirds of a second, cells and falls rise into view and sink out of it
 over 1.5 s, and the whole volume goes only four tenths of the way to its
 new state with each update. Only the columns in the volume are worked
-out: 6 ms an update (20 ms before that), 3.4 ms of GPU time at
-1280 x 720 beside a fall. In shading, running water is tinted by its
+out: 17 to 23 ms an update, 4 ms of GPU time for the mesh pass at
+1280 x 720 by the brook. In shading, running water is tinted by its
 depth plus 45 cm and fades out over the last 5 cm at the shore; its foam
 is the falls' pattern (the clouds' 3D noise), carried along the flow at
 70 cm/s in two copies half a beat apart whose mix keeps its contrast;
-a fall mirrors nothing. `KARST_WATER_LOG=1` prints its counts;
+a fall mirrors nothing, from where it begins to fall or its surface
+stands steeper than 56 degrees. `KARST_WATER_LOG=1` prints its counts;
 `--water TICKS` lets it run before a picture; `--dam CM` and
 `--trench M` build and dig at the crosshair.
+
+**Far rivers.** Beyond the volume a river is the generated one, in the
+chunks' meshes (`chunk::water_mesh`, levels with cells up to 2.56 m):
+its surface from `water::at`, its velocity, how much it is a fall (by
+how steeply the surface drops along the flow) and how far across the
+stream each vertex is. `fs_water` draws nothing beyond the water's edge,
+so the stream is as wide at every level, and the vertex shader brings it
+one cell of its ring nearer the camera, or it fought the coarse ground
+for each pixel. From 30 m to 38 m (`water_far` in common.wgsl) each pixel
+has either the simulated water or the generated river, more of the
+second the further. From there on nothing on the water moves, and the
+foam's grain fades as a pixel grows from 4 cm to 9 cm of it. A river
+diverted by hand still shows in its generated bed beyond 38 m.
 
 **Drawing it.** Water is part of the chunks. Each chunk's mesh ends with
 the triangles of the water's surface in it (`chunk::water_mesh`): one quad
