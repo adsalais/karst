@@ -372,7 +372,11 @@ impl Falls {
                 match &mut b.stage {
                     Stage::Leaving(waited) => {
                         *waited += dt;
-                        if *waited > 0.1 && g.world.is_some() && (st.coarse_outstanding() == 0 || *waited > WAIT) {
+                        // (Not less than 0.1 s, as it was: the jobs waited for are counted as
+                        // soon as they are asked for, and the piece's own meshes are drawn
+                        // already. The pine by the start camera fell 0.12 to 0.13 s after the
+                        // cut instead of 0.17 s, A B B A B A.)
+                        if *waited > 0.0 && g.world.is_some() && (st.coarse_outstanding() == 0 || *waited > WAIT) {
                             let meshed = g.meshed_at.map_or(0.0, |m| (m - g.cut_at).as_secs_f64());
                             println!("a piece starts to fall {:.2} s after the cut: its meshes in at {meshed:.2} s, then the world made again without it ({} chunk jobs still waiting{})", g.cut_at.elapsed().as_secs_f64(), st.coarse_outstanding(), if *waited > WAIT { ", no longer waited for" } else { "" });
                             b.stage = Stage::Falling;

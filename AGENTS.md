@@ -77,6 +77,10 @@ Measured and not made:
   most, and only 131 requests of 14 287 could be left out whole.
 - Trees placed once at the coarse levels, and base heights interpolated: part
   by part, neither is a large enough share of a tile to pay.
+- A cut tree's world made again while its falling piece is still being
+  meshed (the results held back, then shown with the piece's meshes): the
+  oak fell 0.78 to 0.82 s after the cut instead of 0.61 s. Both are on the
+  same cores, and its meshes came in at 0.66 s instead of 0.35 s.
 - A falling tree's wood meshed at 16 cm and only its leaves at 4 cm: of the
   oak's 0.30 s at 4 cm the leaves are 0.21 s and the wood 0.07 s; 0.06 s
   to gain.
