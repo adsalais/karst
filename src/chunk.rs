@@ -207,8 +207,8 @@ impl Bins {
     }
 }
 
-/// 12-byte mesh vertex: position in 1/256 cell fixed point (offset by 4 cells),
-/// material + "hard edge" flag, signed-byte normal.
+/// 12-byte mesh vertex: position in fixed point (`POS_UNITS` a cell, offset by
+/// `POS_ZERO` cells), material + "hard edge" flag, signed-byte normal.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct Vert {
@@ -530,9 +530,30 @@ fn density(l: u32, p: IVec3, tile: &Tile, ci: usize, ops: &[Prim], near: &[u32])
 /// Pack a mesh vertex. `flags`: bit 8 = hard edge, bit 9 = blade tip / leaf
 /// card. `extra` rides in the normal's spare byte (blade height, in 32nds
 /// of a cell).
+/// A vertex's place is kept in steps of 1/`POS_UNITS` of a cell, from
+/// -`POS_ZERO` cells (`pos` 0) to 512 - `POS_ZERO` (see `vs` in mesh.wgsl).
+///
+/// The surface is within a cell or two of its chunk, but not the leaf cards
+/// (`twig_leaves`): a card belongs to the chunk its foot is in, and its far
+/// corner is up to 127.2 cm from there (a side shoot of a mass of foliage
+/// runs 69 cm, and its card is up to 55.2 cm long and wide). At 1 cm a chunk
+/// is 64 cells, so they need -128 to 192 cells. (In
+/// 1/256 of a cell from -4 cells, as it was, a third of the cards of the
+/// 1 cm ring had corners brought back to -4 cells, flattened, on a view in a
+/// wood; 5 % at 4 cm. The leaves that only the 4 cm ring then had went
+/// where it handed over to the 1 cm ring, as one came near.) A 128th of a
+/// cell is still 0.08 mm at 1 cm, 0.3 mm at 4 cm.
+pub(crate) const POS_UNITS: f32 = 128.0;
+pub(crate) const POS_ZERO: f32 = 160.0;
+
+/// A coordinate of `Vert::pos`, in cells.
+pub(crate) fn unpack(q: u16) -> f32 {
+    q as f32 / POS_UNITS - POS_ZERO
+}
+
 pub(crate) fn pack_x(p: Vec3, n: Vec3, mat: u8, flags: u16, extra: f32) -> Vert {
     Vert {
-        pos: ((p + 4.0) * 256.0).round().clamp(Vec3::ZERO, Vec3::splat(65535.0)).as_u16vec3().to_array(),
+        pos: ((p + POS_ZERO) * POS_UNITS).round().clamp(Vec3::ZERO, Vec3::splat(65535.0)).as_u16vec3().to_array(),
         mat: mat as u16 | flags,
         n: [(n.x * 127.0).round() as i8, (n.y * 127.0).round() as i8, (n.z * 127.0).round() as i8, (extra * 127.0).round().clamp(0.0, 127.0) as i8],
     }
@@ -1533,7 +1554,7 @@ fn tag_rests(cc: IVec3, rests: &Rests, mesh: &mut ChunkMesh) {
         if !matches!(v.mat as u8, t::BARK | t::LEAVES | t::NEEDLES | t::TWIG | t::BIRCH | t::BIRCH_TWIG | t::PINE_BARK) {
             continue;
         }
-        let p = Vec3::from_array(v.pos.map(|c| c as f32)) / 256.0 - 4.0;
+        let p = Vec3::from_array(v.pos.map(unpack));
         let Some(r) = rests.at((corner + p) * rests.sf) else { continue };
         let k = match mesh.rests.iter().position(|&n| n == r.number) {
             Some(k) => k,
@@ -1582,8 +1603,7 @@ fn mesh_shapes(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], c
 fn mark_cover(tile: &Tile, net: &mut Net) {
     for v in net.verts.iter_mut() {
         if v.mat as u8 == t::GRASS && v.mat >> 9 & 1 == 0 {
-            // (A vertex's place: 1/256 cells, 4 cells added.)
-            v.n[3] = (cover_at(&tile.cover, v.pos[0] as f32 / 256.0 - 4.0, v.pos[2] as f32 / 256.0 - 4.0) * 127.0).round() as i8;
+            v.n[3] = (cover_at(&tile.cover, unpack(v.pos[0]), unpack(v.pos[2])) * 127.0).round() as i8;
         }
     }
 }
@@ -1620,10 +1640,11 @@ fn mark_shore(l: u32, cc: IVec3, tile: &Tile, net: &mut Net) {
         return;
     }
     let sf = t::cell_size(l) as f32;
-    let at = |q: u16| ((q as f32 / 256.0 - 3.0).round().max(0.0) as usize).min(PAD - 1);
+    // (The padded chunk starts one cell before.)
+    let at = |q: u16| ((unpack(q) + 1.0).round().max(0.0) as usize).min(PAD - 1);
     for v in net.verts.iter_mut().filter(|v| v.mat & 1 << 9 == 0) {
         let ground = tile.h[at(v.pos[0]) + at(v.pos[2]) * PAD];
-        let y = ((cc.y * CHUNK) as f32 + v.pos[1] as f32 / 256.0 - 4.0) * sf;
+        let y = ((cc.y * CHUNK) as f32 + unpack(v.pos[1])) * sf;
         if t::lake_level(ground).is_some() || (ground < t::WATER + 28.0 && y > ground - 3.0 * sf) {
             v.mat |= SHORE_FLAG;
         }
@@ -1676,8 +1697,8 @@ fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
         // The ground, and the grass blades standing on it (leaves lie on those too).
         let ground = matches!(v.mat as u8, t::GRASS | t::DIRT | t::STONE | t::SAND | t::PEBBLE | t::LITTER | t::BLADE);
         if ground && v.mat >> 14 == 0 {
-            // (A vertex's place: 1/256 cells, 4 cells added; the padded chunk starts one cell before.)
-            let at = |q: u16| ((q as f32 / 256.0 - 3.0).round().max(0.0) as usize).min(PAD - 1);
+            // (The padded chunk starts one cell before.)
+            let at = |q: u16| ((unpack(q) + 1.0).round().max(0.0) as usize).min(PAD - 1);
             let i = at(v.pos[0]) + at(v.pos[2]) * PAD;
             // (Bits 11 and 13 are a card's or a mass of leaves', never the ground's.)
             v.mat |= ((cover[i] * 3.0).round() as u16) << 14 | (whose[i] & 1) << 11 | (whose[i] >> 1) << 13;
@@ -2179,11 +2200,11 @@ mod tests {
                     assert!(idx.iter().all(|&i| (i as usize) < verts.len()));
                     let mut v: Vec<[i32; 3]> = verts[..n_base]
                         .iter()
-                        .map(|v| [v.pos[0] as i32 - 1024, v.pos[1] as i32 - 1024, v.pos[2] as i32 - 1024])
-                        .filter(|p| p[0] as f32 >= lo * 256.0 && p[0] as f32 <= hi * 256.0)
+                        .map(|v| v.pos.map(|q| q as i32 - (POS_ZERO * POS_UNITS) as i32))
+                        .filter(|p| p[0] as f32 >= lo * POS_UNITS && p[0] as f32 <= hi * POS_UNITS)
                         // only the cubes both chunks build: y and z within the shared face
-                        .filter(|p| p[1] >= -128 && p[1] <= 64 * 256 + 128 && p[2] >= -128 && p[2] <= 64 * 256 + 128)
-                        .map(|p| [p[0] + (shift * 256.0) as i32, p[1], p[2]])
+                        .filter(|p| [p[1], p[2]].iter().all(|&q| q as f32 >= -0.5 * POS_UNITS && q as f32 <= (64.0 + 0.5) * POS_UNITS))
+                        .map(|p| [p[0] + (shift * POS_UNITS) as i32, p[1], p[2]])
                         .collect();
                     v.sort();
                     v

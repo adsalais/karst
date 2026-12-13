@@ -6,7 +6,7 @@
 const NEAR: f32 = 5.0; // cm
 
 struct VIn {
-    @location(0) pm: vec4<u32>,   // xyz: position in 1/256 cells (+4 cells), w: material | hard << 8 | detail << 9
+    @location(0) pm: vec4<u32>,   // xyz: position in 1/128 cells (+160 cells: see `pack_x` in chunk.rs), w: material | hard << 8 | detail << 9
     @location(1) n: vec4<f32>,
     @location(2) inst: vec4<i32>, // chunk coordinate, ring | fade flag << 8 | body << 16 (0: none, the chunk is the world's)
     @builtin(instance_index) slot: u32,   // a chunk's: its slot (see `chunk_rests`)
@@ -40,7 +40,7 @@ fn vs(v: VIn) -> VOut {
     let fade_in = (u32(v.inst.w) >> 8u) & 1u;   // 1 = the finer ring covers this chunk near the camera
     let body = u32(v.inst.w) >> 16u;
     let r = params.rings[ring];
-    let local = vec3<f32>(v.pm.xyz) / 256.0 - 4.0;
+    let local = vec3<f32>(v.pm.xyz) / 128.0 - 160.0;
     // Position in the ring's own cell coordinates: small numbers, exact anywhere in the world.
     let p = vec3<f32>(v.inst.xyz - r.origin) * 64.0 + local;
     var rel = (p - r.cam) * r.cell;
