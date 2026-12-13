@@ -119,7 +119,7 @@ of keys and options is in the [technical notes](docs/TECHNICAL.md#running-option
   and run the year to watch a tree through the seasons.
 - `tools/readme-media.sh`: renders everything on this page from the real
   program in headless mode (needs ffmpeg).
-- `cargo test --release`: 46 unit tests; `-- --ignored` adds two picture
+- `cargo test --release`: 47 unit tests; `-- --ignored` adds two picture
   tests against stored renders.
 - [docs/TECHNICAL.md](docs/TECHNICAL.md): the world, meshing, tracing,
   denoising, weather, the night sky, measured costs, known limits.

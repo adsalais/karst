@@ -452,10 +452,13 @@ round it, every 2 cm along it); what is left of it are parts. Two parts
 hold together when their axes come within their radii of each other at a
 place that is not dug away. The sets of parts that hold to nothing under
 the ground come away, each as a *piece*, with the foliage nearest to its
-wood; a notch, or a hole built full again, frees nothing. The generator
-itself leaves small gaps at some joints (a bough that starts a little off
-its limb): the joints a whole tree needs in order to hold are found once
-per tree and count as wood, so only a cut parts it. Telling takes 4 to
+wood; a notch, or a hole built full again, frees nothing. A tree as it
+grows has no gaps: every stick starts on the wood it grows from (the rule
+at the top of `trees.rs`, checked by `every_stick_holds_to_the_ground`).
+Should a gap come back, the joints a whole tree would need in order to
+hold are found once per tree and count as wood, so that only a cut parts
+it. A hole through the trunk can also cut off a bough that grows from
+inside it: that bough comes away as a piece of its own. Telling takes 4 to
 9 ms for a big oak. Pieces under 3 kg (twigs, leaves) are not followed:
 they go.
 
@@ -586,7 +589,7 @@ lighting rays, coarser voxels for bounce rays, link-time optimisation.
 ```
 cargo run --release                 # the world (or ./karst.sh, karst.cmd)
 cargo run --release --bin viewer    # every material and tree, one at a time (tools/viewer.sh)
-cargo test --release                # 46 unit tests, no GPU needed
+cargo test --release                # 47 unit tests, no GPU needed
 cargo test --release -- --ignored   # 2 picture tests against tests/ref (UPDATE_REF=1 stores new ones)
 ```
 
