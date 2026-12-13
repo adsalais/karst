@@ -12,6 +12,29 @@
 //! Everything is a pure function of position: every chunk and every level of
 //! detail grows the same tree. Coarser levels get the same tree with fewer
 //! shapes (`Sink`): thin sticks are left out, small clumps are merged.
+//!
+//! **Rule: no gaps.** Every stick must start on the wood it grows from, so that
+//! the whole tree holds together, through its sticks, to the ones in the
+//! ground. Two sticks hold together when their axes come within 0.95 of their
+//! two radii, plus half a centimetre. A gap of a few centimetres does not show
+//! from a distance, but it leaves a bough hanging in the air: its voxels touch
+//! nothing, and when the tree is cut it comes away by itself. Two ways to make
+//! one, both found in this file before they were fixed:
+//!
+//! - starting a stick on the smooth curve that `taper` follows: `taper` draws
+//!   straight sticks through points of that curve, and the curve bulges away
+//!   from them by more than a twig's radius. Use `along_taper`, which gives a
+//!   point on the sticks drawn;
+//! - starting it straight below (or beside) the end of a stick that leans. Use
+//!   a point of the stick itself (`onto`, or `along_taper`).
+//!
+//! Only the start of a stick needs to move. The foliage it carries can stay
+//! where it was.
+//!
+//! `every_stick_holds_to_the_ground` (in the tests below) grows every species
+//! at several ages and seeds, at cells of 4 cm, and fails, naming each loose
+//! stick and the distance to the wood nearest it. Run it after any change to how
+//! a tree grows, and add a new species to `ALL` there.
 
 use crate::terrain::{self as t, CONE, Prim, SPHERE};
 use glam::Vec3;
@@ -165,7 +188,7 @@ pub fn grow_as(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut V
                     let c = foot + rng.around() * ht * rng.range((0.0, 0.45)) + Vec3::Y * rng.range((rc * 0.5, ht * 0.75));
                     sink.stick(foot - Vec3::Y * 8.0, c, 2.5);
                     let radii = Vec3::new(rc * rng.range((0.8, 1.3)), rc * rng.range((0.6, 0.95)), rc * rng.range((0.8, 1.3)));
-                    mass(&mut sink, &mut rng, c - Vec3::Y * radii.y * 0.5, c, radii);
+                    mass(&mut sink, &mut rng, onto(foot - Vec3::Y * 8.0, c, c - Vec3::Y * radii.y * 0.5), c, radii);
                 }
             }
             1 => {
@@ -174,7 +197,7 @@ pub fn grow_as(sp: Species, foot: Vec3, seed: u32, age: f32, s: i32, out: &mut V
                     let c = foot + rng.around() * ht * rng.range((0.1, 0.95)) + Vec3::Y * rc * rng.range((0.25, 0.6));
                     sink.stick(foot - Vec3::Y * 8.0, c, 2.5);
                     let radii = Vec3::new(rc * rng.range((0.9, 1.4)), rc * 0.5, rc * rng.range((0.9, 1.4)));
-                    mass(&mut sink, &mut rng, c - Vec3::Y * radii.y * 0.5, c, radii);
+                    mass(&mut sink, &mut rng, onto(foot - Vec3::Y * 8.0, c, c - Vec3::Y * radii.y * 0.5), c, radii);
                 }
             }
             _ => {
@@ -469,9 +492,11 @@ fn pine(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, 
     }
     let thick = |u: f32| (r0 * (1.0 - 0.68 * u)).max(2.5);
     sink.stick(foot - Vec3::Y * 30.0, foot + Vec3::Y * r0 * 1.2, r0 * 1.25);
+    let mut bulges = [Vec3::ZERO; 4];
     for k in 0..4 {
         let (a, b) = (knots[k], knots[k + 1]);
         let bulge = rng.around() * ht * 0.02;
+        bulges[k] = bulge;
         if sink.s <= 64.0 {
             taper(sink, a, a.lerp(b, 0.5) + bulge, b, thick(k as f32 / 4.0), thick((k + 1) as f32 / 4.0), 3);
         } else {
@@ -487,9 +512,12 @@ fn pine(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, 
             taper(sink, foot + d * r0 * 0.5 + Vec3::Y * r0 * 0.9, foot + d * r0 * 1.4 + Vec3::Y * r0 * 0.25, end, r0 * 0.42, r0 * 0.12, 3);
         }
     }
+    // A point of the trunk as it is drawn, bulging between its knots.
+    let s = sink.s;
     let at = |u: f32| {
         let f = (u * 4.0).clamp(0.0, 3.999);
-        knots[f as usize].lerp(knots[f as usize + 1], f.fract())
+        let (a, b) = (knots[f as usize], knots[f as usize + 1]);
+        along_taper(s, a, a.lerp(b, 0.5) + bulges[f as usize], b, 3, f.fract())
     };
     let pad = |sink: &mut Sink, rng: &mut Rng, from: Vec3, c: Vec3, w: f32| {
         let radii = Vec3::new(w * rng.range((1.15, 1.5)), w * rng.range((0.42, 0.55)), w * rng.range((1.15, 1.5)));
@@ -512,6 +540,7 @@ fn pine(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, 
         let rb = (thick(u) * 0.5).max(3.0);
         taper(sink, from, mid, tip, rb, (rb * 0.6).max(2.6), 3);
         let on = |v: f32| from.lerp(mid, v).lerp(mid.lerp(tip, v), v);
+        let wood = |v: f32| along_taper(s, from, mid, tip, 3, v);
         // The pad at its end, and smaller ones back along it and beside it.
         let w = w0 * rng.range((0.9, 1.25));
         pad(sink, rng, tip, tip, w);
@@ -519,7 +548,7 @@ fn pine(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, 
             let v = rng.range((0.45, 0.95));
             let side = Vec3::new(-out.z, 0.0, out.x) * rng.range((-1.0, 1.0)) * w0 * 1.3;
             let c = on(v) + side + Vec3::Y * w0 * rng.range((0.15, 0.6));
-            sink.stick(on(v), c, 3.2);
+            sink.stick(wood(v), c, 3.2);
             let w = w0 * rng.range((0.6, 0.9));
             pad(sink, rng, on(v), c, w);
         }
@@ -530,7 +559,8 @@ fn pine(sink: &mut Sink, rng: &mut Rng, foot: Vec3, up: Vec3, ht: f32, r0: f32, 
     pad(sink, rng, top, top + Vec3::Y * w0 * 0.3, w0 * 1.2);
     for _ in 0..2 {
         let c = top + rng.around() * w0 * rng.range((0.9, 1.5)) - Vec3::Y * w0 * rng.range((0.0, 0.5));
-        sink.stick(top - Vec3::Y * w0 * 0.6, c, 3.2);
+        // (From the trunk a little below its end: straight below the end is beside a leaning trunk.)
+        sink.stick(at(1.0 - (w0 * 0.6 / (ht * 0.86)).min(0.25)), c, 3.2);
         let w = w0 * rng.range((0.65, 0.95));
         pad(sink, rng, top, c, w);
     }
@@ -605,6 +635,9 @@ fn birch(sink: &mut Sink, rng: &mut Rng, foot: Vec3, ht: f32, r0: f32, age: f32)
         let top = base + d * h * splay * 0.6 + Vec3::Y * h + rng.around() * h * 0.03;
         let ctrl = base + d * h * splay * 0.9 + Vec3::Y * h * 0.45;
         let at = |u: f32| base.lerp(ctrl, u).lerp(ctrl.lerp(top, u), u);
+        // (Its sticks join `at` at seven points: what grows from it starts on them.)
+        let s = sink.s;
+        let stem = |u: f32| along_taper(s, base, ctrl, top, 7, u);
         let thick = |u: f32| (r * (1.0 - 0.9 * u)).max(2.2);
         // The stem, a little swollen where it meets the ground.
         sink.stick(base - Vec3::Y * 30.0, base + Vec3::Y * r * 1.4, r * 1.22);
@@ -617,7 +650,7 @@ fn birch(sink: &mut Sink, rng: &mut Rng, foot: Vec3, ht: f32, r0: f32, age: f32)
         let nb = ((16.0 * age.powf(0.7)) as u32).max(6);
         for k in 0..nb {
             let u = 0.32 + 0.66 * (k as f32 + rng.unit()) / nb as f32;
-            let p = at(u);
+            let p = stem(u);
             let a = k as f32 * 2.399_963 + rng.unit();
             let out = Vec3::new(a.cos(), 0.0, a.sin());
             // Longest about halfway up: a narrow oval crown.
@@ -631,11 +664,12 @@ fn birch(sink: &mut Sink, rng: &mut Rng, foot: Vec3, ht: f32, r0: f32, age: f32)
             taper(sink, p, bend, end, rb, (rb * 0.7).max(2.2), 2);
             sink.bark = t::BIRCH;
             let on = |v: f32| p.lerp(bend, v).lerp(bend.lerp(end, v), v);
+            let wood = |v: f32| along_taper(s, p, bend, end, 2, v);
             for v in [0.5, 0.78, 1.0] {
                 let w = ht * BIRCH_PAD * shape.sqrt() * rng.range((0.8, 1.25));
                 let radii = Vec3::new(w * rng.range((1.0, 1.3)), w * rng.range((1.5, 2.1)), w * rng.range((1.0, 1.3)));
                 let c = on(v) - Vec3::Y * radii.y * 0.55 + rng.around() * w * 0.3;
-                hanging(sink, rng, on(v), c, radii);
+                hanging(sink, rng, wood(v), c, radii);
             }
         }
         // And the top of the stem.
@@ -664,6 +698,26 @@ fn hanging(sink: &mut Sink, rng: &mut Rng, from: Vec3, c: Vec3, radii: Vec3) {
 
 /// A curved, tapering piece of wood from `a` to `b`, bending toward `ctrl`,
 /// as a chain of `n` sticks.
+/// The point `u` (0 to 1) of the way along what `taper` draws from `a` to `b` round
+/// `ctrl` in `n` sticks, at cells `s` cm wide: on the axis of one of those sticks, not
+/// on the curve they follow (which bulges away from them by up to a quarter of the
+/// distance from `ctrl` to the chord, more than a twig's radius).
+fn along_taper(s: f32, a: Vec3, ctrl: Vec3, b: Vec3, n: u32, u: f32) -> Vec3 {
+    let n = if s > 64.0 { 1 } else { n };
+    let at = |k: u32| {
+        let u = k as f32 / n as f32;
+        a.lerp(ctrl, u).lerp(ctrl.lerp(b, u), u)
+    };
+    let f = (u.clamp(0.0, 1.0) * n as f32).min(n as f32 - 1e-4);
+    at(f as u32).lerp(at(f as u32 + 1), f.fract())
+}
+
+/// The point of the stick from `a` to `b` nearest to `p`.
+fn onto(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
+    let d = b - a;
+    a + d * ((p - a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0)
+}
+
 fn taper(sink: &mut Sink, a: Vec3, ctrl: Vec3, b: Vec3, r_a: f32, r_b: f32, n: u32) {
     let at = |k: u32| {
         let u = k as f32 / n as f32;
@@ -695,7 +749,10 @@ fn limb(sink: &mut Sink, rng: &mut Rng, from: Vec3, r: f32, ends: &mut [Vec3], h
     let bend = from.lerp(to, rng.range((0.4, 0.6))) + aside * run.length() * 0.2 + Vec3::Y * run.length() * 0.09;
     let ctrl = bend.lerp(from + heading * run.length() * 0.5, 0.5);
     let r_end = r * 0.8;
-    taper(sink, from, ctrl, to, r, r_end, if r > 10.0 { 5 } else if r > 4.0 { 3 } else { 1 });
+    let pieces = if r > 10.0 { 5 } else if r > 4.0 { 3 } else { 1 };
+    taper(sink, from, ctrl, to, r, r_end, pieces);
+    let s = sink.s;
+    let wood = |u: f32| along_taper(s, from, ctrl, to, pieces, u);
     let elbow = from.lerp(ctrl, 0.5).lerp(ctrl.lerp(to, 0.5), 0.5);
     let heading = (to - ctrl).normalize_or(heading);
     if n == 1 {
@@ -711,7 +768,8 @@ fn limb(sink: &mut Sink, rng: &mut Rng, from: Vec3, r: f32, ends: &mut [Vec3], h
             for _ in 0..5 {
                 let at = elbow.lerp(to, rng.range((0.35, 1.1))) + rng.around() * rp * rng.range((0.25, 1.0)) + Vec3::Y * rp * rng.range((-0.35, 0.55));
                 let w = rp * rng.range((0.40, 0.62));
-                let from = elbow.lerp(to, rng.range((0.3, 0.9)));
+                // (On the limb's own sticks: the curve they follow is off them.)
+                let from = wood(0.5 + 0.5 * rng.range((0.3, 0.9)));
                 sink.stick(from, at, 4.5);
                 let radii = Vec3::new(w * rng.range((1.25, 1.6)), w * rng.range((0.9, 1.15)), w * rng.range((1.25, 1.6)));
                 sink.out.push(Prim { c: at + Vec3::Y * w * 0.3, h: radii, mat: sink.shade, shape: SPHERE, r: 4.0 });
@@ -932,6 +990,127 @@ mod tests {
         let mut out = Vec::new();
         grow(sp, Vec3::new(0.0, 1000.0, 0.0), 1234, 1.0, s, &mut out);
         out
+    }
+
+    /// The nearest points of two segments (each from `p` along `d`), as shares of their lengths.
+    fn nearest(p1: Vec3, d1: Vec3, p2: Vec3, d2: Vec3) -> (f32, f32) {
+        let r = p1 - p2;
+        let (a, e, f) = (d1.length_squared(), d2.length_squared(), d2.dot(r));
+        if a <= 1e-9 && e <= 1e-9 {
+            return (0.0, 0.0);
+        }
+        if a <= 1e-9 {
+            return (0.0, (f / e).clamp(0.0, 1.0));
+        }
+        let c = d1.dot(r);
+        if e <= 1e-9 {
+            return ((-c / a).clamp(0.0, 1.0), 0.0);
+        }
+        let b = d1.dot(d2);
+        let den = a * e - b * b;
+        let mut s = if den > 1e-9 { ((b * f - c * e) / den).clamp(0.0, 1.0) } else { 0.0 };
+        let mut u = (b * s + f) / e;
+        if u < 0.0 {
+            u = 0.0;
+            s = (-c / a).clamp(0.0, 1.0);
+        } else if u > 1.0 {
+            u = 1.0;
+            s = ((b - c) / a).clamp(0.0, 1.0);
+        }
+        (s, u)
+    }
+
+    /// How far apart two sticks' axes are, less their radii: under zero they overlap.
+    fn apart(a: &Prim, b: &Prim) -> f32 {
+        let (s, u) = nearest(a.c, a.h, b.c, b.h);
+        (a.c + a.h * s - b.c - b.h * u).length() - a.r - b.r
+    }
+
+    /// The sticks of a tree that hold to nothing in the ground: for each set of sticks
+    /// that hold together and have no point of an axis under the ground, the stick of it
+    /// nearest to a stick outside it, that stick, and how far apart they are (cm).
+    /// Two sticks hold together when their axes come within 0.95 of their two radii,
+    /// and half a centimetre: they then share voxels at any cell size.
+    fn gaps(shapes: &[Prim]) -> Vec<(Prim, Prim, f32)> {
+        let sticks: Vec<Prim> = shapes.iter().copied().filter(|p| p.shape == t::CAPSULE).collect();
+        let n = sticks.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        for i in 0..n {
+            let (ci, hi) = sticks[i].bounds();
+            for j in i + 1..n {
+                let (cj, hj) = sticks[j].bounds();
+                if ((ci - cj).abs() - hi - hj).max_element() > 0.0 {
+                    continue;
+                }
+                if apart(&sticks[i], &sticks[j]) <= 0.5 - 0.05 * (sticks[i].r + sticks[j].r) {
+                    let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                    parent[a] = b;
+                }
+            }
+        }
+        let mut held = vec![false; n];
+        for i in 0..n {
+            let p = &sticks[i];
+            if [0.0, 0.5, 1.0].iter().any(|&u| {
+                let q = p.c + p.h * u;
+                q.y < t::surface_height(q.x as i32, q.z as i32) + 1.0
+            }) {
+                let root = find(&mut parent, i);
+                held[root] = true;
+            }
+        }
+        let roots: Vec<usize> = (0..n).map(|i| find(&mut parent, i)).collect();
+        let mut loose: Vec<usize> = roots.iter().copied().filter(|&r| !held[r]).collect();
+        loose.sort_unstable();
+        loose.dedup();
+        loose
+            .into_iter()
+            .map(|set| {
+                let mut best = (sticks[set], sticks[set], f32::MAX);
+                for i in (0..n).filter(|&i| roots[i] == set) {
+                    for j in (0..n).filter(|&j| roots[j] != set) {
+                        let d = apart(&sticks[i], &sticks[j]);
+                        if d < best.2 {
+                            best = (sticks[i], sticks[j], d);
+                        }
+                    }
+                }
+                best
+            })
+            .collect()
+    }
+
+    /// A tree is one thing: every stick of it holds, through the others, to one that
+    /// is in the ground. (A bough that starts a few centimetres off its limb is a
+    /// bough in the air: voxels that touch nothing, and a piece of the tree that comes
+    /// away by itself when the tree is cut.)
+    #[test]
+    fn every_stick_holds_to_the_ground() {
+        let mut report = Vec::new();
+        for sp in ALL {
+            let mut found = Vec::new();
+            for seed in 0..20 {
+                for age in [0.3, 0.6, 1.0, 1.25] {
+                    let (x, z) = (t::HOUSE_X + 3000, t::HOUSE_Z + 3000);
+                    let mut out = Vec::new();
+                    grow(sp, Vec3::new(x as f32, t::surface_height(x, z), z as f32), seed * 7919 + 1, age, 4, &mut out);
+                    for (a, b, d) in gaps(&out) {
+                        found.push(format!("seed {seed} age {age}: {d:.1} cm between the stick from {:?} to {:?} (r {}) and the one from {:?} to {:?} (r {})", a.c.round(), (a.c + a.h).round(), a.r, b.c.round(), (b.c + b.h).round(), b.r));
+                    }
+                }
+            }
+            if !found.is_empty() {
+                report.push(format!("{sp:?}: {} sets of sticks hold to nothing:\n{}", found.len(), found[..found.len().min(6)].join("\n")));
+            }
+        }
+        assert!(report.is_empty(), "{}", report.join("\n"));
     }
 
     #[test]
