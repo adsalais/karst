@@ -869,6 +869,16 @@ fn vnoise(base: vec3<i32>, local: vec3<f32>, scale: i32) -> f32 {
     return vnoise3(base, local, vec3<i32>(scale));
 }
 
+// Noise stretched along some axes: `vnoise3` of the point `m` times as far
+// out along each axis (whole numbers), at feature sizes `s`: the features are
+// s / m cm along each. The whole point is stretched, the ring's origin with
+// it, so every ring draws the same pattern. (Stretching only what is left from
+// the ring's origin, as the bark did, drew another pattern on each ring: a
+// birch's dashes and a pine's plates changed where a finer ring took over.)
+fn stretched(base: vec3<i32>, local: vec3<f32>, m: vec3<i32>, s: vec3<i32>) -> f32 {
+    return vnoise3(base * m, local * vec3<f32>(m), s);
+}
+
 // The same with a feature size per axis: noise stretched along some of them
 // (beds of rock, streaks down a cliff).
 fn vnoise3(base: vec3<i32>, local: vec3<f32>, scale: vec3<i32>) -> f32 {
@@ -1023,9 +1033,9 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
     } else if (m == 24u) {
         // Birch bark: chalk white in faint bands, with short dark dashes
         // across the trunk and rough black patches.
-        c *= 0.90 + 0.20 * vnoise(base, local * vec3<f32>(0.3, 1.6, 0.3), 32);
-        let dash = smoothstep(0.61, 0.64, vnoise(base, local * vec3<f32>(0.5, 3.2, 0.5), 8));
-        let scab = smoothstep(0.62, 0.66, 0.7 * vnoise(base, local * vec3<f32>(1.0, 0.4, 1.0), 40) + 0.3 * vnoise(base, local, 9));
+        c *= 0.90 + 0.20 * stretched(base, local, vec3<i32>(3, 1, 3), vec3<i32>(320, 20, 320));
+        let dash = smoothstep(0.61, 0.64, stretched(base, local, vec3<i32>(1, 2, 1), vec3<i32>(16, 5, 16)));
+        let scab = smoothstep(0.62, 0.66, 0.7 * vnoise3(base, local, vec3<i32>(40, 100, 40)) + 0.3 * vnoise(base, local, 9));
         c = mix(c, vec3<f32>(0.06, 0.055, 0.05), max(dash * 0.9, scab));
         return c * (1.0 + fine * 0.15 * fade);
     } else if (m == 30u) {
@@ -1033,15 +1043,15 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
         // Each plate has its own tone, from grey-brown to orange; the cracks
         // are the lines where two noise fields pass their middle, so they
         // join into a net round plates taller than wide.
-        let tone = vnoise(base, local * vec3<f32>(1.0, 0.3, 1.0), 11);
+        let tone = stretched(base, local, vec3<i32>(1, 3, 1), vec3<i32>(11, 110, 11));
         c = mix(c * vec3<f32>(0.80, 0.82, 0.86), c * vec3<f32>(1.35, 1.05, 0.80), tone);
-        let ca = abs(vnoise(base, local * vec3<f32>(1.0, 0.28, 1.0), 14) - 0.5);
-        let cb = abs(vnoise(base, local * vec3<f32>(1.0, 0.45, 1.0) + vec3<f32>(37.0, 11.0, 5.0), 9) - 0.5);
+        let ca = abs(vnoise3(base, local, vec3<i32>(14, 50, 14)) - 0.5);
+        let cb = abs(vnoise3(base + vec3<i32>(37, 24, 5), local, vec3<i32>(9, 20, 9)) - 0.5);
         let crack = 1.0 - smoothstep(0.0, 0.07, min(ca, cb * 1.6));
         c *= 1.0 - 0.78 * crack * mix(0.4, 1.0, fade);
     } else if (m == 13u || m == 22u) {
         // Bark: vertical streaks.
-        c *= 0.75 + 0.5 * vnoise(base, local * vec3<f32>(1.0, 0.12, 1.0), 4);
+        c *= 0.75 + 0.5 * stretched(base, local, vec3<i32>(1, 3, 1), vec3<i32>(4, 100, 4));
     }
     return c * (1.0 + fine * 0.45 * fade + mid * 0.30 + big * 0.20);
 }
