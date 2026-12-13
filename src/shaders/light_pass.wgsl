@@ -908,8 +908,14 @@ fn pixel_surface(lp: vec2<u32>) {
                 }
                 s.ns = body_turn(b, bumped(info & 0xffu, ring, r.cam + body_back(b, g.xyz) / r.cell, body_turn_back(b, s.n), length(g.xyz)));
             }
-            s.lift = select(0.75, 0.05, hard);
-            s.t_min = select(1.6, 0.0, hard);
+            // (In cells, as made for 4 cm cells: 3 cm and 6.4 cm. A mesh of
+            // finer cells keeps those centimetres, as a coarse pixel does
+            // below when it goes to finer voxels. At 1 cm they were 0.75
+            // and 1.6 cm, and the leaf cards of a crown, which stand off its
+            // voxels, shadowed themselves on them: a shrub dark inside.)
+            let fine = max(4.0 / r.cell, 1.0);
+            s.lift = select(0.75 * fine, 0.05, hard);
+            s.t_min = select(1.6 * fine, 0.0, hard);
             // Lighting rays use the finest voxels loaded at this point, whichever
             // detail level the mesh pixel came from. Otherwise, where two levels
             // cross-fade, neighbouring pixels would be shadowed by different
