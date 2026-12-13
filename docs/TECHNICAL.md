@@ -489,6 +489,26 @@ on boulders and the house. At rest (slower than 8 cm/s for 0.8 s, or
 asleep, or after 30 s) the record takes its pose, the chunks it lies in
 are made, and the mesh goes when they are there.
 
+**Its look while it falls.** The textures are drawn from the position of
+each point, so a moving piece's bark and leaves slid through it and
+blurred. Where the piece grew is its *reference position*, and the pose
+already leads back to it: each pixel of a piece carries the pose's number
+(bits 19 to 22 of the G-buffer's info, free until now), and the shading
+pass draws its textures and relief at the point the pose leads back to,
+then turns the relief as the piece is turned (`Body` in common.wgsl). No
+memory is added for it: the poses of this frame and the last are in the
+frame's parameters (2 x 16 x 48 bytes). The light and the anti-aliasing
+look a moving point's history up where that point of the piece was last
+frame, so the rest of the picture keeps its own: until now the light was
+said to change on every frame of a fall, which kept six frames of history
+for the whole picture and blurred all of it. Where a piece is, or was a
+frame ago, the anti-aliasing takes no history that is not the same point
+(the trees behind a falling crown took theirs from its leaves, and it
+left trails), a check made only while something falls. At the start
+view, with nothing falling (A B B A, four runs each), the passes took
+trace 4.27 / 4.32 ms, shade 2.35 / 2.40 ms and mesh 4.24 / 4.21 ms
+before / after: no difference beyond the noise.
+
 Two things stand in for what is not modelled yet. A tree sawn straight
 through stands on its stump (its weight is over the cut): a piece that
 stands on a cut end is drawn sideways, the way its weight hangs, by a
@@ -629,7 +649,9 @@ pictures: `--flash --mist --fog --rays --ui --voxel-view --dig N --radius
 --build --smiley CM`. `--fell S` cuts the tree nearest the camera (or
 nearest `--fell-at " x,z"`) through, `--fell-height` cm up, and gives it S
 seconds to fall before the picture (`--fell rest`: until it lies);
-`--fell-save FILE` then saves and loads again; with `FELL_TRACE` set, the
+`--fell-save FILE` then saves and loads again; `--fell-film DIR --frames N`
+goes on from there with the camera still and writes a picture every
+thirtieth of a second of the fall; with `FELL_TRACE` set, the
 fall is printed every quarter second. `--river-map out.png`
 draws the rivers of the region at 8 m a pixel and lists them. `--film seasons|weather|day --dump DIR --frames N
 --sub K` renders a scripted animation (`Weather::film`).
@@ -643,7 +665,8 @@ those options and ffmpeg.
   it), and falls on the generated ground: a hole dug under it is not
   fallen into, a block built there is gone through. While it falls it
   casts no shadow and is lit as if alone; there is a small change of
-  shape when it comes to rest and becomes voxels. A piece at rest that is
+  shape when it comes to rest and becomes voxels, and its textures change
+  then too: lying, they are drawn where it lies. A piece at rest that is
   dug into does not fall again, nor does one whose support is cut. It does
   not push the walker, float, or mind the season lying down (it leafs
   each spring). Only trees: a rock overhang or a wall cut loose stays.

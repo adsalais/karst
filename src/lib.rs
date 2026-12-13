@@ -310,6 +310,9 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
         vol: flow::volume_from(cam.pos).0,
         vol_at: flow::volume_from(cam.pos).1,
         rings: st.ring_uniforms(cam.pos),
+        // (The renderer's own: see `Renderer::write_bodies`.)
+        bodies: [gpu::STILL_BODY; gpu::BODIES],
+        prev_bodies: [gpu::STILL_BODY; gpu::BODIES],
     }
 }
 
@@ -1118,13 +1121,13 @@ impl ApplicationHandler for App {
                         self.shelter.world_changed();
                         self.relight_frames = self.relight_frames.max(45);
                     }
-                    // What falls moves in the picture: the light on it is new each frame,
-                    // and no frames are averaged while it does.
-                    self.relight_frames = self.relight_frames.max(2);
-                    self.light_changed = true;
+                    // No frames are averaged while something moves. (The light is not
+                    // said to have changed: that kept 6 frames of history for the
+                    // whole picture, and blurred all of it while a tree fell. What
+                    // moves finds its own history where it was: see `reuse_history`.)
                     self.samples = 0;
-                    r.write_bodies(&self.falls.poses(self.cam.pos));
                 }
+                r.write_bodies(&self.falls.poses(self.cam.pos));
                 // Loading screen: from the start until everything first asked
                 // for has arrived, then it fades away.
                 if self.loading {
@@ -1707,6 +1710,8 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
             st.pump(r, Duration::from_millis(4));
         });
         wait_loaded(&mut st, &mut r);
+        // (Twice: the picture's frames all have this pose, and so had the one before them.)
+        r.write_bodies(&falls.poses(cam.pos));
         r.write_bodies(&falls.poses(cam.pos));
         println!("--fell: {:.1} s; {} still on its way down", t.elapsed().as_secs_f64(), if falls.any() { "something is" } else { "nothing is" });
         if let Some(path) = arg::<String>(args, "--fell-save") {
@@ -1857,6 +1862,35 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
             enc.write_header().unwrap().write_image_data(&r.read_image()).unwrap();
         }
         println!("wrote {frames} pictures of the film '{film}' to {dir} in {:.1} s", t0.elapsed().as_secs_f64());
+        return;
+    }
+    // `--fell-film DIR [--frames N]`: after `--fell`, the camera still, a picture every
+    // thirtieth of a second of the fall from there on (each the second of two frames
+    // rendered at its pose, as the window would show it).
+    if let Some(dir) = arg::<String>(args, "--fell-film") {
+        std::fs::create_dir_all(&dir).expect("create the --fell-film folder");
+        let frames: u32 = arg(args, "--frames").unwrap_or(60);
+        let mut n = 0u32;
+        for f in 0..frames {
+            falls.run(1.0 / 30.0, &mut st, &mut r, |st, r| {
+                st.pump(r, Duration::from_millis(4));
+            });
+            for _ in 0..2 {
+                st.pump(&mut r, Duration::from_millis(2));
+                r.write_bodies(&falls.poses(cam.pos));
+                visible(&cam, &settings, &st, &mut r, settings.occlusion, &mut draws);
+                let p = make_params(&cam, &cam, history_cap(&settings, 0, false), time + n as f32 / 60.0, &settings, &st, w, h, n, 0, 0, ui);
+                r.trace_only(&p, &draws);
+                r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+                n += 1;
+            }
+            let file = std::fs::File::create(format!("{dir}/f{f:04}.png")).expect("create the frame's png");
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&r.read_image()).unwrap();
+        }
+        println!("wrote {frames} pictures of the fall to {dir}");
         return;
     }
     if moving > 0 {

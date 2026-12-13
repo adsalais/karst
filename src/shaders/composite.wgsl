@@ -267,9 +267,19 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let n = g2.xyz;
         let info = u32(g2.w);
         let mat = info & 0xffu;
-        let ring = info >> 16u;
+        let ring = (info >> 16u) & 7u;
         let r = params.rings[ring];
         let pos = r.cam + g1.xyz / r.cell;
+        // A piece on its way down is drawn with its textures where it grew (its
+        // reference position), so that they move with it: `tpos` and `tn` are where
+        // its surface was there and which way it faced. Elsewhere they are `pos`, `n`.
+        let body = body_of(info);
+        var tpos = pos;
+        var tn = n;
+        if (body != 0u) {
+            tpos = r.cam + body_back(params.bodies[body], g1.xyz) / r.cell;
+            tn = body_turn_back(params.bodies[body], n);
+        }
         var alb: vec3<f32>;
         var ns = n;
         // The material whose relief and sheen the pixel shows: at a border
@@ -280,15 +290,18 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (params.mode == 1u) {
             alb = albedo(mat, r.origin * 64 + vec3<i32>(floor(pos - n * 0.5)), r.cell);
         } else {
-            let sp = pos - n * 0.4;
+            let sp = tpos - tn * 0.4;
             if (mat == 10u) {
                 // A real blade: the meadow's colour here, dark at the root, light at the tip.
                 let up = clamp(gw - 2.0, 0.0, 1.0);
-                alb = mesh_albedo(1u, ring, sp, n, g1.w) * mix(vec3<f32>(0.40, 0.56, 0.30), vec3<f32>(1.30, 1.24, 0.85), up * up);
+                alb = mesh_albedo(1u, ring, sp, tn, g1.w) * mix(vec3<f32>(0.40, 0.56, 0.30), vec3<f32>(1.30, 1.24, 0.85), up * up);
             } else {
-                alb = mesh_albedo(mat, ring, sp, n, g1.w);
+                alb = mesh_albedo(mat, ring, sp, tn, g1.w);
             }
-            ns = bumped(mat, ring, pos, n, g1.w);
+            ns = bumped(mat, ring, tpos, tn, g1.w);
+            if (body != 0u) {
+                ns = body_turn(params.bodies[body], ns);
+            }
             if (foliage) {
                 // Which tree (see `chunk::shade_kind`).
                 let kind = (info >> 14u) & 3u;
@@ -303,8 +316,8 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // The season: new leaves in spring, autumn colours, leaf by leaf.
                     let r0 = params.rings[ring];
                     let b0 = r0.origin * (64 * i32(r0.cell));
-                    let leafv = clamp((vnoise(b0, pos * r0.cell, 12) - 0.5) * 2.2 + 0.5, 0.0, 1.0);
-                    alb = season_leaf(alb, kind, tree_month(b0.xz, pos.xz * r0.cell), leafv);
+                    let leafv = clamp((vnoise(b0, tpos * r0.cell, 12) - 0.5) * 2.2 + 0.5, 0.0, 1.0);
+                    alb = season_leaf(alb, kind, tree_month(b0.xz, tpos.xz * r0.cell), leafv);
                 }
             }
             if (foliage) {
@@ -322,13 +335,13 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                         // reads as foliage and not as a moulded shape.
                         let r0 = params.rings[ring];
                         let base0 = r0.origin * (64 * i32(r0.cell));
-                        let tone = 0.6 * vnoise(base0, pos * r0.cell, 48) + 0.4 * vnoise(base0, pos * r0.cell, 160);
+                        let tone = 0.6 * vnoise(base0, tpos * r0.cell, 48) + 0.4 * vnoise(base0, tpos * r0.cell, 160);
                         alb *= 1.18 * select(select(1.0, 0.74, tone < 0.42), 1.26, tone > 0.56);
                     }
                 } else {
                     // Sprigs in three flat tones, in patches, as painted.
                     let r0 = params.rings[ring];
-                    let tone = vnoise(r0.origin * (64 * i32(r0.cell)), pos * r0.cell, 16);
+                    let tone = vnoise(r0.origin * (64 * i32(r0.cell)), tpos * r0.cell, 16);
                     alb *= mix(1.0, select(select(1.0, 0.80, tone < 0.38), 1.24, tone > 0.60), near_leaf);
                 }
             }
@@ -942,6 +955,11 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (g1.w > 0.0) {
         q = rd * g1.w + params.cam_delta.xyz;
         w_min = 1.0;
+        // A piece on its way down: where this point of it was last frame.
+        let info = textureLoad(gpos, vec2<i32>(gid.xy), 0).w;
+        if (info >= 0.0 && body_of(u32(info)) != 0u) {
+            q = body_was(body_of(u32(info)), rd * g1.w);
+        }
     }
     let res = vec2<f32>(f32(params.width), f32(params.height));
     let w = dot(params.prev_fwd.xyz, q);
@@ -956,6 +974,28 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (work[image_base(1u) + nearest.y * params.width + nearest.x].w < 0.5) {
         work[o] = vec4<f32>(now, 1.0);   // the very first frame: there is no last picture yet
         return;
+    }
+    // Where a piece of a tree is falling, or was last frame, what was at that spot
+    // last frame must be this same point. Without this check, the ground and the
+    // trees behind a falling crown took their history from where its leaves had
+    // just been (leaf against leaf, the colour clamp below lets it through), and
+    // the crown left trails along its arc. The last frame's surfaces are in the
+    // lighting's history, at its own resolution. (Only while anything falls: it is
+    // two more reads a pixel.)
+    if (anything_falling()) {
+        let ld = light_dims();
+        let lsf = f32(light_scale());
+        let lp = vec2<u32>(clamp((fp + 0.5) / lsf, vec2<f32>(0.0), vec2<f32>(ld) - 1.0));
+        let j = (lp.y * ld.x + lp.x) * HS;
+        let e1 = hist_prev[j + 1u];
+        let e2 = hist_prev[j + 2u];
+        let here = textureLoad(gpos, vec2<i32>(gid.xy), 0).w;
+        let moving_now = g1.w > 0.0 && here >= 0.0 && body_of(u32(here)) != 0u;
+        let moving_then = e1.w > 0.0 && body_of(u32(e2.w)) != 0u;
+        if ((moving_now || moving_then) && (e1.w <= 0.0 || g1.w <= 0.0 || length(e1.xyz - q) > 0.03 * g1.w + 25.0)) {
+            work[o] = vec4<f32>(now, 1.0);
+            return;
+        }
     }
     // What this pixel and its eight neighbours show now bounds what it can
     // plausibly show: history outside that range belongs to something else

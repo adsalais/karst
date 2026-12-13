@@ -3,15 +3,6 @@
 
 @group(0) @binding(0) var<uniform> params: Params;
 
-// What is on its way down (fall.rs): where a point is now, from where it was when its
-// mesh was made, both from the camera (cm). The rows of a rotation, and in `w` the shift.
-struct Body {
-    r0: vec4<f32>,
-    r1: vec4<f32>,
-    r2: vec4<f32>,
-};
-@group(0) @binding(1) var<uniform> bodies: array<Body, 16>;
-
 const NEAR: f32 = 5.0; // cm
 
 struct VIn {
@@ -92,9 +83,9 @@ fn vs(v: VIn) -> VOut {
     var nrm = v.n.xyz;
     if (body != 0u) {
         // A piece of a tree on its way down: made where it grew, drawn where it has got to.
-        let b = bodies[body];
-        rel = vec3<f32>(dot(b.r0.xyz, rel) + b.r0.w, dot(b.r1.xyz, rel) + b.r1.w, dot(b.r2.xyz, rel) + b.r2.w);
-        nrm = vec3<f32>(dot(b.r0.xyz, nrm), dot(b.r1.xyz, nrm), dot(b.r2.xyz, nrm));
+        let b = params.bodies[body];
+        rel = body_at(b, rel);
+        nrm = body_turn(b, nrm);
     }
     let w = dot(params.cam_fwd.xyz, rel);
     let t = params.cam_fwd.w;
@@ -113,7 +104,7 @@ fn vs(v: VIn) -> VOut {
     }
     o.rel = rel;
     o.n = nrm;
-    o.info = v.pm.w | (fade_in << 12u) | (ring << 16u);
+    o.info = v.pm.w | (fade_in << 12u) | (ring << 16u) | (body << 19u);
     o.uv = vec2<f32>(f32((v.pm.w >> 10u) & 1u), f32((v.pm.w >> 11u) & 1u));
     // Grass weight for soft borders; for blades, 2 + how far up the blade (0 root, 1 tip).
     // (Ground under grass carries how well it grows there, 0 at the edge of
@@ -353,7 +344,7 @@ fn fs(v: VOut) -> FOut {
     // finer and the coarser mesh are drawn, and each pixel picks one of them
     // by a fixed fine-grained pattern whose mix shifts with distance. The eye
     // reads that as one level dissolving into the next, instead of a pop.
-    let ring = v.info >> 16u;
+    let ring = (v.info >> 16u) & 7u;
     let far = max(abs(v.rel.x), max(abs(v.rel.y), abs(v.rel.z)));
     var pattern = fract(52.9829189 * fract(dot(v.clip.xy, vec2<f32>(0.06711056, 0.00583715))));
     if ((u32(params.misc.x) & F_TAA) != 0u) {
