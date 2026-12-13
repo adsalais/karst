@@ -1048,13 +1048,34 @@ pub fn each_tree(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), mut f: impl
 /// the trees as they grew, but for those that have been cut (felled.rs), of which what
 /// still stands and what lies on the ground.
 pub fn place(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<Prim>) {
+    place_with_crowns(s, (x0, z0), (x1, z1), out, None)
+}
+
+/// As `place`; and `crowns`, if given, gets the masses of broadleaf foliage
+/// whose fallen leaves reach the box (`terrain::leaf_drift`), which may be
+/// of trees that do not reach it. (With the masses that touched a column
+/// only, the leaves on the ground stopped short at the edges of a column
+/// that a crown did not reach: in squares of 64 cm and of 2.56 m where the
+/// cells are 1 and 4 cm, in snow or bare ground.)
+pub fn place_with_crowns(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<Prim>, mut crowns: Option<&mut Vec<Prim>>) {
     let (lo, hi) = (Vec3::new(x0 as f32, -1e9, z0 as f32), Vec3::new(x1 as f32, 1e9, z1 as f32));
     let cut = crate::felled::any();
-    each_tree(s, (x0, z0), (x1, z1), |tree| {
+    let m = if crowns.is_some() { t::LEAF_DRIFT_REACH } else { 0 };
+    each_tree(s, (x0 - m, z0 - m), (x1 + m, z1 + m), |tree| {
         let first = out.len();
         tree.grow(s, out);
         if cut {
             crate::felled::apply(&tree, out, first);
+        }
+        if let Some(crowns) = crowns.as_deref_mut() {
+            for p in &out[first..] {
+                if t::is_leaf_mass(p.mat) {
+                    let (c, h) = t::leaf_drift(p);
+                    if c.x - h.x < hi.x && c.x + h.x > lo.x && c.z - h.z < hi.z && c.z + h.z > lo.z {
+                        crowns.push(*p);
+                    }
+                }
+            }
         }
         // Keep only what reaches the box.
         let mut keep = first;

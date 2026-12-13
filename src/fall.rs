@@ -193,7 +193,7 @@ fn mesh_piece(l: u32, shapes: Vec<Prim>, ops: Vec<Op>) -> Meshes {
     let chunks: Vec<IVec3> = chunks.into_iter().collect();
     // No ground: a tile whose terrain is far below everything.
     let deep = -1e7f32;
-    let tile = Tile { h: vec![deep; PAD * PAD], kind: vec![0; PAD * PAD], tuft: vec![0; PAD * PAD], cover: vec![0; PAD * PAD], hmin: deep, hmax: deep, feats: shapes };
+    let tile = Tile { h: vec![deep; PAD * PAD], kind: vec![0; PAD * PAD], tuft: vec![0; PAD * PAD], cover: vec![0; PAD * PAD], hmin: deep, hmax: deep, feats: shapes, crowns: Vec::new() };
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
     let mut out = Vec::new();

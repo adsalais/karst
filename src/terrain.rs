@@ -552,7 +552,26 @@ pub struct Tile {
     pub hmax: f32,
     /// Trees, boulders and buildings that touch this column.
     pub feats: Vec<Prim>,
+    /// The masses of broadleaf foliage whose fallen leaves reach this column
+    /// (`leaf_drift`), whether they touch it or not (see `chunk::mark_canopy`).
+    pub crowns: Vec<Prim>,
 }
+
+/// Is this a mass of broadleaf foliage, whose leaves fall?
+pub fn is_leaf_mass(mat: u8) -> bool {
+    matches!(mat, SHADE | BIRCH_SHADE | CAMPHOR_SHADE)
+}
+
+/// How far, sideways, the leaves fallen from a mass of foliage lie: half
+/// widths round its centre (cm), past the crown's edge too.
+pub fn leaf_drift(m: &Prim) -> (Vec3, Vec3) {
+    let (c, h) = m.bounds();
+    (c, h * 1.6 + 40.0)
+}
+
+/// How far past a mass of foliage its fallen leaves reach at most (cm): a
+/// camphor's widest, 808 cm (the oak's 307, the birch's 175).
+pub const LEAF_DRIFT_REACH: i32 = 820;
 
 const BASE_LATTICE: i32 = 16;
 
@@ -707,7 +726,9 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
     let line = if s > 64 { of(3000, SEED ^ 0x7E1) } else { Vec::new() };
     let clumps = if l == 0 && voxel_grass() { noise_of(g, 37, SEED ^ 0x7F) } else { Vec::new() };
 
-    let mut t = Tile { h: vec![0.0; n * n], kind: vec![0; n * n], tuft: vec![0; n * n], cover: vec![0; n * n], hmin: f32::MAX, hmax: f32::MIN, feats: features(l, cx, cz) };
+    let mut crowns = Vec::new();
+    let feats = features(l, cx, cz, &mut crowns);
+    let mut t = Tile { h: vec![0.0; n * n], kind: vec![0; n * n], tuft: vec![0; n * n], cover: vec![0; n * n], hmin: f32::MAX, hmax: f32::MIN, feats, crowns };
     for z in 0..n {
         let pz = pos(oz, z);
         for x in 0..n {
@@ -1150,7 +1171,8 @@ fn stones((x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<Prim>) {
 /// Everything placed on the terrain that can touch chunk column (cx, cz) at level `l`.
 /// Pure function of position, so every chunk sees the same trees and walls.
 /// Levels too coarse to show a feature leave it out.
-pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
+/// `crowns` is given the masses of foliage whose fallen leaves reach the column.
+pub fn features(l: u32, cx: i32, cz: i32, crowns: &mut Vec<Prim>) -> Vec<Prim> {
     let s = cell_size(l);
     let mut out = Vec::new();
     if s > 256 {
@@ -1188,7 +1210,7 @@ pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
     if s <= 1 {
         stones((x0, z0), (x1, z1), &mut all);
     }
-    crate::trees::place(s, (x0, z0), (x1, z1), &mut all);
+    crate::trees::place_with_crowns(s, (x0, z0), (x1, z1), &mut all, Some(crowns));
     out.extend(all.into_iter().filter(|p| p.overlaps(lo, hi)));
     out
 }

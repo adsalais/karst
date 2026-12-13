@@ -216,7 +216,7 @@ pub fn chunk_mask(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Mask {
 /// A mass of broadleaf foliage: it falls in autumn (see "seasons" in
 /// shaders/common.wgsl), and what it hides must then be there to see.
 fn leaf_mass(mat: u8) -> bool {
-    matches!(mat, t::SHADE | t::BIRCH_SHADE | t::CAMPHOR_SHADE)
+    t::is_leaf_mass(mat)
 }
 
 /// The shapes of a chunk without its masses of broadleaf foliage: the trees
@@ -1566,7 +1566,7 @@ fn mark_shore(l: u32, cc: IVec3, tile: &Tile, net: &mut Net) {
 /// is where the leaves fall in autumn (see `leaf_carpet` in materials.wgsl).
 /// `nv`: the number of surface vertices.
 fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
-    let masses: Vec<&Prim> = tile.feats.iter().filter(|p| leaf_mass(p.mat)).collect();
+    let masses = &tile.crowns;
     if masses.is_empty() {
         return;
     }
@@ -1576,8 +1576,7 @@ fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
     let mut cover = vec![0f32; PAD * PAD];
     for m in masses {
         // Leaves drift: they lie somewhat beyond the crown's edge too.
-        let (c, h) = m.bounds();
-        let h = h * 1.6 + 40.0;
+        let (c, h) = t::leaf_drift(m);
         let x0 = (((c.x - h.x) / sf).floor() as i32 - o.x).max(0);
         let x1 = (((c.x + h.x) / sf).ceil() as i32 - o.x).min(PAD as i32 - 1);
         let z0 = (((c.z - h.z) / sf).floor() as i32 - o.z).max(0);
