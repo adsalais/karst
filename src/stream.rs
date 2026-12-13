@@ -1289,7 +1289,11 @@ impl Streamer {
     /// (fall.rs), made as the chunk `c` of the finest ring and drawn with the pose of
     /// body `body` (see `vs` in mesh.wgsl). Returns its number, or None if there is
     /// no room for it.
-    pub fn add_loose(&mut self, gpu: &mut Renderer, c: IVec3, body: u32, verts: &[chunk::Vert], idx: &[u16], one_sided: u32) -> Option<usize> {
+    /// `c` is a chunk of ring `ring`'s level. The mesh is drawn as that ring's chunks are,
+    /// handing over to the finer ring and the coarser by its distance pixel by pixel
+    /// (`fs` in mesh.wgsl): where it is now, wherever its pose has taken it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_loose(&mut self, gpu: &mut Renderer, c: IVec3, ring: usize, body: u32, verts: &[chunk::Vert], idx: &[u16], one_sided: u32) -> Option<usize> {
         let k = self.loose.iter().position(Option::is_none).or_else(|| {
             (self.loose.len() < crate::gpu::LOOSE_INSTANCES).then(|| {
                 self.loose.push(None);
@@ -1303,7 +1307,7 @@ impl Streamer {
         };
         gpu.write_verts(va.0, verts);
         gpu.write_idx(ia.0, idx);
-        gpu.write_instance(self.slots.len() + k, [c.x, c.y, c.z, (body as i32) << 16]);
+        gpu.write_instance(self.slots.len() + k, [c.x, c.y, c.z, ring as i32 | ((ring > 0) as i32) << 8 | (body as i32) << 16]);
         self.loose[k] = Some(Loose { verts: va, idx: ia, idx_count: idx.len() as u32, one_sided });
         self.redraw = true;
         Some(k)
