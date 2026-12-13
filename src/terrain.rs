@@ -503,6 +503,27 @@ fn detail_height(x: i32, z: i32, s: i32) -> f32 {
     d
 }
 
+/// The ground's finest relief, where the cells are 1 cm: clods and small
+/// hollows, 8 and 3 cm across. At 4 cm cells the 8 cm one would be at the
+/// limit of what they sample, and only alias; so these are not in
+/// `surface_height` either, which trees and boulders stand on and saved
+/// edits were made against: they move nothing by more than the 1.25 cm
+/// they reach up or down.
+const FINE_RELIEF: [(i32, f32); 2] = [(8, 0.9), (3, 0.35)];
+
+fn fine_relief(x: i32, z: i32) -> f32 {
+    FINE_RELIEF.iter().enumerate().map(|(i, &(period, amp))| noise2i(x, z, period, SEED ^ (0xD10 + i as u32)) * amp).sum()
+}
+
+/// `fine_relief` at every point of a grid, added to `d`.
+fn add_fine_relief_grid(g: Grid, d: &mut [f32]) {
+    let tmp = &mut vec![0f32; g.len()];
+    for (i, &(period, amp)) in FINE_RELIEF.iter().enumerate() {
+        noise2i_grid(g, period, SEED ^ (0xD10 + i as u32), tmp);
+        d.iter_mut().zip(tmp.iter()).for_each(|(d, n)| *d += n * amp);
+    }
+}
+
 /// `detail_height` at every point of a grid (see `noise2i_grid`).
 fn detail_height_grid(g: Grid, s: i32) -> Vec<f32> {
     let mut d = vec![0f32; g.len()];
@@ -662,7 +683,10 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
     // The noises of the loop below, at all the columns at once (see `noise2i_grid`).
     let g = Grid { x0: pos(ox, 0), z0: pos(oz, 0), step: s, nx: n, nz: n };
     let world = scene() == Scene::World;
-    let detail = detail_height_grid(g, s);
+    let mut detail = detail_height_grid(g, s);
+    if s <= 1 {
+        add_fine_relief_grid(g, &mut detail);
+    }
     let (wander_a, wander_b) = (noise_of(g, 130, SEED ^ 0x51A), noise_of(g, 31, SEED ^ 0x51B));
     // (Only what the world's ground is made of, not a showcase's lawn.)
     let of = |period: i32, seed: u32| if world { noise_of(g, period, seed) } else { Vec::new() };
@@ -1073,6 +1097,36 @@ fn boulder(gx: i32, gz: i32, min_r: f32, out: &mut Vec<Prim>) {
     }
 }
 
+/// Small stones lying in the soil, 1 to 8 cm across, where the cells are
+/// 1 cm (coarser ones cannot draw them: they fade out where the 1 cm ring
+/// hands over). One may lie in each square of `STONE_GRID`, more often
+/// where the ground is rocky, as the boulders are; none in a river's bed or
+/// by the house. Each is sunk into the ground, its finest relief counted.
+const STONE_GRID: i32 = 40;
+
+fn stones((x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<Prim>) {
+    const G: i32 = STONE_GRID;
+    for gz in (z0 - 8).div_euclid(G)..=(z1 + 8).div_euclid(G) {
+        for gx in (x0 - 8).div_euclid(G)..=(x1 + 8).div_euclid(G) {
+            let h = hash3(gx, 91, gz, SEED ^ 0x570E);
+            let (x, z) = (gx * G + (h % G as u32) as i32, gz * G + ((h >> 8) % G as u32) as i32);
+            let rocky = smoothstep(0.0, 0.5, noise2i(x, z, 3000, SEED ^ 0xB1) + 0.5 * noise2i(x, z, 700, SEED ^ 0xB2));
+            if rnd(h, 16) >= 0.3 + 0.6 * rocky {
+                continue;
+            }
+            let t = rnd(h, 22);
+            let r = 0.6 + t * t * 3.4;
+            if near_house(x, z, 60) || crate::water::near_bed(x, z, r * 2.0) {
+                continue;
+            }
+            let h3 = hash3(gx, 92, gz, SEED ^ 0x570F);
+            let size = Vec3::new(r * (0.8 + rnd(h3, 0) * 0.5), r * (0.45 + rnd(h3, 10) * 0.3), r * (0.8 + rnd(h3, 20) * 0.5));
+            let ground = surface_height(x, z) + fine_relief(x, z);
+            out.push(Prim { c: Vec3::new(x as f32, ground - size.y * 0.35, z as f32), h: size, mat: STONE, shape: SPHERE, r: 0.0 });
+        }
+    }
+}
+
 /// Everything placed on the terrain that can touch chunk column (cx, cz) at level `l`.
 /// Pure function of position, so every chunk sees the same trees and walls.
 /// Levels too coarse to show a feature leave it out.
@@ -1110,6 +1164,9 @@ pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
                 boulder(gx, gz, min_r, &mut all);
             }
         }
+    }
+    if s <= 1 {
+        stones((x0, z0), (x1, z1), &mut all);
     }
     crate::trees::place(s, (x0, z0), (x1, z1), &mut all);
     out.extend(all.into_iter().filter(|p| p.overlaps(lo, hi)));
@@ -1163,6 +1220,12 @@ mod tests {
                 for (i, v) in base_height_grid(g).iter().enumerate() {
                     let (x, z) = at(i);
                     assert_eq!(v.to_bits(), base_height(x, z).to_bits(), "height, step {step}, at {x},{z}");
+                }
+                let mut fine = vec![0f32; g.len()];
+                add_fine_relief_grid(g, &mut fine);
+                for (i, v) in fine.iter().enumerate() {
+                    let (x, z) = at(i);
+                    assert_eq!(v.to_bits(), fine_relief(x, z).to_bits(), "fine relief, step {step}, at {x},{z}");
                 }
                 for s in [4, 16, 64, 256] {
                     for (i, v) in detail_height_grid(g, s).iter().enumerate() {
