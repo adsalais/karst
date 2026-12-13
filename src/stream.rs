@@ -349,6 +349,8 @@ pub struct Streamer {
     pub ops: Arc<RwLock<OpLog>>,
     /// Jobs queued or running whose results have not been applied yet.
     pub outstanding: usize,
+    /// The same, ring by ring.
+    pub outstanding_in: Vec<usize>,
     /// The chunks that left the finest ring's window lately, by (ring,
     /// chunk), as they were: up to `KEPT_BYTES` of the GPU pools, the longest
     /// gone given up first. A window that comes back over one takes it as it
@@ -439,6 +441,7 @@ impl Streamer {
             rx,
             ops,
             outstanding: 0,
+            outstanding_in: vec![0; num_rings],
             kept: HashMap::new(),
             kept_order: BTreeMap::new(),
             kept_bytes: 0,
@@ -702,6 +705,7 @@ impl Streamer {
             let key = self.priority(ring, cx, cz, When::Blades);
             q.push(Job { key, ring: ring as u32, level: self.base + ring as u32, mesh: self.mesh, detail: self.blades_wanted(ring, cx, cz), cx, cz, items: Vec::new(), turf, when: When::Blades });
             self.outstanding += 1;
+            self.outstanding_in[ring] += 1;
         }
         drop(q);
         shared.cv.notify_all();
@@ -710,7 +714,9 @@ impl Streamer {
     /// How soon a column should be generated: its distance from the camera in chunks.
     fn priority(&self, ring: usize, cx: i32, cz: i32, when: When) -> f32 {
         if when == When::Edit {
-            return -1.0 + ring as f32 * 0.01;
+            // (A ring finer than 4 cm after the others here too: a tree that
+            // is cut waits for those, not for it: see `remake_rings`.)
+            return -1.0 + ring as f32 * 0.01 + if self.cell(ring) < 4 { 0.5 } else { 0.0 };
         }
         let size = (CHUNK * self.cell(ring)) as f64;
         let dx = (cx as f64 + 0.5) * size - self.cam.x;
@@ -743,6 +749,7 @@ impl Streamer {
             let detail = self.blades_wanted(ring, cx, cz);
             q.push(Job { key, ring: ring as u32, level: self.base + ring as u32, mesh: self.mesh, detail, cx, cz, items, turf: Vec::new(), when });
             self.outstanding += 1;
+            self.outstanding_in[ring] += 1;
         }
         drop(q);
         shared.cv.notify_all();
@@ -764,6 +771,7 @@ impl Streamer {
             // (Blades that are no longer wanted at all were given back at once: see `update_detail`.)
             if job.items.is_empty() && (job.turf.is_empty() || job.detail == 0) {
                 self.outstanding -= 1;
+                self.outstanding_in[ring] -= 1;
                 continue;
             }
             job.key = self.priority(ring, job.cx, job.cz, job.when);
@@ -1078,6 +1086,7 @@ impl Streamer {
         while let Ok(res) = self.rx.try_recv() {
             self.outstanding -= 1;
             let ring = res.ring as usize;
+            self.outstanding_in[ring] -= 1;
             for (cy, ver, data) in res.chunks {
                 let c = IVec3::new(res.cx, cy, res.cz);
                 if res.failed || !self.current(ring, c, ver) {
@@ -1309,12 +1318,16 @@ impl Streamer {
     /// Regenerate the resident chunks that these boxes (cm) touch: what is in them is
     /// no longer what the chunks were made from.
     pub fn remake(&mut self, boxes: &[(IVec3, IVec3)]) {
-        self.remake_rings(&vec![boxes.to_vec(); self.num_rings]);
+        self.remake_rings(&vec![boxes.to_vec(); self.num_rings], false);
     }
 
     /// As `remake`, with boxes of each ring's own (`per_ring[ring]`): for a
     /// thing that is not the same shapes at every level (a tree, fall.rs).
-    pub fn remake_rings(&mut self, per_ring: &[Vec<(IVec3, IVec3)>]) {
+    /// With `hide_finest`, the chunks of a ring finer than 4 cm to be made
+    /// again are not drawn meanwhile: the 4 cm ring stands in for them, as
+    /// it does for those not yet loaded. Something that waits for what is
+    /// made again (`coarse_outstanding`) then need not wait for them.
+    pub fn remake_rings(&mut self, per_ring: &[Vec<(IVec3, IVec3)>], hide_finest: bool) {
         // The chunks that left a window and that these boxes touch are no longer what they were.
         let stale: Vec<(usize, IVec3)> = self
             .kept
@@ -1349,9 +1362,13 @@ impl Streamer {
                     }
                 }
             }
+            let hide = hide_finest && self.cell(ring) < 4 && ring + 1 < self.num_rings;
             let mut cols = Columns::new();
             for c in chunks {
                 let i = self.slot_index(ring, c);
+                if hide && self.set_grid(i, NOT_LOADED) {
+                    self.fade_check.push((ring + 1, c >> 2i32));
+                }
                 // The old version stays visible until the new one arrives.
                 self.slots[i].ver = self.slots[i].ver.wrapping_add(1);
                 cols.entry((c.x, c.z)).or_default().push((c.y, self.slots[i].ver));
@@ -1409,6 +1426,11 @@ impl Streamer {
         touched.extend_from_slice(old.all());
         self.invalidate(&touched);
         crate::flow::reloaded();
+    }
+
+    /// Chunk jobs still waiting in the rings of 4 cm and coarser.
+    pub fn coarse_outstanding(&self) -> usize {
+        (0..self.num_rings).filter(|&r| self.cell(r) >= 4).map(|r| self.outstanding_in[r]).sum()
     }
 
     pub fn gpu_bytes_used(&self) -> u64 {

@@ -77,6 +77,9 @@ Measured and not made:
   most, and only 131 requests of 14 287 could be left out whole.
 - Trees placed once at the coarse levels, and base heights interpolated: part
   by part, neither is a large enough share of a tile to pay.
+- A falling tree's wood meshed at 16 cm and only its leaves at 4 cm: of the
+  oak's 0.30 s at 4 cm the leaves are 0.21 s and the wood 0.07 s; 0.06 s
+  to gain.
 - The noises of a height tile a row at a time was made and kept, but note
   what it gave: 7.5 s less work and no shorter wait. Do not expect more from
   the tiles.

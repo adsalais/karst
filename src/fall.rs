@@ -333,7 +333,7 @@ impl Falls {
                 }
                 g.meshed_at = Some(std::time::Instant::now());
                 t::forget_tiles();
-                st.remake_rings(&boxes);
+                st.remake_rings(&boxes, true);
                 println!("what comes away: {chunks} chunk meshes, {:.2} M triangles, made in {:.2} s on other threads; taken in in {:.1} ms", triangles as f64 / 1e6, took, t0.elapsed().as_secs_f64() * 1000.0);
                 // (Now that the generator leaves them out: what stands is what they can fall on.)
                 let (tx, rx) = channel();
@@ -372,9 +372,9 @@ impl Falls {
                 match &mut b.stage {
                     Stage::Leaving(waited) => {
                         *waited += dt;
-                        if *waited > 0.1 && g.world.is_some() && (st.outstanding == 0 || *waited > WAIT) {
+                        if *waited > 0.1 && g.world.is_some() && (st.coarse_outstanding() == 0 || *waited > WAIT) {
                             let meshed = g.meshed_at.map_or(0.0, |m| (m - g.cut_at).as_secs_f64());
-                            println!("a piece starts to fall {:.2} s after the cut: its meshes in at {meshed:.2} s, then the world made again without it ({} chunk jobs still waiting{})", g.cut_at.elapsed().as_secs_f64(), st.outstanding, if *waited > WAIT { ", no longer waited for" } else { "" });
+                            println!("a piece starts to fall {:.2} s after the cut: its meshes in at {meshed:.2} s, then the world made again without it ({} chunk jobs still waiting{})", g.cut_at.elapsed().as_secs_f64(), st.coarse_outstanding(), if *waited > WAIT { ", no longer waited for" } else { "" });
                             b.stage = Stage::Falling;
                         }
                     }
@@ -395,7 +395,7 @@ impl Falls {
                             // 3. At rest: the world has it again, where it lies.
                             felled::set(g.tree.id, b.piece, if lost { State::Gone } else { State::Lying }, b.pose);
                             t::forget_tiles();
-                            st.remake_rings(&b.shapes.iter().map(|shapes| shape_boxes(shapes, &b.pose)).collect::<Vec<_>>());
+                            st.remake_rings(&b.shapes.iter().map(|shapes| shape_boxes(shapes, &b.pose)).collect::<Vec<_>>(), false);
                             println!("a piece of a {:?} came to rest after {:.1} s, {:.1} m from where it grew", g.tree.sp, b.age, b.pose.shift.length() / 100.0);
                             b.stage = Stage::Settling(0.0);
                             changed = true;
