@@ -1410,6 +1410,7 @@ pub fn run(scene: Scene) {
     flow::freeze(settings.weather.ice);
     // Hybrid: 4 cm cells, smoothed. --voxels: the earlier 1 cm ray traced demo.
     settings.base = arg(&args, "--base").unwrap_or(if settings.mesh { 1 } else { 0 });
+    terrain::set_voxel_grass(!settings.mesh);
     settings.rings = arg(&args, "--rings").unwrap_or(if settings.mesh { 5 } else { 6 });
     settings.ring_chunks = arg(&args, "--ring").unwrap_or(32);
     // A 1 cm finest ring as wide as the others (±10 m) holds some 5 000

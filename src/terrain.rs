@@ -96,6 +96,21 @@ const GRAD_AXIS: f32 = 1.4142;
 pub const TURN: f32 = 6.283;
 
 pub const CHUNK: i32 = 64;
+
+/// Grass tufts, flowers and pebbles as 1 cm voxels: for the voxel view
+/// (`--voxels`) alone. In the mesh the grass is the turf's shading and its
+/// blades, at every level, and these voxels came out as lumps of their own
+/// that the 4 cm ring beyond did not have.
+static VOXEL_GRASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn voxel_grass() -> bool {
+    VOXEL_GRASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set once at start, before any tile is made.
+pub fn set_voxel_grass(on: bool) {
+    VOXEL_GRASS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 pub const PAD: usize = 66;
 
 #[inline]
@@ -656,7 +671,7 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
     let (forest_a, forest_b) = (of(9000, SEED ^ 0xF0), of(2200, SEED ^ 0xF1));
     let (litter_a, litter_b) = (of(300, SEED ^ 0x117), of(90, SEED ^ 0x118));
     let line = if s > 64 { of(3000, SEED ^ 0x7E1) } else { Vec::new() };
-    let clumps = if l == 0 { noise_of(g, 37, SEED ^ 0x7F) } else { Vec::new() };
+    let clumps = if l == 0 && voxel_grass() { noise_of(g, 37, SEED ^ 0x7F) } else { Vec::new() };
 
     let mut t = Tile { h: vec![0.0; n * n], kind: vec![0; n * n], tuft: vec![0; n * n], cover: vec![0; n * n], hmin: f32::MAX, hmax: f32::MIN, feats: features(l, cx, cz) };
     for z in 0..n {
@@ -706,7 +721,7 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
                 let cover = if world { cover_from(dirt_from(dirt_a[i], dirt_b[i]), forest_from(forest_a[i], forest_b[i]), litter_from(litter_a[i], litter_b[i])) } else { grass_cover(px, pz) };
                 t.cover[i] = (cover.min(by_rock) * 255.0) as u8;
             }
-            if l == 0 && kind == K_GRASS {
+            if l == 0 && kind == K_GRASS && voxel_grass() {
                 // Grass tufts: 1-3 cm blades, in clumps.
                 // (Fewer toward bare ground.)
                 let clump = (0.38 + 0.34 * clumps[i]) * (0.15 + 0.85 * t.cover[i] as f32 / 255.0);
@@ -737,7 +752,7 @@ pub fn natural(l: u32, x: i32, y: i32, z: i32, h: f32, kind: u8, tuft: u8) -> u8
     let sf = s as f32;
     let (px, py, pz) = (x * s + s / 2, y * s + s / 2, z * s + s / 2);
     let yc = (y as f32 + 0.5) * sf;
-    if l == 0 && yc >= h {
+    if l == 0 && yc >= h && voxel_grass() {
         // Above the terrain surface: a grass blade (or a flower on top of a tall one).
         let top0 = (h - 0.5).ceil() as i32;
         let flower = tuft == 3 && y == top0 + 2 && hash3(x, 5, z, SEED ^ 0xF10).is_multiple_of(9);
@@ -758,7 +773,7 @@ pub fn natural(l: u32, x: i32, y: i32, z: i32, h: f32, kind: u8, tuft: u8) -> u8
             // (Pebbles as voxels only at 1 cm, for the voxel view. In the
             // mesh a pebble voxel came out as a pale triangle; there the
             // soil's stones are drawn by its shading: `mesh_albedo`.)
-            return if l == 0 && hash3(px >> 1, py >> 1, pz >> 1, SEED ^ 0x9E).is_multiple_of(34) { PEBBLE } else { DIRT };
+            return if l == 0 && voxel_grass() && hash3(px >> 1, py >> 1, pz >> 1, SEED ^ 0x9E).is_multiple_of(34) { PEBBLE } else { DIRT };
         }
     }
     if py < 3400 + (hash3(px >> 2, py >> 2, pz >> 2, SEED) % 24) as i32 {

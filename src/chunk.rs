@@ -229,7 +229,7 @@ fn mask_of(l: u32, cc: IVec3, tile: &Tile, my_ops: &[Prim]) -> Mask {
     let s = t::cell_size(l);
     let sf = s as f32;
     let o = cc * CHUNK - IVec3::ONE;
-    let tuft_max = if l == 0 { 3 } else { 0 };
+    let tuft_max = if l == 0 && t::voxel_grass() { 3 } else { 0 };
     let top_of = |h: f32| (h / sf - 0.5).ceil() as i32; // first cell above the terrain
 
     if my_ops.is_empty()
