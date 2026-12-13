@@ -36,6 +36,26 @@ use std::sync::mpsc::{Receiver, channel};
 /// A piece's chunk meshes at one level: chunk, vertices, indices, one-sided indices.
 type Meshes = Vec<(IVec3, Vec<chunk::Vert>, Vec<u16>, u32)>;
 
+/// How far round a piece's shapes what is made of them can reach (cm): the
+/// leaf cards on its twigs are 46 cm across (`chunk::twig_leaves`). (Not
+/// round its leafy shapes alone: they are what sets its reach.)
+const SHAPE_REACH: f32 = 50.0;
+
+/// The boxes (cm) that a piece's shapes for one ring touch, where `pose` puts
+/// them: the world's chunks to make again when it leaves or comes to lie.
+/// Not one box round the whole piece: for a big oak that was 3840 chunks of
+/// the 1 cm ring and 1950 of the 4 cm one to make again, nearly all of them
+/// the air in its crown, and its fall waited for them.
+fn shape_boxes(shapes: &[Prim], pose: &Pose) -> Vec<(IVec3, IVec3)> {
+    shapes
+        .iter()
+        .map(|p| {
+            let (c, h) = felled::moved(p, pose).bounds();
+            int_box((c - h - SHAPE_REACH, c + h + SHAPE_REACH))
+        })
+        .collect()
+}
+
 /// A piece no longer moves when it has been slower than this (m/s, and rad/s) for `STILL` seconds.
 const SLOW: f32 = 0.08;
 const STILL: f32 = 0.8;
@@ -72,6 +92,8 @@ struct Body {
     handle: Option<RigidBodyHandle>,
     /// Its meshes in the streamer (`Streamer::add_loose`).
     meshes: Vec<usize>,
+    /// Its shapes at the level of each ring (empty for the rings it has no mesh at).
+    shapes: Vec<Vec<Prim>>,
     pose: Pose,
     still: f32,
     age: f32,
@@ -86,13 +108,16 @@ struct Group {
     origin: DVec3,
     bodies: Vec<Body>,
     /// For each piece, its meshes at the level of each ring.
-    made: Receiver<(Vec<Vec<(usize, Meshes)>>, f64)>,
+    made: Receiver<(Vec<Vec<(usize, Meshes, Vec<Prim>)>>, f64)>,
     /// The edits near the tree when it was cut.
     ops: Vec<Op>,
     world: Option<PhysicsWorld>,
     /// The world they fall in, when it has been set up (on another thread: it is some
     /// 45 ms of work for a big tree): with it, each body's handle and its lean.
     set_up: Option<Receiver<(PhysicsWorld, Vec<(RigidBodyHandle, Option<Vec3>)>)>>,
+    /// When it was cut, and when its meshes were in (for the log).
+    cut_at: std::time::Instant,
+    meshed_at: Option<std::time::Instant>,
     /// Time not yet stepped (s).
     owed: f32,
 }
@@ -243,7 +268,7 @@ impl Falls {
                 let Some(slot) = (1..BODIES).find(|&b| !self.used[b]) else { break };
                 self.used[slot] = true;
                 println!("a piece of {:.0} kg comes away from a {:?} ({:.1} ms to tell)", rec.pieces[k].mass, tree.sp, t0.elapsed().as_secs_f64() * 1000.0);
-                bodies.push(Body { piece: k, slot, stage: Stage::Meshing, handle: None, meshes: Vec::new(), pose: Pose::GROWN, still: 0.0, age: 0.0, lean: None });
+                bodies.push(Body { piece: k, slot, stage: Stage::Meshing, handle: None, meshes: Vec::new(), shapes: Vec::new(), pose: Pose::GROWN, still: 0.0, age: 0.0, lean: None });
                 work.push(k);
             }
             if bodies.is_empty() {
@@ -263,14 +288,22 @@ impl Falls {
                     // (Not finer than `MOVING_FINEST`, though: see there.)
                     let t0 = std::time::Instant::now();
                     let first = first_ring(level, rings);
-                    let all: Vec<Vec<(usize, Meshes)>> = work
+                    let all: Vec<Vec<(usize, Meshes, Vec<Prim>)>> = work
                         .iter()
-                        .map(|&k| (first..rings).map(|ring| (ring, mesh_piece(level + ring as u32, rec.piece_shapes(k, t::cell_size(level + ring as u32)), ops.clone()))).collect())
+                        .map(|&k| {
+                            (0..rings)
+                                .map(|ring| {
+                                    let shapes = rec.piece_shapes(k, t::cell_size(level + ring as u32));
+                                    let meshes = if ring >= first { mesh_piece(level + ring as u32, shapes.clone(), ops.clone()) } else { Vec::new() };
+                                    (ring, meshes, shapes)
+                                })
+                                .collect()
+                        })
                         .collect();
                     let _ = tx.send((all, t0.elapsed().as_secs_f64()));
                 })
                 .expect("start thread");
-            self.groups.push(Group { tree, origin: tree.foot.as_dvec3(), bodies, made, ops: near_ops, world: None, set_up: None, owed: 0.0 });
+            self.groups.push(Group { tree, origin: tree.foot.as_dvec3(), bodies, made, ops: near_ops, world: None, set_up: None, owed: 0.0, cut_at: std::time::Instant::now(), meshed_at: None });
         }
     }
 
@@ -286,19 +319,21 @@ impl Falls {
                 let t0 = std::time::Instant::now();
                 let each = || all.iter().flatten().flat_map(|r| r.1.iter());
                 let (chunks, triangles) = (each().count(), each().map(|m| m.2.len() / 3).sum::<usize>());
-                let mut boxes = Vec::new();
+                let mut boxes = vec![Vec::new(); st.num_rings];
                 for (b, meshes) in g.bodies.iter_mut().zip(all) {
-                    for (ring, meshes) in &meshes {
-                        for (cc, verts, idx, one_sided) in meshes {
-                            b.meshes.extend(st.add_loose(gpu, *cc, *ring, *ring > first_ring(st.base, st.num_rings), b.slot as u32, verts, idx, *one_sided));
+                    for (ring, meshes, shapes) in meshes {
+                        for (cc, verts, idx, one_sided) in &meshes {
+                            b.meshes.extend(st.add_loose(gpu, *cc, ring, ring > first_ring(st.base, st.num_rings), b.slot as u32, verts, idx, *one_sided));
                         }
+                        boxes[ring].extend(shape_boxes(&shapes, &Pose::GROWN));
+                        b.shapes.push(shapes);
                     }
                     felled::set(g.tree.id, b.piece, State::Moving, Pose::GROWN);
-                    boxes.push(int_box(rec.piece_box(b.piece, &Pose::GROWN)));
                     b.stage = Stage::Leaving(0.0);
                 }
+                g.meshed_at = Some(std::time::Instant::now());
                 t::forget_tiles();
-                st.remake(&boxes);
+                st.remake_rings(&boxes);
                 println!("what comes away: {chunks} chunk meshes, {:.2} M triangles, made in {:.2} s on other threads; taken in in {:.1} ms", triangles as f64 / 1e6, took, t0.elapsed().as_secs_f64() * 1000.0);
                 // (Now that the generator leaves them out: what stands is what they can fall on.)
                 let (tx, rx) = channel();
@@ -338,6 +373,8 @@ impl Falls {
                     Stage::Leaving(waited) => {
                         *waited += dt;
                         if *waited > 0.1 && g.world.is_some() && (st.outstanding == 0 || *waited > WAIT) {
+                            let meshed = g.meshed_at.map_or(0.0, |m| (m - g.cut_at).as_secs_f64());
+                            println!("a piece starts to fall {:.2} s after the cut: its meshes in at {meshed:.2} s, then the world made again without it ({} chunk jobs still waiting{})", g.cut_at.elapsed().as_secs_f64(), st.outstanding, if *waited > WAIT { ", no longer waited for" } else { "" });
                             b.stage = Stage::Falling;
                         }
                     }
@@ -358,7 +395,7 @@ impl Falls {
                             // 3. At rest: the world has it again, where it lies.
                             felled::set(g.tree.id, b.piece, if lost { State::Gone } else { State::Lying }, b.pose);
                             t::forget_tiles();
-                            st.remake(&[int_box(rec.piece_box(b.piece, &b.pose))]);
+                            st.remake_rings(&b.shapes.iter().map(|shapes| shape_boxes(shapes, &b.pose)).collect::<Vec<_>>());
                             println!("a piece of a {:?} came to rest after {:.1} s, {:.1} m from where it grew", g.tree.sp, b.age, b.pose.shift.length() / 100.0);
                             b.stage = Stage::Settling(0.0);
                             changed = true;

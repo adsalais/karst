@@ -1309,6 +1309,12 @@ impl Streamer {
     /// Regenerate the resident chunks that these boxes (cm) touch: what is in them is
     /// no longer what the chunks were made from.
     pub fn remake(&mut self, boxes: &[(IVec3, IVec3)]) {
+        self.remake_rings(&vec![boxes.to_vec(); self.num_rings]);
+    }
+
+    /// As `remake`, with boxes of each ring's own (`per_ring[ring]`): for a
+    /// thing that is not the same shapes at every level (a tree, fall.rs).
+    pub fn remake_rings(&mut self, per_ring: &[Vec<(IVec3, IVec3)>]) {
         // The chunks that left a window and that these boxes touch are no longer what they were.
         let stale: Vec<(usize, IVec3)> = self
             .kept
@@ -1316,7 +1322,7 @@ impl Streamer {
             .filter(|(ring, c)| {
                 let s = self.cell(*ring) as i64;
                 let size = CHUNK as i64 * s;
-                boxes.iter().any(|(lo, hi)| (0..3).all(|a| (hi[a] as i64 + 2 * s).div_euclid(size) >= c[a] as i64 && (lo[a] as i64 - 2 * s).div_euclid(size) <= c[a] as i64))
+                per_ring[*ring].iter().any(|(lo, hi)| (0..3).all(|a| (hi[a] as i64 + 2 * s).div_euclid(size) >= c[a] as i64 && (lo[a] as i64 - 2 * s).div_euclid(size) <= c[a] as i64))
             })
             .copied()
             .collect();
@@ -1331,7 +1337,7 @@ impl Streamer {
             let size = CHUNK as i64 * s;
             let (wlo, whi) = (self.origins[ring].max(IVec3::new(i32::MIN, 0, i32::MIN)), self.origins[ring] + IVec3::splat(self.width(ring) - 1));
             let mut chunks: HashSet<IVec3> = HashSet::new();
-            for (lo, hi) in boxes {
+            for (lo, hi) in &per_ring[ring] {
                 // 64-bit, and clamped to the window: a far-away or huge box costs nothing.
                 let axis = |a: usize| (((lo[a] as i64 - 2 * s).div_euclid(size).max(wlo[a] as i64)) as i32, ((hi[a] as i64 + 2 * s).div_euclid(size).min(whi[a] as i64)) as i32);
                 let (x, y, z) = (axis(0), axis(1), axis(2));
