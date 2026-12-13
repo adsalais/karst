@@ -82,6 +82,10 @@ pub struct Params {
     pub vol: [f32; 4],
     pub vol_at: [f32; 4],
     pub rings: [RingU; MAX_RINGS],
+    /// What is on its way down, this frame and last (see `write_bodies`, and `Body`
+    /// in common.wgsl). The renderer fills them in.
+    pub bodies: [[f32; 12]; BODIES],
+    pub prev_bodies: [[f32; 12]; BODIES],
 }
 
 /// The lighting shader is long, so it lives in several files that are compiled
@@ -111,6 +115,8 @@ pub const LOOSE_INSTANCES: usize = 4096;
 /// How many things can be on their way down at once, each with a pose of its own for
 /// `vs` in mesh.wgsl (pose 0 is "where it was made": the chunks').
 pub const BODIES: usize = 16;
+/// The pose of a body that has not moved.
+pub const STILL_BODY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 /// One chunk mesh to draw.
 #[derive(Clone, Copy)]
@@ -218,7 +224,9 @@ pub struct Renderer {
     verts_buf: wgpu::Buffer,
     idx_buf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
-    bodies_buf: wgpu::Buffer,
+    /// The poses of what is on its way down, this frame and last (see `write_bodies`).
+    bodies: [[f32; 12]; BODIES],
+    prev_bodies: [[f32; 12]; BODIES],
     /// The running water's surface (flow.rs): vertices, indices, an instance
     /// per chunk of water, and the draws (first index, count, first vertex, instance).
     /// Running water (water_vol.wgsl): how full each cell near the camera is, what the water is
@@ -511,10 +519,8 @@ impl Renderer {
         // Mesh -> G-buffer pipeline.
         let mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mesh bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT), uniform_entry(1, wgpu::ShaderStages::VERTEX)],
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT)],
         });
-        // The poses of what is on its way down: three rows of four numbers each (see `write_bodies`).
-        let bodies_buf = buffer("bodies", BODIES as u64 * 48, wgpu::BufferUsages::UNIFORM | dst);
         let mesh_module = shader_module(&device, "mesh", shader(&[include_str!("shaders/mesh.wgsl")]));
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh layout"),
@@ -604,7 +610,7 @@ impl Renderer {
         let mesh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh bg"),
             layout: &mesh_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: bodies_buf.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() }],
         });
 
         // Running water, out of a volume: see water_vol.wgsl.
@@ -769,7 +775,8 @@ impl Renderer {
             verts_buf,
             idx_buf,
             inst_buf,
-            bodies_buf,
+            bodies: [STILL_BODY; BODIES],
+            prev_bodies: [STILL_BODY; BODIES],
             vol_tex,
             vol_bg,
             vol_pipeline,
@@ -1174,11 +1181,14 @@ impl Renderer {
         }
         self.queue.write_buffer(self.vol_boxes.as_ref().unwrap(), 0, data);
     }
-    /// Where each thing on its way down is, for this frame: a point of it that was at
-    /// `p` from the camera when it was made is now at `m * p + d`, given as the three
-    /// rows of `m`, each followed by its part of `d` (cm).
-    pub fn write_bodies(&self, poses: &[[f32; 12]; BODIES]) {
-        self.queue.write_buffer(&self.bodies_buf, 0, bytemuck::cast_slice(poses));
+    /// Where each thing on its way down is, for the next frame: a point of it that was
+    /// at `p` from the camera when it was made is now at `m * p + d`, given as the
+    /// three rows of `m`, each followed by its part of `d` (cm). To be called once a
+    /// frame, before `render`: the poses it replaces are last frame's, which the
+    /// lighting and the anti-aliasing need to find where each point of it was.
+    pub fn write_bodies(&mut self, poses: &[[f32; 12]; BODIES]) {
+        self.prev_bodies = self.bodies;
+        self.bodies = *poses;
     }
     pub fn write_instance(&self, slot: usize, data: [i32; 4]) {
         self.queue.write_buffer(&self.inst_buf, slot as u64 * 16, bytemuck::cast_slice(&data));
@@ -1260,6 +1270,10 @@ impl Renderer {
     }
 
     fn encode_frame(&self, enc: &mut wgpu::CommandEncoder, params: &Params, draws: &[Draw]) {
+        // (Body 0 is none: its spare number says whether anything is on its way down, now or a frame ago.)
+        let mut bodies = self.bodies;
+        bodies[0][3] = (1..BODIES).any(|k| self.bodies[k] != STILL_BODY || self.prev_bodies[k] != STILL_BODY) as u32 as f32;
+        let params = &Params { bodies, prev_bodies: self.prev_bodies, ..*params };
         self.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
         // Each chunk's water, for the pass after the ground's.
         let wet = || draws.iter().filter(|d| d.water > 0).map(|d| (d.first_index + d.index_count - d.water, d.water, d.base_vertex, d.instance));

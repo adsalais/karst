@@ -53,7 +53,59 @@ struct Params {
     vol: vec4<f32>,        // the volume of running water (water_vol.wgsl): its corner from the camera (cm), w = a cell's size (cm)
     vol_at: vec4<f32>,     // the same corner in the world, in cells (wrapped)
     rings: array<Ring, 8>,
+    // What is on its way down (fall.rs), this frame and last: see `Body`. 0 is none
+    // (no pixel has it): `bodies[0].r0.w` is 1 while anything is on its way down,
+    // this frame or last (see `anything_falling`), else 0.
+    bodies: array<Body, 16>,
+    prev_bodies: array<Body, 16>,
 };
+
+// A piece of a tree on its way down. Its mesh was made where the piece grew; a
+// point of it that was at `p` from the camera there is now at M p + d, where M's
+// rows are the `xyz` of r0, r1, r2 and d is their `w` (cm). A pixel of it carries
+// its number in bits 19 to 22 of the G-buffer's info (see `body_of`).
+//
+// Where it grew is its *reference position*: its textures are drawn there, so that
+// they move with it and do not slide through it as it falls (`body_back`).
+struct Body {
+    r0: vec4<f32>,
+    r1: vec4<f32>,
+    r2: vec4<f32>,
+};
+
+fn anything_falling() -> bool {
+    return params.bodies[0].r0.w > 0.0;
+}
+
+fn body_of(info: u32) -> u32 {
+    return (info >> 19u) & 15u;
+}
+
+// A direction turned as the body is.
+fn body_turn(b: Body, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(b.r0.xyz, v), dot(b.r1.xyz, v), dot(b.r2.xyz, v));
+}
+
+// And back, to how it was where the piece grew.
+fn body_turn_back(b: Body, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(b.r0.x * v.x + b.r1.x * v.y + b.r2.x * v.z, b.r0.y * v.x + b.r1.y * v.y + b.r2.y * v.z, b.r0.z * v.x + b.r1.z * v.y + b.r2.z * v.z);
+}
+
+// A point where the body has it (from the camera, cm), from where it was where the piece grew.
+fn body_at(b: Body, p: vec3<f32>) -> vec3<f32> {
+    return body_turn(b, p) + vec3<f32>(b.r0.w, b.r1.w, b.r2.w);
+}
+
+// A point of the body (from the camera, cm) where it was where the piece grew: its reference position.
+fn body_back(b: Body, p: vec3<f32>) -> vec3<f32> {
+    return body_turn_back(b, p - vec3<f32>(b.r0.w, b.r1.w, b.r2.w));
+}
+
+// Where a point of the body that is at `rel` from the camera now was from last
+// frame's camera, last frame.
+fn body_was(k: u32, rel: vec3<f32>) -> vec3<f32> {
+    return body_at(params.prev_bodies[k], body_back(params.bodies[k], rel) + params.cam_delta.xyz);
+}
 
 // The finished picture is kept twice in the work buffer: this frame's, and
 // last frame's for the anti-aliasing pass to blend with. The two places swap

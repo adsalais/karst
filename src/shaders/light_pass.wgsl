@@ -301,7 +301,10 @@ struct Reuse {
 // a crown. What was left after this was not the lighting at all, but the
 // anti-aliasing and the sharpening: see `taa` in composite.wgsl and the
 // sharpening in blit.wgsl.
-fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_slack: f32, leafy_in: bool, woody: bool) -> Reuse {
+// `body`: the piece on its way down the point is part of (0: none). Its history
+// is looked up where that point of it was last frame, facing as it faced then:
+// what moves keeps its light, and nothing else loses its own.
+fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n_now: vec3<f32>, dist: f32, blade_slack: f32, leafy_in: bool, woody: bool, body: u32) -> Reuse {
     var out: Reuse;
     out.ok = false;
     out.count = 0.0;
@@ -312,7 +315,12 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
     let ld = light_dims();
     let lsf = f32(light_scale());
     let res = vec2<f32>(f32(params.width), f32(params.height));
-    let q = rel + params.cam_delta.xyz; // position relative to last frame's camera
+    var q = rel + params.cam_delta.xyz; // position relative to last frame's camera
+    var n = n_now;
+    if (body != 0u) {
+        q = body_was(body, rel);
+        n = body_turn(params.prev_bodies[body], body_turn_back(params.bodies[body], n_now));
+    }
     let w = dot(params.prev_fwd.xyz, q);
     if (w <= 1.0) {
         return out;
@@ -320,7 +328,7 @@ fn reuse_history(lp: vec2<u32>, rel: vec3<f32>, n: vec3<f32>, dist: f32, blade_s
     let t = params.prev_fwd.w;
     let ndc = vec2<f32>(dot(params.prev_right.xyz, q) / (res.x / res.y * t * w), dot(params.prev_up.xyz, q) / (t * w));
     var fp = (vec2<f32>((ndc.x * 0.5 + 0.5) * res.x, (0.5 - ndc.y * 0.5) * res.y) - 0.5 - vec2<f32>(sample_off_prev())) / lsf;
-    if (camera_still()) {
+    if (camera_still() && body == 0u) {
         fp = vec2<f32>(lp); // nothing moved: this pixel's own history, untouched
     }
     let base = floor(fp);
@@ -878,7 +886,7 @@ fn pixel_surface(lp: vec2<u32>) {
         if (g.w >= 0.0) {
             info = u32(g.w);
             let hard = ((info >> 8u) & 1u) != 0u;
-            let ring = info >> 16u;
+            let ring = (info >> 16u) & 7u;
             let r = params.rings[ring];
             s.ok = true;
             s.pos = r.cam + g.xyz / r.cell;
@@ -888,7 +896,14 @@ fn pixel_surface(lp: vec2<u32>) {
             s.n = gn.xyz;
             s.foliage = (info & 0xffu) == 14u || (info & 0xffu) == 15u;
             s.crown = s.foliage && ((info >> 9u) & 1u) == 0u;
-            s.ns = bumped(info & 0xffu, ring, s.pos, s.n, length(g.xyz));
+            // (A piece on its way down has its relief where it grew: see `Body`.)
+            let body = body_of(info);
+            if (body == 0u) {
+                s.ns = bumped(info & 0xffu, ring, s.pos, s.n, length(g.xyz));
+            } else {
+                let b = params.bodies[body];
+                s.ns = body_turn(b, bumped(info & 0xffu, ring, r.cam + body_back(b, g.xyz) / r.cell, body_turn_back(b, s.n), length(g.xyz)));
+            }
             s.lift = select(0.75, 0.05, hard);
             s.t_min = select(1.6, 0.0, hard);
             // Lighting rays use the finest voxels loaded at this point, whichever
@@ -988,7 +1003,7 @@ fn pixel_history(lp: vec2<u32>) -> bool {
     h.ok = false;
     if (s.ok && max_history > 0.0) {
         let m = info & 0xffu;
-        h = reuse_history(lp, rel, s.n, dist, blade_slack, s.foliage, m == 13u || m == 22u || m == 24u || m == 25u || m == 30u);
+        h = reuse_history(lp, rel, s.n, dist, blade_slack, s.foliage, m == 13u || m == 22u || m == 24u || m == 25u || m == 30u, body_of(info));
     }
 
     // Settled pixels take turns. Where the light has been steady for a while
