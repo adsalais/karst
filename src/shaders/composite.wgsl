@@ -74,15 +74,25 @@ fn geo_pos(px: vec2<u32>) -> vec4<f32> {
 var<private> lamp_seen: f32;
 // And how much of the rain and snow gets there (traced: J_OPEN in light_pass.wgsl).
 var<private> open_seen: f32;
+// The same smoothed, where it was (see `open_prefilter` in denoise.wgsl): for
+// where the snow lies.
+var<private> open_soft: f32;
+
+fn soft_of(j: u32) -> f32 {
+    let o = hist_cur[j * HS + 5u];
+    return select(o.x, o.z, o.w > 0.5);
+}
 
 fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32) -> vec4<f32> {
     let n_px = params.width * params.height;
     let s = light_scale();
     lamp_seen = 0.0;
     open_seen = 1.0;
+    open_soft = 1.0;
     if (s == 1u) {
         lamp_seen = hist_cur[(px.y * params.width + px.x) * HS + 4u].w;
         open_seen = hist_cur[(px.y * params.width + px.x) * HS + 5u].x;
+        open_soft = soft_of(px.y * params.width + px.x);
         return work[n_px + px.y * params.width + px.x];
     }
     let ld = light_dims();
@@ -98,6 +108,8 @@ fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32)
     var lamp_any = 0.0;
     var open_sum = 0.0;
     var open_any = 0.0;
+    var soft_sum = 0.0;
+    var soft_any = 0.0;
     for (var k = 0u; k < 4u; k++) {
         let o = vec2<u32>(k & 1u, k >> 1u);
         let q = vec2<u32>(clamp(vec2<i32>(b) + vec2<i32>(o), vec2<i32>(0), vec2<i32>(ld) - 1));
@@ -110,7 +122,9 @@ fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32)
         let v = work[n_px + j];
         let lv = hist_cur[j * HS + 4u].w;
         let ov = hist_cur[j * HS + 5u].x;
+        let sv = soft_of(j);
         open_any += ov * bw;
+        soft_any += sv * bw;
         any += v * bw;
         lamp_any += lv * bw;
         wa += bw;
@@ -118,16 +132,19 @@ fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32)
         sum += v * w;
         lamp_sum += lv * w;
         open_sum += ov * w;
+        soft_sum += sv * w;
         ws += w;
     }
     if (ws > 1e-4) {
         lamp_seen = lamp_sum / ws;
         open_seen = open_sum / ws;
+        open_soft = soft_sum / ws;
         return sum / ws;
     }
     if (wa > 0.0) {
         lamp_seen = lamp_any / wa;
         open_seen = open_any / wa;
+        open_soft = soft_any / wa;
         return any / wa;
     }
     // None of the four saw a surface: this pixel is a leaf or a twig against
@@ -143,12 +160,14 @@ fn light_for(px: vec2<u32>, pos: vec3<f32>, n: vec3<f32>, dist: f32, slack: f32)
             any += work[n_px + j] * w;
             lamp_any += hist_cur[j * HS + 4u].w * w;
             open_any += hist_cur[j * HS + 5u].x * w;
+            soft_any += soft_of(j) * w;
             wa += w;
         }
     }
     if (wa > 0.0) {
         lamp_seen = lamp_any / wa;
         open_seen = open_any / wa;
+        open_soft = soft_any / wa;
         return any / wa;
     }
     // Still nothing: lit as open ground under the sky would be.
@@ -559,7 +578,25 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 } else {
                     need += (1.0 - n.y) * 14.0 + f32((info >> 14u) & 3u) * 0.7;
                 }
-                snowy = smoothstep(need, need + 0.8, lying) * faces_up;
+                // Lying = depth outside x `cover` (what the ray up says gets
+                // here), so the test is `cover` against need / depth. Where much
+                // snow lies that is a narrow range of `cover`: with 30 cm, from
+                // no snow to all of it between 0.09 and 0.23. And `cover` is
+                // noisy, each ray all or nothing, so it wobbles by some
+                // hundredths from pixel to pixel and frame to frame: under a
+                // tree whether the snow lay was decided pixel by pixel, grain
+                // standing still, a smear moving, a flicker always (`rained`
+                // held at one value, there was none). So under cover the
+                // thresholds are spread over 0.25 of `cover` at least, round
+                // the same middle, and the edge over 0.07: the patches are the
+                // same (`need`), and as much lies, but the wobble moves an
+                // edge a little instead of deciding it.
+                let depth = max(snow_depth(above), 0.01);
+                // (`open_soft`: `rained` smoothed, see `open_prefilter`.)
+                let cover = open_soft * smoothstep(0.1, 0.5, open_soft);
+                let mid = 2.4 / depth;
+                let t = max(mid + (need / depth - mid) * max(1.0, 0.25 * depth / 4.0), 0.015);
+                snowy = select(smoothstep(t, t + max(0.8 / depth, 0.07), cover), smoothstep(need, need + 0.8, lying), foliage) * faces_up;
                 if (mat == 10u) {
                     // A blade stands out of thin snow (deep snow buries it: see mesh.wgsl).
                     snowy *= 1.0 - 0.8 * clamp(gw - 2.0, 0.0, 1.0) * (1.0 - smoothstep(4.0, 12.0, lying));
