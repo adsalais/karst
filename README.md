@@ -3,8 +3,8 @@
 A destructible voxel world with a hybrid renderer, in Rust on
 [wgpu](https://wgpu.rs) (Vulkan, Metal, DirectX 12).
 
-- **Voxels, 4 cm near the camera**, in nested rings four times coarser
-  each, out to about 10 km. Each chunk is kept on the GPU twice: as a
+- **Voxels, 1 cm near the camera**, 4 cm out to some 40 m, and in nested
+  rings four times coarser each beyond, out to about 10 km. Each chunk is kept on the GPU twice: as a
   sparse 64-tree for rays and as a smooth surface-nets mesh for drawing.
 - **Rasterized, then ray traced.** The meshes fill a G-buffer; sun, lamp,
   bounce and mirror rays are then traced through the voxel trees in

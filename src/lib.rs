@@ -22,8 +22,8 @@
 //!   --ring 16|32|64     ring width in chunks (detail distance vs memory), default 32
 //!   --fine-ring 16|32|64  width of the finest ring alone, at most --ring. Default: 16 with
 //!                       --base 0 (1 cm cells, under a pixel from 5 m), otherwise as --ring
-//!   --rings N           number of rings (view distance), default 5
-//!   --base 0|1|2        finest cell size: 1, 4 or 16 cm. Default 1 (4 cm)
+//!   --rings N           number of rings (view distance). Default: out to the 10 m cells, 6 from 1 cm
+//!   --base 0|1|2        finest cell size: 1, 4 or 16 cm. Default 0 (1 cm)
 //!   --voxels            the previous demo: 1 cm voxels, ray traced only, no mesh
 //!   --cam x,y,z,yaw,pitch   start position in metres (y = height above ground)
 //!   --sun azimuth,elevation
@@ -1408,10 +1408,12 @@ pub fn run(scene: Scene) {
     settings.weather.hold();
     // (Before the water starts: in a frost it stands still from the first.)
     flow::freeze(settings.weather.ice);
-    // Hybrid: 4 cm cells, smoothed. --voxels: the earlier 1 cm ray traced demo.
-    settings.base = arg(&args, "--base").unwrap_or(if settings.mesh { 1 } else { 0 });
+    // 1 cm cells near the camera, then 4 cm and coarser, smoothed (--voxels:
+    // the earlier ray traced demo, 1 cm as well). The rings go out to cells
+    // of 10.24 m whatever the finest is, so the view reaches as far.
+    settings.base = arg(&args, "--base").unwrap_or(0);
     terrain::set_voxel_grass(!settings.mesh);
-    settings.rings = arg(&args, "--rings").unwrap_or(if settings.mesh { 5 } else { 6 });
+    settings.rings = arg(&args, "--rings").unwrap_or(6usize.saturating_sub(settings.base as usize).max(1));
     settings.ring_chunks = arg(&args, "--ring").unwrap_or(32);
     // A 1 cm finest ring as wide as the others (±10 m) holds some 5 000
     // chunks and 21 M triangles, for cells that are under a pixel from 5 m
@@ -1630,26 +1632,26 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
         let steps = (metres / speed * 60.0).ceil() as usize;
         let reach = st.fade_radius(0);
         let (mut late, mut nearest, mut backlog) = (0usize, f32::MAX, 0usize);
-        for _ in 0..steps {
-            let t = Instant::now();
         // With 1 cm cells, the 4 cm ring too: it is what stands in for the
         // finest one when that is late, and is in view out to some 30 m.
         let ring4 = (1..st.num_rings).find(|&k| st.cell(k) == 4);
         let reach4 = ring4.map_or(0.0, |k| st.fade_radius(k));
         let (mut late4, mut nearest4) = (0usize, f32::MAX);
+        for _ in 0..steps {
+            let t = Instant::now();
             cam.pos += dir * (speed * 100.0 / 60.0);
             st.set_camera(cam.pos);
             st.pump(&mut r, Duration::from_millis(4));
             let d = st.nearest_unready(0);
             late += (d < reach) as usize;
             nearest = nearest.min(d);
-            backlog = backlog.max(st.outstanding);
-            std::thread::sleep(frame.saturating_sub(t.elapsed()));
             if let Some(k) = ring4 {
                 let d = st.nearest_unready(k);
                 late4 += (d < reach4) as usize;
                 nearest4 = nearest4.min(d);
             }
+            backlog = backlog.max(st.outstanding);
+            std::thread::sleep(frame.saturating_sub(t.elapsed()));
         }
         println!(
             "ran {metres} m at {speed} m/s: fine chunks missing within their reach ({:.0} m) for {:.0} % of the way, nearest at {:.1} m; up to {backlog} columns waiting",
@@ -1657,8 +1659,6 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
             100.0 * late as f64 / steps as f64,
             nearest.min(reach) / 100.0
         );
-        wait_loaded(&mut st, &mut r);
-        // `--back`: then turn round and go back the same way.
         if ring4.is_some() {
             println!(
                 "  the 4 cm ring: missing within its reach ({:.0} m) for {:.0} % of the way, nearest at {:.1} m",
@@ -1667,6 +1667,8 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
                 nearest4.min(reach4) / 100.0
             );
         }
+        wait_loaded(&mut st, &mut r);
+        // `--back`: then turn round and go back the same way.
         if args.iter().any(|a| a == "--back") {
             let (before, t) = (st.taken_back_count, Instant::now());
             let (mut late, mut backlog) = (0usize, 0usize);

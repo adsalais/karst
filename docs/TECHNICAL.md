@@ -26,8 +26,9 @@ otherwise.
 
 ## Overview
 
-The world is a signed "how solid" field sampled on voxel grids: 4 cm cells
-near the camera, four times coarser in each ring further out. Every chunk
+The world is a signed "how solid" field sampled on voxel grids: 1 cm cells
+within some 5 m of the camera, then 4 cm out to some 40 m, and four times
+coarser in each ring further out. Every chunk
 of it is kept in two forms on the GPU:
 
 - a **sparse 64-tree** of the voxels, which rays are traced through;
@@ -666,8 +667,9 @@ anti-aliasing (off: FXAA); `F12` automatic exposure.
 
 | option | meaning |
 |---|---|
-| `--base 0\|1\|2` | finest cell 1, 4 or 16 cm (default 4 cm) |
+| `--base 0\|1\|2` | finest cell 1, 4 or 16 cm (default 1 cm) |
 | `--ring 16\|32\|64`, `--rings N` | ring width in chunks, number of rings |
+| `--fine-ring 16\|32\|64` | width of the finest ring alone (default 16 with 1 cm cells) |
 | `--cam " x,y,z,yaw,pitch"` | start in metres, `y` above the ground there, angles in radians |
 | `--tod H`, `--month M`, `--sun az,el` | hour, time of year, or the sun by hand |
 | `--weather W`, `--temp C` | hold the weather (0 to 1) and the lake's temperature |

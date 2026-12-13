@@ -30,7 +30,7 @@ fn check(name: &str, args: &[&str]) {
     std::fs::create_dir_all(&out_dir).unwrap();
     let out = out_dir.join(format!("{name}.png"));
     let status = Command::new(env!("CARGO_BIN_EXE_voxel_terrain"))
-        .args(["--screenshot", out.to_str().unwrap(), "--width", "480", "--height", "270", "--spp", "4", "--ring", "16", "--rings", "4"])
+        .args(["--screenshot", out.to_str().unwrap(), "--width", "480", "--height", "270", "--spp", "4", "--base", "1", "--ring", "16", "--rings", "4"])
         .args(args)
         .status()
         .expect("run the renderer");
