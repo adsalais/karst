@@ -1632,6 +1632,11 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
         let (mut late, mut nearest, mut backlog) = (0usize, f32::MAX, 0usize);
         for _ in 0..steps {
             let t = Instant::now();
+        // With 1 cm cells, the 4 cm ring too: it is what stands in for the
+        // finest one when that is late, and is in view out to some 30 m.
+        let ring4 = (1..st.num_rings).find(|&k| st.cell(k) == 4);
+        let reach4 = ring4.map_or(0.0, |k| st.fade_radius(k));
+        let (mut late4, mut nearest4) = (0usize, f32::MAX);
             cam.pos += dir * (speed * 100.0 / 60.0);
             st.set_camera(cam.pos);
             st.pump(&mut r, Duration::from_millis(4));
@@ -1640,6 +1645,11 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
             nearest = nearest.min(d);
             backlog = backlog.max(st.outstanding);
             std::thread::sleep(frame.saturating_sub(t.elapsed()));
+            if let Some(k) = ring4 {
+                let d = st.nearest_unready(k);
+                late4 += (d < reach4) as usize;
+                nearest4 = nearest4.min(d);
+            }
         }
         println!(
             "ran {metres} m at {speed} m/s: fine chunks missing within their reach ({:.0} m) for {:.0} % of the way, nearest at {:.1} m; up to {backlog} columns waiting",
@@ -1649,6 +1659,14 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
         );
         wait_loaded(&mut st, &mut r);
         // `--back`: then turn round and go back the same way.
+        if ring4.is_some() {
+            println!(
+                "  the 4 cm ring: missing within its reach ({:.0} m) for {:.0} % of the way, nearest at {:.1} m",
+                reach4 / 100.0,
+                100.0 * late4 as f64 / steps as f64,
+                nearest4.min(reach4) / 100.0
+            );
+        }
         if args.iter().any(|a| a == "--back") {
             let (before, t) = (st.taken_back_count, Instant::now());
             let (mut late, mut backlog) = (0usize, 0usize);
