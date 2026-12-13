@@ -512,7 +512,10 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // nor its sheen where it hides most.
                     ns = normalize(mix(ns, n, hidden * 0.85));
                     if (hidden > 0.5) {
-                        dmat = 20u;
+                        // On stone, no fine grain at all: the litter's crumbs and
+                        // pits (20) made the leaves on a boulder look like soil,
+                        // grainy and dark. (41 has no recipe: no relief, no tone.)
+                        dmat = select(20u, 41u, mat == 3u || mat == 4u || mat == 12u);
                     }
                 }
             }
