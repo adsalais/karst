@@ -90,6 +90,9 @@ Decided against, for the picture:
 - The rain-cover map (`shelter.rs`) at 16 cm rather than 4 cm: 0.09 s to
   build instead of 0.37 s, but it misses the thin shell of the house roof
   and some 50 columns get the floor below as their cover: rain in the room.
+- A falling tree meshed at 16 cm at the finest (`MOVING_FINEST` in
+  `fall.rs`) rather than 4 cm: 0.05 s instead of 0.34 s for the oak, but
+  its crown falls as green blobs near the camera.
 - Chunks of the coarser rings kept in the GPU cache when they leave their
   window: they are cheap to make again; only the finest ring is kept.
 

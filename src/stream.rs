@@ -1364,7 +1364,9 @@ impl Streamer {
     /// handing over to the finer ring and the coarser by its distance pixel by pixel
     /// (`fs` in mesh.wgsl): where it is now, wherever its pose has taken it.
     #[allow(clippy::too_many_arguments)]
-    pub fn add_loose(&mut self, gpu: &mut Renderer, c: IVec3, ring: usize, body: u32, verts: &[chunk::Vert], idx: &[u16], one_sided: u32) -> Option<usize> {
+    /// `fade_in`: a finer ring has its own mesh of the same thing near the
+    /// camera, and this one gives way to it there, as the world's chunks do.
+    pub fn add_loose(&mut self, gpu: &mut Renderer, c: IVec3, ring: usize, fade_in: bool, body: u32, verts: &[chunk::Vert], idx: &[u16], one_sided: u32) -> Option<usize> {
         let k = self.loose.iter().position(Option::is_none).or_else(|| {
             (self.loose.len() < crate::gpu::LOOSE_INSTANCES).then(|| {
                 self.loose.push(None);
@@ -1378,7 +1380,7 @@ impl Streamer {
         };
         gpu.write_verts(va.0, verts);
         gpu.write_idx(ia.0, idx);
-        gpu.write_instance(self.slots.len() + k, [c.x, c.y, c.z, ring as i32 | ((ring > 0) as i32) << 8 | (body as i32) << 16]);
+        gpu.write_instance(self.slots.len() + k, [c.x, c.y, c.z, ring as i32 | (fade_in as i32) << 8 | (body as i32) << 16]);
         self.loose[k] = Some(Loose { verts: va, idx: ia, idx_count: idx.len() as u32, one_sided });
         self.redraw = true;
         Some(k)

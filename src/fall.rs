@@ -97,6 +97,20 @@ struct Group {
     owed: f32,
 }
 
+/// The finest level a piece that comes away is meshed at, while it falls:
+/// 1, cells of 4 cm. The rings finer than that get no mesh of their own, and
+/// the piece's 4 cm one is drawn up to the camera (`first_ring`). Meshed at
+/// 1 cm as well, an oak of 140 cm took 5.67 s on other threads before it
+/// began to fall, in 5930 chunk meshes and 2.68 M triangles, against 0.34 s
+/// (296, 0.45 M) at 4 cm. A moving piece does not need the finer one; once
+/// it lies, the world's chunks have it at every level again.
+const MOVING_FINEST: u32 = 1;
+
+/// The first ring a falling piece has a mesh for (see `MOVING_FINEST`).
+fn first_ring(base: u32, rings: usize) -> usize {
+    (MOVING_FINEST.saturating_sub(base) as usize).min(rings - 1)
+}
+
 #[derive(Default)]
 pub struct Falls {
     groups: Vec<Group>,
@@ -246,10 +260,12 @@ impl Falls {
                     // coarse on its way down as when it lies, and coming to rest does
                     // not change it. (Made only at the finest, it was drawn finer
                     // than everything round it while it fell, and changed at rest.)
+                    // (Not finer than `MOVING_FINEST`, though: see there.)
                     let t0 = std::time::Instant::now();
+                    let first = first_ring(level, rings);
                     let all: Vec<Vec<(usize, Meshes)>> = work
                         .iter()
-                        .map(|&k| (0..rings).map(|ring| (ring, mesh_piece(level + ring as u32, rec.piece_shapes(k, t::cell_size(level + ring as u32)), ops.clone()))).collect())
+                        .map(|&k| (first..rings).map(|ring| (ring, mesh_piece(level + ring as u32, rec.piece_shapes(k, t::cell_size(level + ring as u32)), ops.clone()))).collect())
                         .collect();
                     let _ = tx.send((all, t0.elapsed().as_secs_f64()));
                 })
@@ -274,7 +290,7 @@ impl Falls {
                 for (b, meshes) in g.bodies.iter_mut().zip(all) {
                     for (ring, meshes) in &meshes {
                         for (cc, verts, idx, one_sided) in meshes {
-                            b.meshes.extend(st.add_loose(gpu, *cc, *ring, b.slot as u32, verts, idx, *one_sided));
+                            b.meshes.extend(st.add_loose(gpu, *cc, *ring, *ring > first_ring(st.base, st.num_rings), b.slot as u32, verts, idx, *one_sided));
                         }
                     }
                     felled::set(g.tree.id, b.piece, State::Moving, Pose::GROWN);
