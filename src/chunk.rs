@@ -1574,7 +1574,16 @@ fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
     let sf = t::cell_size(l) as f32;
     let o = cc * CHUNK - IVec3::ONE;
     let mut cover = vec![0f32; PAD * PAD];
+    // And whose crown covers it most: 1 oak, 2 birch, 3 camphor (its fallen
+    // leaves are mostly of that tree).
+    let mut whose = vec![0u16; PAD * PAD];
     for m in masses {
+        let code = match m.mat {
+            t::SHADE => 1u16,
+            t::BIRCH_SHADE => 2,
+            t::CAMPHOR_SHADE => 3,
+            _ => 0,
+        };
         // Leaves drift: they lie somewhat beyond the crown's edge too.
         let (c, h) = t::leaf_drift(m);
         let x0 = (((c.x - h.x) / sf).floor() as i32 - o.x).max(0);
@@ -1585,8 +1594,11 @@ fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
             for x in x0..=x1 {
                 let d = Vec2::new((((x + o.x) as f32 + 0.5) * sf - c.x) / h.x, (((z + o.z) as f32 + 0.5) * sf - c.z) / h.z);
                 let w = ((1.0 - d.length_squared()) * 1.8).clamp(0.0, 1.0);
-                let at = &mut cover[x as usize + z as usize * PAD];
-                *at = at.max(w);
+                let i = x as usize + z as usize * PAD;
+                if w > cover[i] {
+                    cover[i] = w;
+                    whose[i] = code;
+                }
             }
         }
     }
@@ -1597,7 +1609,9 @@ fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
         if ground && v.mat >> 14 == 0 {
             // (A vertex's place: 1/256 cells, 4 cells added; the padded chunk starts one cell before.)
             let at = |q: u16| ((q as f32 / 256.0 - 3.0).round().max(0.0) as usize).min(PAD - 1);
-            v.mat |= ((cover[at(v.pos[0]) + at(v.pos[2]) * PAD] * 3.0).round() as u16) << 14;
+            let i = at(v.pos[0]) + at(v.pos[2]) * PAD;
+            // (Bits 11 and 13 are a card's or a mass of leaves', never the ground's.)
+            v.mat |= ((cover[i] * 3.0).round() as u16) << 14 | (whose[i] & 1) << 11 | (whose[i] >> 1) << 13;
         }
     }
 }

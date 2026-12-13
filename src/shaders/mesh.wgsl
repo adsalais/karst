@@ -214,15 +214,28 @@ fn sprig(uv: vec2<f32>, needles: bool) -> bool {
 
 // Is `d` (measured from a leaf's stalk) on a lobed leaf `len` long that
 // points along `dir`? Narrow at the stalk, widest past the middle.
-fn leaf(d: vec2<f32>, dir: vec2<f32>, len: f32) -> bool {
+// The leaf a card's pixel is on, once one of the functions below has found
+// it: where in it (as `leaf_relief` in common.wgsl wants it; x below -1:
+// on no leaf, but a twig or a stalk), and which way it points on the card.
+var<private> hit_q: vec2<f32>;
+var<private> hit_dir: vec2<f32>;
+
+// Is `d` on a leaf of kind `kind` (`leaf_half` in common.wgsl: the outline
+// is shared with the fallen leaves) `len` long, pointing along `dir`? If so,
+// where on it (`hit_q`).
+fn on_leaf(kind: u32, d: vec2<f32>, dir: vec2<f32>, len: f32) -> bool {
     let along = dot(d, dir) / len;                    // 0 at the stalk, 1 at the tip
-    let side = abs(d.x * dir.y - d.y * dir.x);
-    if (along <= 0.04 || along >= 1.0) {
-        return false;
+    let side = d.x * dir.y - d.y * dir.x;
+    if (abs(side) < len * leaf_half(kind, along)) {
+        hit_q = vec2<f32>(along * 2.0 - 1.0, side / (len * 0.5));
+        hit_dir = dir;
+        return true;
     }
-    let body = pow(along, 0.7) * sqrt(1.0 - along);
-    let lobes = 0.78 + 0.22 * cos(along * 25.0);
-    return side < 0.40 * len * body * lobes;
+    return false;
+}
+
+fn leaf(d: vec2<f32>, dir: vec2<f32>, len: f32) -> bool {
+    return on_leaf(0u, d, dir, len);
 }
 
 // A card that lies along a real twig (the twig runs up its middle): leaves
@@ -246,12 +259,7 @@ fn shoot(uv: vec2<f32>) -> bool {
 
 // A camphor shoot: glossy leaves, smooth-edged, oval with a drawn-out point.
 fn camphor_leaf(d: vec2<f32>, dir: vec2<f32>, len: f32) -> bool {
-    let along = dot(d, dir) / len;
-    let side = abs(d.x * dir.y - d.y * dir.x);
-    if (along <= 0.02 || along >= 1.0) {
-        return false;
-    }
-    return side < 0.50 * len * pow(along, 0.6) * pow(1.0 - along, 0.85);
+    return on_leaf(2u, d, dir, len);
 }
 
 fn camphor_shoot(uv: vec2<f32>) -> bool {
@@ -337,9 +345,7 @@ fn birch_leaf(d: vec2<f32>, dir: vec2<f32>, len: f32) -> bool {
     if (along <= 0.0 || along >= 1.0) {
         return side < 0.006 && along > -0.35 && along <= 0.0;   // its stalk
     }
-    let body = min(along * 5.0, 1.0) * pow(1.0 - along, 0.75);
-    let teeth = 0.90 + 0.10 * cos(along * 60.0);
-    return side < 0.44 * len * body * teeth;
+    return on_leaf(1u, d, dir, len);
 }
 
 fn birch_shoot(uv: vec2<f32>) -> bool {
@@ -367,6 +373,15 @@ struct FOut {
 fn fs(v: VOut) -> FOut {
     // Screen-space derivatives must be taken before any discard.
     let face = cross(dpdx(v.rel), dpdy(v.rel));
+    // And for a leaf card, which way across it (u) and along it (v) lie in
+    // the world, for the relief of its leaves.
+    let duv_x = dpdx(v.uv);
+    let duv_y = dpdy(v.uv);
+    let dp_x = dpdx(v.rel);
+    let dp_y = dpdy(v.rel);
+    let det = duv_x.x * duv_y.y - duv_x.y * duv_y.x;
+    let card_u = (dp_x * duv_y.y - dp_y * duv_x.y) * sign(det);
+    let card_v = (dp_y * duv_x.x - dp_x * duv_y.x) * sign(det);
     // Hand-over between detail levels. Around the hand-over distance both the
     // finer and the coarser mesh are drawn, and each pixel picks one of them
     // by a fixed fine-grained pattern whose mix shifts with distance. The eye
@@ -426,6 +441,7 @@ fn fs(v: VOut) -> FOut {
         // Which tree's leaves: bits 14 and 15 (see `chunk::shade_kind`).
         let kind = (v.info >> 14u) & 3u;
         var drawn = false;
+        hit_q = vec2<f32>(-2.0, 0.0);
         if (!on_twig) {
             drawn = sprig(v.uv, mat == 15u);
         } else if (mat == 15u) {
@@ -444,6 +460,16 @@ fn fs(v: VOut) -> FOut {
         }
         if (!drawn) {
             discard;
+        }
+        // Its relief, as the fallen leaves have it (`leaf_relief` in
+        // common.wgsl): the midrib and veins standing proud, the sides
+        // curling up. It fades out before the veins are a pixel wide.
+        let fine = 1.0 - smoothstep(0.3, 1.2, px_cm);
+        if (mat == 14u && hit_q.x > -1.5 && fine > 0.0) {
+            let lr = leaf_relief(select(kind, 0u, !on_twig), hit_q, 0.5);
+            let t = hit_dir * lr.tilt.x + vec2<f32>(hit_dir.y, -hit_dir.x) * lr.tilt.y;   // on the card: (u, v)
+            let w = normalize(card_u + 1e-6) * t.x + normalize(card_v + 1e-6) * t.y;
+            n = normalize(n + w * fine);
         }
         // (The normal is kept as it is, even seen from behind: a leaf is
         // thin, and glows from below with the light that falls on it.)

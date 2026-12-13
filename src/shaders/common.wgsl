@@ -296,3 +296,66 @@ fn water_far(rel: vec3<f32>) -> f32 {
 fn water_mix(px: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(floor(px), vec2<f32>(0.06711056, 0.00583715))));
 }
+
+// A broadleaf's leaf, as the trees draw it (mesh.wgsl) and as it lies once
+// fallen (`leaf_carpet` in materials.wgsl): half its width at `a`, from 0 at
+// the stalk to 1 at the tip, in leaf lengths. `kind`: 0 oak, 1 birch, 2
+// camphor (as in `chunk::shade_kind`).
+fn leaf_half(kind: u32, a: f32) -> f32 {
+    if (a >= 1.0) {
+        return 0.0;
+    }
+    if (kind == 1u) {
+        // Birch: a rounded triangle with a drawn-out point and a toothed edge.
+        if (a <= 0.0) {
+            return 0.0;
+        }
+        return 0.44 * min(a * 5.0, 1.0) * pow(1.0 - a, 0.75) * (0.90 + 0.10 * cos(a * 60.0));
+    }
+    if (kind == 2u) {
+        // Camphor: smooth-edged, oval with a drawn-out point.
+        if (a <= 0.02) {
+            return 0.0;
+        }
+        return 0.50 * pow(a, 0.6) * pow(1.0 - a, 0.85);
+    }
+    // Oak: narrow at the stalk, widest past the middle, lobed.
+    if (a <= 0.04) {
+        return 0.0;
+    }
+    return 0.40 * pow(a, 0.7) * sqrt(1.0 - a) * (0.78 + 0.22 * cos(a * 25.0));
+}
+
+// The relief of a broadleaf's leaf, shared by the trees' (mesh.wgsl) and the
+// fallen ones (`leaf_carpet` in materials.wgsl). `q`: the point in the leaf,
+// `q.x` from -1 at the stalk to 1 at the tip, `q.y` across, in half-lengths
+// (signed). `cup`: how much its sides curl up. Gives the midrib and veins
+// (0 to 1, for their colour), where across it is (`s`, 0 on the midrib, 1
+// at the edge), and how its normal leans, in its own frame (x along, y
+// across): the sides rising from the midrib, and the midrib and the veins
+// standing a little proud of the leaf, so that the light catches one flank
+// of each and not the other. Veins: as many pairs as the tree's leaf has
+// (oak 6, birch 8, camphor 5), slanting toward the tip, fading before the edge.
+struct LeafRelief {
+    tilt: vec2<f32>,
+    rib: f32,
+    vein: f32,
+    s: f32,
+}
+
+fn leaf_relief(kind: u32, q: vec2<f32>, cup: f32) -> LeafRelief {
+    var o: LeafRelief;
+    let a = q.x * 0.5 + 0.5;
+    let half = 2.0 * leaf_half(kind, a);
+    o.s = clamp(abs(q.y) / max(half, 1e-3), 0.0, 1.0);
+    o.rib = 1.0 - smoothstep(0.012, 0.03, abs(q.y) / mix(1.0, 0.3, a));
+    let pairs = select(select(6.0, 8.0, kind == 1u), 5.0, kind == 2u);
+    let vpos = (a - 0.55 * o.s * half) * pairs;
+    o.vein = smoothstep(0.84, 0.94, abs(fract(vpos) - 0.5) * 2.0) * (1.0 - smoothstep(0.5, 0.95, o.s)) * step(0.06, a);
+    var tl = vec2<f32>(0.0, -q.y * cup);                              // a side rises: its normal leans in
+    tl.y += sign(q.y) * o.rib * (1.0 - o.rib) * 4.0 * 0.45;
+    let vdir = normalize(vec2<f32>(1.0, -1.1 * sign(q.y) * half));    // across a vein, toward the next one
+    tl += vdir * select(-1.0, 1.0, fract(vpos) < 0.5) * o.vein * (1.0 - o.vein) * 4.0 * 0.30;
+    o.tilt = tl;
+    return o;
+}

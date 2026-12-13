@@ -507,7 +507,9 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var carpet = between;
                 var on_leaf = 0.0;
                 if (near > 0.0) {
-                    let leaf = leaf_carpet(wcm.xz, fract(wlocal.xz), density, old * mix(0.6, 1.0, heap));
+                    // (Whose leaves: bits 11 and 13, see `mark_canopy` in chunk.rs.)
+                    let whose = ((info >> 11u) & 1u) | (((info >> 13u) & 1u) << 1u);
+                    let leaf = leaf_carpet(wcm.xz, fract(wlocal.xz), density, old * mix(0.6, 1.0, heap), whose);
                     on_leaf = leaf.w;
                     carpet = mix(carpet, select(between * leaf.rgb, leaf.rgb, leaf.w > 0.5), near);
                 }
@@ -526,6 +528,8 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // drowned the leaves.)
                     leaf_smooth = on_leaf * 0.9 * near;
                     ns = normalize(mix(ns, n, leaf_smooth));
+                    // A leaf has its own lean and curl (see `leaf_tilt`).
+                    ns = normalize(ns + vec3<f32>(leaf_tilt.x, 0.0, leaf_tilt.y) * on_leaf * near);
                 }
             }
         }
