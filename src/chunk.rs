@@ -994,7 +994,7 @@ pub fn blades(g: &GrassGround, level: u8) -> (Vec<Vert>, Vec<u16>) {
 
 /// Step 5: sprigs of leaves, at the finest levels only: cards scattered
 /// over the surfaces of crowns.
-fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_tris: usize) {
+fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_tris: usize, rests: Option<&Rests>) {
     let Net { verts, positions, normals, .. } = net;
     let s = t::cell_size(l);
     if s <= 4 {
@@ -1023,7 +1023,13 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
             let (na, nb, nc) = (normals[t[0] as usize], normals[t[1] as usize], normals[t[2] as usize]);
             let area_cm2 = (pb - pa).cross(pc - pa).length() * 0.5 * sf * sf;
             let mid = (pa + pb + pc) / 3.0 + world;
-            let seed = t::hash3((mid.x * 16.0) as i32, (mid.y * 16.0) as i32, (mid.z * 16.0) as i32, 0x6A55);
+            // On a piece at rest, the sprigs are chosen and turned where it grew, and
+            // brought by its pose to where it lies, as they were while it fell (`Rests`).
+            let rest = rests.and_then(|r| r.at(mid * sf));
+            let chosen_at = rest.map_or(mid, |r| r.pose.back(mid * sf) / sf);
+            let to_grown = |v: Vec3| rest.map_or(v, |r| r.pose.rot.inverse() * v);
+            let to_lying = |v: Vec3| rest.map_or(v, |r| r.pose.rot * v);
+            let seed = t::hash3((chosen_at.x * 16.0) as i32, (chosen_at.y * 16.0) as i32, (chosen_at.z * 16.0) as i32, 0x6A55);
             let want = area_cm2 / per_leaf;
             let count = want as u32 + ((seed & 1023) as f32 / 1023.0 < want.fract()) as u32;
             for i in 0..count {
@@ -1038,9 +1044,11 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
                 }
                 let p = pa + (pb - pa) * u + (pc - pa) * v;
                 let n = (na + (nb - na) * u + (nc - na) * v).normalize_or(Vec3::Y);
+                // (Its directions, where the piece grew; `n` stays the surface's.)
+                let ng = to_grown(n);
                 let a = rf(16) * t::TURN;
-                let side = n.cross(Vec3::new(a.cos(), 0.3, a.sin())).normalize_or(Vec3::X);
-                let fwd = n.cross(side);
+                let side = ng.cross(Vec3::new(a.cos(), 0.3, a.sin())).normalize_or(Vec3::X);
+                let fwd = ng.cross(side);
                 let base = verts.len() as u32;
                 // A sprig: a square card that the shader cuts into a twig
                 // with leaves along it (see `sprig` in mesh.wgsl). It
@@ -1050,8 +1058,9 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
                 let size = if m == t::NEEDLES as u16 { 15.0 } else { 22.0 } * (0.8 + 0.4 * rf(12)) / sf;
                 // It lies along the surface, lifting a little, so its
                 // leaves face outward like the leaves of a real spray.
-                let stem = (n * (rf(20) * 0.9 - 0.2) + side * 0.90 - Vec3::Y * 0.12).normalize_or(side);
-                let across = stem.cross(n + fwd * (rf(4) - 0.5) * 1.4).normalize_or(fwd);
+                let stem = (ng * (rf(20) * 0.9 - 0.2) + side * 0.90 - Vec3::Y * 0.12).normalize_or(side);
+                let across = stem.cross(ng + fwd * (rf(4) - 0.5) * 1.4).normalize_or(fwd);
+                let (stem, across) = (to_lying(stem), to_lying(across));
                 let root = p - n * (2.0 / sf) - stem * size * 0.15;
                 for corner in 0..4u16 {
                     let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
@@ -1089,7 +1098,7 @@ fn shade_kind(mat: u8) -> Option<(u8, u16, f32, [f32; 3], f32)> {
 /// twig, with the twig up its middle, and the shader draws leaves leaving
 /// the twig on either side, angled toward its tip (see `shoot` in
 /// mesh.wgsl): the leaves are attached where real ones are.
-fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec<[u32; 3]>) {
+fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], rests: Option<&Rests>, net: &mut Net, tris: &mut Vec<[u32; 3]>) {
     let s = t::cell_size(l);
     if s > 4 {
         return;
@@ -1101,6 +1110,12 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
     let size = (CHUNK * s) as f32;
     let verts = &mut net.verts;
     for (ti, twig) in my_ops.iter().enumerate().filter(|(_, p)| p.mat == t::TWIG || p.mat == t::BIRCH_TWIG) {
+        // A twig of a piece at rest has its leaves made where it grew, then brought by
+        // the piece's pose to where it lies: the leaves it had while it fell (`Rests`).
+        let rest = rests.and_then(|r| r.of_op(ti));
+        let twig = rest.map_or(twig, |r| &r.grew);
+        let place = |p: Vec3| rest.map_or(p, |r| r.pose.at(p));
+        let turn = |v: Vec3| rest.map_or(v, |r| r.pose.rot * v);
         let kind: u16 = if twig.mat == t::BIRCH_TWIG { 1 << 14 } else { 0 };
         let len = twig.h.length();
         let axis = twig.h / len.max(1.0);
@@ -1109,13 +1124,13 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
         for k in 0..n {
             // The last card overhangs the tip, for the leaves at the end.
             let foot = twig.c + axis * (len - CARD * 0.65) * (k as f32 + 0.5) / n as f32;
-            let local = foot - origin;
+            let local = place(foot) - origin;
             // Each card belongs to the chunk its foot is in.
             if local.min_element() < 0.0 || local.max_element() >= size || verts.len() > 64500 {
                 continue;
             }
             // Not where the twig was cut away.
-            if my_ops[ti + 1..].iter().any(|o| o.mat == t::AIR && o.dist(foot) < 0.0) {
+            if my_ops[ti + 1..].iter().any(|o| o.mat == t::AIR && o.dist(place(foot)) < 0.0) {
                 continue;
             }
             let h = t::hash3(foot.x as i32, foot.y as i32, foot.z as i32, 0x7A16);
@@ -1135,7 +1150,7 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
                 for corner in 0..4u16 {
                     let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
                     let p = foot + across * (u - 0.5) * len + axis * v * len;
-                    verts.push(pack_x((p - origin) / sf, normal, t::LEAVES, 1 << 9 | corner << 10 | 1 << 13 | kind, 0.0));
+                    verts.push(pack_x((place(p) - origin) / sf, turn(normal), t::LEAVES, 1 << 9 | corner << 10 | 1 << 13 | kind, 0.0));
                 }
                 tris.push([base, base + 1, base + 2]);
                 tris.push([base + 2, base + 1, base + 3]);
@@ -1157,6 +1172,11 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
     // through (see the shadow ray in light_pass.wgsl), so they are lit.
     for (bi, blob) in my_ops.iter().enumerate() {
         let Some((leaf, kind, hub_at, tiers, card_scale)) = shade_kind(blob.mat) else { continue };
+        // (A mass of a piece at rest: as for the twigs above.)
+        let rest = rests.and_then(|r| r.of_op(bi));
+        let blob = rest.map_or(blob, |r| &r.grew);
+        let place = |p: Vec3| rest.map_or(p, |r| r.pose.at(p));
+        let turn = |v: Vec3| rest.map_or(v, |r| r.pose.rot * v);
         let seed = t::hash3(blob.c.x as i32, blob.c.y as i32, blob.c.z as i32, 0xB10B);
         let hub = blob.c + Vec3::Y * blob.h.y * hub_at;
         let twigs = ((blob.h.x + blob.h.z) / 13.0) as u32; // about 23 for a mass 3 m across
@@ -1174,11 +1194,11 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
                 if blob.dist(foot) > 22.0 || verts.len() > 64500 {
                     break;
                 }
-                let local = foot - origin;
+                let local = place(foot) - origin;
                 if local.min_element() < 0.0 || local.max_element() >= size {
                     continue;
                 }
-                if my_ops[bi + 1..].iter().any(|o| o.mat == t::AIR && o.dist(foot) < 0.0) {
+                if my_ops[bi + 1..].iter().any(|o| o.mat == t::AIR && o.dist(place(foot)) < 0.0) {
                     continue;
                 }
                 let hk = t::hash3(h as i32, k as i32, 5, 0xB10D);
@@ -1190,7 +1210,7 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
                     for corner in 0..4u16 {
                         let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
                         let p = foot + across * (u - 0.5) * len + axis * v * len;
-                        verts.push(pack_x((p - origin) / sf, normal, leaf, 1 << 9 | corner << 10 | 1 << 13 | kind, 0.0));
+                        verts.push(pack_x((place(p) - origin) / sf, turn(normal), leaf, 1 << 9 | corner << 10 | 1 << 13 | kind, 0.0));
                     }
                     tris.push([base, base + 1, base + 2]);
                     tris.push([base + 2, base + 1, base + 3]);
@@ -1215,14 +1235,14 @@ fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], net: &mut Net, tris: &mut Vec
                         if blob.dist(at) > 22.0 {
                             break;
                         }
-                        let turn = (rk(20) - 0.5) * 1.6 + step as f32;
-                        let across2 = (flat * turn.cos() + shoot.cross(flat) * turn.sin()).normalize_or(flat);
+                        let twist = (rk(20) - 0.5) * 1.6 + step as f32;
+                        let across2 = (flat * twist.cos() + shoot.cross(flat) * twist.sin()).normalize_or(flat);
                         let base = verts.len() as u32;
                         let len = CARD * scale;
                         for corner in 0..4u16 {
                             let (u, v) = ((corner & 1) as f32, (corner >> 1) as f32);
                             let p = at + across2 * (u - 0.5) * len + shoot * v * len;
-                            verts.push(pack_x((p - origin) / sf, normal, leaf, 1 << 9 | corner << 10 | 1 << 13 | kind, 0.0));
+                            verts.push(pack_x((place(p) - origin) / sf, turn(normal), leaf, 1 << 9 | corner << 10 | 1 << 13 | kind, 0.0));
                         }
                         tris.push([base, base + 1, base + 2]);
                         tris.push([base + 2, base + 1, base + 3]);
@@ -1337,8 +1357,13 @@ fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
 
 pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> ChunkMesh {
     let my_ops = timed(3, || local_prims(l, cc, tile, ops));
-    let mut mesh = mesh_shapes(l, cc, tile, cols, &my_ops);
-    tag_rests(l, cc, &my_ops, &mut mesh);
+    let rests = Rests::new(l, cc, &my_ops);
+    let mut mesh = mesh_shapes(l, cc, tile, cols, &my_ops, rests.as_ref());
+    if let Some(rests) = &rests
+        && !mesh.verts.is_empty()
+    {
+        tag_rests(cc, rests, &mut mesh);
+    }
     mesh
 }
 
@@ -1346,54 +1371,76 @@ pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> 
 /// more are drawn with the world's textures.
 pub const RESTS_PER_CHUNK: usize = 8;
 
+/// The pieces of felled trees at rest in a chunk: which of its shapes are theirs,
+/// and which a point is part of (the one whose shape is nearest). A piece at rest
+/// is drawn as it was while it fell: its textures where it grew (`tag_rests`), and
+/// its leaves made where it grew and brought by its pose to where it lies
+/// (`twig_leaves`, `scatter`), so that they stay as they were when it stops.
+pub(crate) struct Rests<'a> {
+    ops: &'a [Prim],
+    of: Vec<Option<crate::felled::Rested>>,
+    bins: Bins,
+    o: IVec3,
+    sf: f32,
+}
+
+impl<'a> Rests<'a> {
+    fn new(l: u32, cc: IVec3, my_ops: &'a [Prim]) -> Option<Self> {
+        if !crate::felled::any() {
+            return None;
+        }
+        let s = t::cell_size(l);
+        let o = cc * CHUNK - IVec3::ONE;
+        let (lo, hi) = (((o - 2) * s).as_vec3(), ((o + IVec3::splat(PAD as i32 + 2)) * s).as_vec3());
+        let mut rests = Vec::new();
+        crate::felled::lying_rests(s, lo, hi, &mut rests);
+        if rests.is_empty() {
+            return None;
+        }
+        let of: Vec<_> = my_ops.iter().map(|p| rests.iter().find(|r| r.lies == *p).copied()).collect();
+        if of.iter().all(Option::is_none) {
+            return None;
+        }
+        Some(Rests { ops: my_ops, of, bins: Bins::new(l, o, my_ops), o, sf: s as f32 })
+    }
+
+    /// The piece at rest shape `i` of the chunk is of.
+    fn of_op(&self, i: usize) -> Option<&crate::felled::Rested> {
+        self.of[i].as_ref()
+    }
+
+    /// The piece at rest the point `p` (cm) is part of, if any.
+    fn at(&self, p: Vec3) -> Option<&crate::felled::Rested> {
+        let cell = ((p / self.sf).floor() - self.o.as_vec3()).clamp(Vec3::ZERO, Vec3::splat((PAD - 1) as f32)).as_uvec3();
+        let (_, i) = self
+            .bins
+            .at(cell.x as usize, cell.y as usize, cell.z as usize)
+            .iter()
+            .filter(|&&i| self.ops[i as usize].mat != t::AIR)
+            .map(|&i| (self.ops[i as usize].dist(p), i))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        self.of_op(i as usize)
+    }
+}
+
 /// Mark the vertices of the felled trees that lie in the chunk, so that their textures
 /// are drawn where they grew, as they were while they fell: lying, a trunk's furrows run
-/// along it and not up. Each tree vertex nearest to a shape of a piece at rest gets the
-/// place of that piece in the chunk's list (`ChunkMesh::rests`), from 1, in the spare
-/// number of its normal (which only the ground, grass and water use). See
-/// `felled::rest_number` and `vs` in mesh.wgsl.
-fn tag_rests(l: u32, cc: IVec3, my_ops: &[Prim], mesh: &mut ChunkMesh) {
-    if !crate::felled::any() || mesh.verts.is_empty() {
-        return;
-    }
-    let s = t::cell_size(l);
-    let o = cc * CHUNK - IVec3::ONE;
-    let (lo, hi) = (((o - 2) * s).as_vec3(), ((o + IVec3::splat(PAD as i32 + 2)) * s).as_vec3());
-    let mut rests = Vec::new();
-    crate::felled::lying_rests(s, lo, hi, &mut rests);
-    if rests.is_empty() {
-        return;
-    }
-    // Which of the chunk's shapes are of a piece at rest, and of which.
-    let of: Vec<u16> = my_ops.iter().map(|p| rests.iter().find(|r| r.0 == *p).map_or(0, |r| r.1)).collect();
-    if of.iter().all(|&n| n == 0) {
-        return;
-    }
-    let bins = Bins::new(l, o, my_ops);
-    let sf = s as f32;
+/// along it and not up. Each tree vertex of a piece at rest gets the place of that piece
+/// in the chunk's list (`ChunkMesh::rests`), from 1, in the spare number of its normal
+/// (which only the ground, grass and water use). See `felled::rest_number` and `vs` in
+/// mesh.wgsl.
+fn tag_rests(cc: IVec3, rests: &Rests, mesh: &mut ChunkMesh) {
     let corner = (cc * CHUNK).as_vec3();
     for v in mesh.verts.iter_mut() {
         if !matches!(v.mat as u8, t::BARK | t::LEAVES | t::NEEDLES | t::TWIG | t::BIRCH | t::BIRCH_TWIG | t::PINE_BARK) {
             continue;
         }
         let p = Vec3::from_array(v.pos.map(|c| c as f32)) / 256.0 - 4.0;
-        let cell = (p.floor() + 1.0).clamp(Vec3::ZERO, Vec3::splat((PAD - 1) as f32)).as_uvec3();
-        let at = (corner + p) * sf;
-        let nearest = bins
-            .at(cell.x as usize, cell.y as usize, cell.z as usize)
-            .iter()
-            .filter(|&&i| my_ops[i as usize].mat != t::AIR)
-            .map(|&i| (my_ops[i as usize].dist(at), i))
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        let Some((_, i)) = nearest else { continue };
-        let n = of[i as usize];
-        if n == 0 {
-            continue;
-        }
-        let k = match mesh.rests.iter().position(|&r| r == n) {
+        let Some(r) = rests.at((corner + p) * rests.sf) else { continue };
+        let k = match mesh.rests.iter().position(|&n| n == r.number) {
             Some(k) => k,
             None if mesh.rests.len() < RESTS_PER_CHUNK => {
-                mesh.rests.push(n);
+                mesh.rests.push(r.number);
                 mesh.rests.len() - 1
             }
             None => continue,
@@ -1402,17 +1449,17 @@ fn tag_rests(l: u32, cc: IVec3, my_ops: &[Prim], mesh: &mut ChunkMesh) {
     }
 }
 
-fn mesh_shapes(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim]) -> ChunkMesh {
+fn mesh_shapes(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], rests: Option<&Rests>) -> ChunkMesh {
     // Where there are masses of broadleaf foliage, the mesh is made in two
     // parts: everything without them (so that the trunk, boughs and twigs
     // they hide have a surface of their own, to be seen when the leaves have
     // fallen), then the masses.
-    let Some(bare) = bare_prims(&my_ops) else { return mesh_part(l, cc, tile, cols, &my_ops, &my_ops, false) };
+    let Some(bare) = bare_prims(&my_ops) else { return mesh_part(l, cc, tile, cols, &my_ops, &my_ops, rests, false) };
     let mut mesh = match mask_of(l, cc, tile, &bare) {
-        Mask::Mixed(bare_cols) => mesh_part(l, cc, tile, &bare_cols, &bare, &my_ops, false),
+        Mask::Mixed(bare_cols) => mesh_part(l, cc, tile, &bare_cols, &bare, &my_ops, rests, false),
         _ => ChunkMesh::default(),
     };
-    let leaves = mesh_part(l, cc, tile, cols, &my_ops, &my_ops, true);
+    let leaves = mesh_part(l, cc, tile, cols, &my_ops, &my_ops, rests, true);
     // Indices are 16 bits: leaves that would not fit are left out.
     let mut new_id = vec![u32::MAX; leaves.verts.len()];
     for tri in leaves.idx.chunks_exact(3) {
@@ -1532,7 +1579,9 @@ fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
 /// foliage. `card_ops`: the shapes that carry leaf cards (twigs, and all
 /// masses of foliage, whether `my_ops` has them or not).
 #[allow(clippy::too_many_arguments)]
-fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], card_ops: &[Prim], leaves_only: bool) -> ChunkMesh {
+/// `card_ops` are the chunk's shapes, all of them (`rests` is of those).
+#[allow(clippy::too_many_arguments)]
+fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], card_ops: &[Prim], rests: Option<&Rests>, leaves_only: bool) -> ChunkMesh {
     let mut net = timed(4, || net_vertices(l, cc, tile, cols, my_ops));
     if net.verts.is_empty() {
         return ChunkMesh::default();
@@ -1575,14 +1624,14 @@ fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], car
         if !leaves_only {
             add_skirts(&mut net, &quads, &mut tris);
         }
-        scatter(l, cc, &mut net, &mut tris, surface_tris);
+        scatter(l, cc, &mut net, &mut tris, surface_tris, rests);
     });
     if !leaves_only {
         timed(8, || {
             mark_cover(tile, &mut net);
             mark_canopy(l, cc, tile, &mut net, nv);
             mark_shore(l, cc, tile, &mut net);
-            twig_leaves(l, cc, card_ops, &mut net, &mut tris)
+            twig_leaves(l, cc, card_ops, rests, &mut net, &mut tris)
         });
     }
     let mut mesh = timed(9, || compact(&net, nv, &tris, &inside_out, !leaves_only));
