@@ -313,7 +313,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         // The material whose relief and sheen the pixel shows: at a border
         // between two grounds, the one that wins there (see below).
         var dmat = mat;
-        // How far fallen leaves on stone smooth its fine grain (see below).
+        // How far fallen leaves smooth the fine grain of what they lie on (see below).
         var leaf_smooth = 0.0;
         var grassy = select(0.0, 1.0, mat == 1u);
         let foliage = mat == 14u || mat == 15u;
@@ -496,33 +496,36 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let lying = max(density, old * mix(0.6, 1.0, heap));
                 let hidden = 1.0 - (1.0 - lying * 0.62) * (1.0 - lying * 0.62);
                 let near = 1.0 - smoothstep(1.2, 3.5, px_cm);
-                // Between the leaves on top, the layer has a colour of its own (older,
-                // darker leaves and humus) as far as it hides the ground: it is no
-                // longer the snow's, the stone's or the soil's under it, darkened.
+                // Far off, where single leaves are not drawn, the layer is a colour
+                // of its own (older, darker leaves and humus) as far as it hides the
+                // ground. Up close, between the leaves drawn, it is the ground as it
+                // is. (With that colour there too, as far as the leaves hid the
+                // ground, it painted over the ground's grain where they lay thick
+                // and not where they lay thin: smooth patches and grainy ones.)
                 let humus = mix(vec3<f32>(0.19, 0.125, 0.075), leaf_carpet_mean(), density / max(lying, 1e-3));
-                let between = mix(alb, humus, hidden);
+                let between = mix(alb, humus, hidden * (1.0 - near));
                 var carpet = between;
+                var on_leaf = 0.0;
                 if (near > 0.0) {
                     let leaf = leaf_carpet(wcm.xz, fract(wlocal.xz), density, old * mix(0.6, 1.0, heap));
+                    on_leaf = leaf.w;
                     carpet = mix(carpet, select(between * leaf.rgb, leaf.rgb, leaf.w > 0.5), near);
                 }
                 // Grass stands up through the leaves: its blades show them at the foot only.
                 let on = select(1.0, 1.0 - 0.85 * smoothstep(0.15, 0.7, clamp(gw - 2.0, 0.0, 1.0)), mat == 10u);
                 alb = mix(alb, carpet, on);
                 if (mat != 10u) {
-                    // Nor has it the relief of what it lies on, as far as it hides it,
-                    // nor its sheen where it hides most.
-                    ns = normalize(mix(ns, n, hidden * 0.85));
-                    if (mat == 3u || mat == 4u || mat == 12u) {
-                        // On stone the grain stays the stone's, smoothed as far as
-                        // the leaves hide it. (Taking the litter's where they hid
-                        // more than half, its crumbs and pits made the top of a
-                        // boulder look like soil, grainy and dark; taking none
-                        // there, the grain stopped at a line across the stone.)
-                        leaf_smooth = hidden;
-                    } else if (hidden > 0.5) {
-                        dmat = 20u;
-                    }
+                    // A leaf lying on the ground has not the ground's relief nor its
+                    // grain; between the leaves the ground keeps its own, untouched.
+                    // (Smoothed by region, as far as the leaves hid the ground, it
+                    // changed in steps where the crowns' cover does, a third at a
+                    // time (see `mark_canopy`), with leaves on both sides of each
+                    // step; and where they hid more than half the grain was the
+                    // litter's, crumbs and pits at full strength: on a boulder it
+                    // looked like soil, on the floor of a wood in a low sun it
+                    // drowned the leaves.)
+                    leaf_smooth = on_leaf * 0.9 * near;
+                    ns = normalize(mix(ns, n, leaf_smooth));
                 }
             }
         }
