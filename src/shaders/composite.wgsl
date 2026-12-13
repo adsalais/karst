@@ -463,19 +463,39 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // (the mesh says where those are: bits 14 and 15, see
                 // `mark_canopy` in chunk.rs), a scattering in the open.
                 let under = max(f32((info >> 14u) & 3u) / 3.0, select(0.0, 0.5, mat == 20u));
+                // They do not lie evenly: the wind heaps them in drifts and
+                // clumps, they slide off what slopes, and blow off stone.
+                // (Evenly, a boulder under a crown was dotted all over with
+                // leaves of one size at one spacing.)
+                let heap = clamp(0.5 + 1.1 * (vnoise(wbase, wlocal, 55) - 0.5) + 0.7 * (vnoise(wbase, wlocal, 17) - 0.5), 0.0, 1.0);
+                let lie = mix(0.25, 1.0, heap) * smoothstep(0.45, 0.85, n.y) * select(1.0, 0.85, mat == 3u || mat == 4u);
                 // (They lie on the grass as well: its blades are coloured like the ground under them.)
-                let density = fall * mix(0.08, 0.95, under);
+                let density = fall * mix(0.08, 0.95, under) * lie;
                 // How much of the ground two layers of leaves that thick hide.
-                let lying = max(density, old);
+                let lying = max(density, old * mix(0.6, 1.0, heap));
                 let hidden = 1.0 - (1.0 - lying * 0.62) * (1.0 - lying * 0.62);
                 let near = 1.0 - smoothstep(1.2, 3.5, px_cm);
-                var carpet = mix(alb, mix(vec3<f32>(0.19, 0.125, 0.075), leaf_carpet_mean(), density / max(lying, 1e-3)), hidden);
+                // Between the leaves on top, the layer has a colour of its own (older,
+                // darker leaves and humus) as far as it hides the ground: it is no
+                // longer the snow's, the stone's or the soil's under it, darkened.
+                let humus = mix(vec3<f32>(0.19, 0.125, 0.075), leaf_carpet_mean(), density / max(lying, 1e-3));
+                let between = mix(alb, humus, hidden);
+                var carpet = between;
                 if (near > 0.0) {
-                    let leaf = leaf_carpet(wcm.xz, fract(wlocal.xz), density, old);
-                    carpet = mix(carpet, select(alb * leaf.rgb, leaf.rgb, leaf.w > 0.5), near);
+                    let leaf = leaf_carpet(wcm.xz, fract(wlocal.xz), density, old * mix(0.6, 1.0, heap));
+                    carpet = mix(carpet, select(between * leaf.rgb, leaf.rgb, leaf.w > 0.5), near);
                 }
                 // Grass stands up through the leaves: its blades show them at the foot only.
-                alb = mix(alb, carpet, select(1.0, 1.0 - 0.85 * smoothstep(0.15, 0.7, clamp(gw - 2.0, 0.0, 1.0)), mat == 10u));
+                let on = select(1.0, 1.0 - 0.85 * smoothstep(0.15, 0.7, clamp(gw - 2.0, 0.0, 1.0)), mat == 10u);
+                alb = mix(alb, carpet, on);
+                if (mat != 10u) {
+                    // Nor has it the relief of what it lies on, as far as it hides it,
+                    // nor its sheen where it hides most.
+                    ns = normalize(mix(ns, n, hidden * 0.85));
+                    if (hidden > 0.5) {
+                        dmat = 20u;
+                    }
+                }
             }
         }
         let L = light_for(gid.xy, g1.xyz, n, g1.w, select(0.0, 12.0, mat == 10u || mat == 1u));
