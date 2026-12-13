@@ -260,6 +260,8 @@ struct Slot {
     water: u32,
     /// Drawn with a fade-out toward the camera, because the finer ring covers it there.
     fade: bool,
+    /// How far its mesh goes out of its box (cm): see `ChunkData::overhang`.
+    overhang: f32,
     /// The turf its grass blades grow on (to make them again at another
     /// density), and the blades it has now: a mesh of their own.
     turf: Option<Arc<chunk::GrassGround>>,
@@ -419,7 +421,7 @@ impl Streamer {
             origins: vec![IVec3::ZERO; num_rings],
             inited: false,
             cam: DVec3::ZERO,
-            slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, water: 0, fade: false, turf: None, blade_verts: None, blade_idx: None, blade_count: 0, blade_level: 0 }; n],
+            slots: vec![Slot { coord: IVec3::splat(i32::MIN), ver: 0, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, water: 0, fade: false, overhang: 0.0, turf: None, blade_verts: None, blade_idx: None, blade_count: 0, blade_level: 0 }; n],
             loose: Vec::new(),
             meshed: vec![0; n.div_ceil(64)],
             // Everything starts "not loaded".
@@ -593,7 +595,7 @@ impl Streamer {
             return;
         }
         // The slot's books are closed as `free_slot` would, but its ranges in the pools stay taken.
-        let empty = Slot { coord: c, ver: self.slots[i].ver, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, water: 0, fade: false, turf: None, blade_verts: None, blade_idx: None, blade_count: 0, blade_level: 0 };
+        let empty = Slot { coord: c, ver: self.slots[i].ver, nodes: None, mats: None, verts: None, idx: None, idx_count: 0, one_sided: 0, water: 0, fade: false, overhang: 0.0, turf: None, blade_verts: None, blade_idx: None, blade_count: 0, blade_level: 0 };
         let slot = std::mem::replace(&mut self.slots[i], empty);
         if slot.nodes.is_some() {
             self.loaded_chunks -= 1;
@@ -1046,6 +1048,7 @@ impl Streamer {
             self.slots[i].idx_count = d.idx.len() as u32;
             self.slots[i].one_sided = d.one_sided;
             self.slots[i].water = d.water;
+            self.slots[i].overhang = d.overhang * self.cell(ring) as f32;
             gpu.write_verts(va.0, &d.verts);
             gpu.write_idx(ia.0, &d.idx);
             if !d.rests.is_empty() {
@@ -1514,6 +1517,11 @@ impl Streamer {
             for i in slots_with_mesh.filter(|i| (first..end).contains(i)) {
                 let slot = &self.slots[i];
                 let (Some(va), Some(ia)) = (slot.verts, slot.idx) else { continue };
+                // Its leaf cards can hang out of it: it is drawn if they can be
+                // seen. (Judged by its box alone, the leaves of chunks just off
+                // the screen, behind something or past the hand-over were not
+                // drawn where they hung in view.)
+                let out = slot.overhang;
                 let c = slot.coord;
                 if ring + 1 < self.num_rings && !self.group_ready(ring, c) {
                     continue;
@@ -1523,11 +1531,12 @@ impl Streamer {
                 let hi = lo + Vec3::splat(size as f32);
                 let nearest = lo.max(-hi).max(Vec3::ZERO).max_element();
                 let farthest = lo.abs().max(hi.abs()).max_element();
-                if (outer > 0.0 && nearest > outer) || (slot.fade && farthest < inner) {
+                if (outer > 0.0 && nearest - out > outer) || (slot.fade && farthest + out < inner) {
                     continue;
                 }
                 let centre = (lo + hi) * 0.5;
                 let z = centre.dot(fwd);
+                let radius = radius + out;
                 if z < -radius || centre.dot(right).abs() - z * tan_x > radius * sec_x || centre.dot(up).abs() - z * tan_y > radius * sec_y {
                     continue;
                 }
@@ -1535,7 +1544,7 @@ impl Streamer {
                 if let Some(o) = occluders
                     && nearest > size as f32
                 {
-                    let pad = 4.0 * s + 60.0;
+                    let pad = 4.0 * s + 60.0 + out as f64;
                     let lo = c.as_dvec3() * size;
                     if o.hides(lo - pad, lo + size + pad, cam) {
                         hidden += 1;

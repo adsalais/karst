@@ -55,6 +55,9 @@ pub struct ChunkData {
     pub blade_level: u8,
     /// See `ChunkMesh::rests`.
     pub rests: Vec<u16>,
+    /// How far its mesh goes out of its box (cells): its leaf cards can hang
+    /// out of it by up to 127.2 cm (see `pack_x`).
+    pub overhang: f32,
 }
 
 /// The grass-covered part of a chunk's surface, as `blades` wants it: the
@@ -1802,7 +1805,8 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
             water = wi.len() as u32;
         }
     }
-    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided, water, grass, blades, blade_level: detail, rests })
+    let overhang = verts.iter().flat_map(|v| v.pos).map(|q| (-unpack(q)).max(unpack(q) - CHUNK as f32)).fold(0.0, f32::max);
+    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided, water, grass, blades, blade_level: detail, rests, overhang })
 }
 
 /// The generated river over one column of chunks, at the corners of its
