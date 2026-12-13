@@ -314,6 +314,27 @@ fn material(l: u32, p: IVec3, tile: &Tile, ci: usize, ops: &[Prim], near: &[u32]
             }
         }
     }
+    unclaimed(l, p, tile, ci, ops, near)
+}
+
+/// Material of a solid cell that no shape covers by its distance: natural,
+/// unless the cell is above the ground. There it is solid only because a
+/// shape's span (`mask_of`) holds it, and its centre lies on that shape's
+/// surface: the span and the distance, worked out differently (and the
+/// distance on the GPU, see `shapes_on_gpu`), do not agree to the last
+/// bit there. It is then the nearest shape's. As natural ground above the
+/// ground it was grass, and the corner of a boulder's or a trunk's net
+/// that took it showed as a dark triangle on the stone or the bark: 61
+/// such cells at 1 cm and 11 at 4 cm around one boulder, on the CPU alone.
+fn unclaimed(l: u32, p: IVec3, tile: &Tile, ci: usize, ops: &[Prim], near: &[u32]) -> u8 {
+    let sf = t::cell_size(l) as f32;
+    let centre = (p.as_vec3() + 0.5) * sf;
+    if centre.y >= tile.h[ci] && !(l == 0 && t::voxel_grass()) {
+        let nearest = near.iter().map(|&i| &ops[i as usize]).filter(|op| op.mat != t::AIR).map(|op| (op.dist(centre), op.mat)).min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, m)) = nearest {
+            return m;
+        }
+    }
     t::natural(l, p.x, p.y, p.z, tile.h[ci], tile.kind[ci], tile.tuft[ci])
 }
 
@@ -657,7 +678,7 @@ fn net_vertices(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim]) 
                     let pc = o + IVec3::new(x as i32, y as i32, z as i32);
                     let m = match shape_mat.get(x + N * (z + N * y)) {
                         Some(&m) if m != 0 => m,
-                        Some(_) => t::natural(l, pc.x, pc.y, pc.z, tile.h[x + z * N], tile.kind[x + z * N], tile.tuft[x + z * N]),
+                        Some(_) => unclaimed(l, pc, tile, x + z * N, my_ops, bins.at(x, y, z)),
                         None => material(l, pc, tile, x + z * N, my_ops, bins.at(x, y, z)),
                     };
                     if mat == 0 {
