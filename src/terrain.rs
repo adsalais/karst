@@ -580,6 +580,11 @@ pub fn shared_tile(l: u32, cx: i32, cz: i32) -> std::sync::Arc<Tile> {
     tile
 }
 
+/// Forget the tiles kept: the trees in them are no longer what they were (felled.rs).
+pub fn forget_tiles() {
+    KEPT.lock().unwrap().tiles.clear();
+}
+
 /// Has a tile made on another thread, if it is not kept or on its way already, so that
 /// `shared_tile` finds it there when it is needed.
 pub fn want_tile(l: u32, cx: i32, cz: i32) {
@@ -773,6 +778,17 @@ pub const CYL: u8 = 2; // vertical cylinder: radius h.x, half-height h.y
 pub const CONE: u8 = 3; // vertical cone: base centre c, base radius h.x, height h.y
 pub const CAPSULE: u8 = 5; // rounded stick from c to c + h, radius r (trunks and branches)
 pub const PRISM: u8 = 4; // roof shape, ridge along x: base centre c, half-length h.x, height h.y, half-width h.z
+/// A stick that was cut through (felled.rs): as `CAPSULE`, but sawn off flat at its
+/// start, at its end, or at both, where the rounded end of a capsule would stand out
+/// of the cut by the stick's radius.
+pub const STICK_FROM: u8 = 6;
+pub const STICK_TO: u8 = 7;
+pub const STICK_BOTH: u8 = 8;
+
+/// A capsule or a sawn stick.
+pub fn is_stick(shape: u8) -> bool {
+    (CAPSULE..=STICK_BOTH).contains(&shape)
+}
 
 /// A solid shape placed in the world: part of a tree, a boulder, a wall, or a
 /// player edit. `mat` 0 removes material instead. Shapes are applied in order.
@@ -795,7 +811,7 @@ impl Prim {
 
     /// Centre and half-size of a box containing the shape (with 1 cm to spare).
     pub fn bounds(&self) -> (Vec3, Vec3) {
-        if self.shape == CAPSULE {
+        if is_stick(self.shape) {
             (self.c + self.h * 0.5, self.h.abs() * 0.5 + self.r + 1.0)
         } else if self.shape == SPHERE && self.r > 0.0 {
             (self.c, self.h * ROUGH_REACH + 1.0)
@@ -814,6 +830,19 @@ impl Prim {
         let h = self.h;
         match self.shape {
             CAPSULE => (d - h * (d.dot(h) / h.length_squared()).clamp(0.0, 1.0)).length() - self.r,
+            STICK_FROM | STICK_TO | STICK_BOTH => {
+                // The capsule, and not beyond the plane of a sawn end.
+                let len = h.length();
+                let along = d.dot(h) / len;
+                let mut v = (d - h * (along / len).clamp(0.0, 1.0)).length() - self.r;
+                if self.shape != STICK_TO {
+                    v = v.max(-along);
+                }
+                if self.shape != STICK_FROM {
+                    v = v.max(along - len);
+                }
+                v
+            }
             BOX => (d.abs() - h).max_element(),
             CYL => ((d.x * d.x + d.z * d.z).sqrt() - h.x).max(d.y.abs() - h.y),
             CONE => {
@@ -871,7 +900,7 @@ impl Prim {
     pub fn span(&self, dx: f32, dz: f32) -> Option<(f32, f32)> {
         let (c, h) = (self.c, self.h);
         match self.shape {
-            CAPSULE => {
+            CAPSULE | STICK_FROM | STICK_TO | STICK_BOTH => {
                 // Vertical line against a slanted cylinder (a quadratic in y), clipped
                 // to the stick's length, plus the two rounded ends.
                 let r = self.r;
@@ -900,9 +929,11 @@ impl Prim {
                 } else if w0.length_squared() <= r * r {
                     (lo, hi) = (h.y.min(0.0), h.y.max(0.0));
                 }
-                for e in [Vec3::ZERO, h] {
+                // (A sawn end has no rounded cap: the cylinder stops at its plane.)
+                let sawn = [self.shape == STICK_FROM || self.shape == STICK_BOTH, self.shape == STICK_TO || self.shape == STICK_BOTH];
+                for (e, sawn) in [Vec3::ZERO, h].into_iter().zip(sawn) {
                     let q = r * r - (dx - e.x) * (dx - e.x) - (dz - e.z) * (dz - e.z);
-                    if q >= 0.0 {
+                    if q >= 0.0 && !sawn {
                         lo = lo.min(e.y - q.sqrt());
                         hi = hi.max(e.y + q.sqrt());
                     }
@@ -1062,6 +1093,27 @@ pub fn features(l: u32, cx: i32, cz: i32) -> Vec<Prim> {
     crate::trees::place(s, (x0, z0), (x1, z1), &mut all);
     out.extend(all.into_iter().filter(|p| p.overlaps(lo, hi)));
     out
+}
+
+/// The solid things placed on the terrain that can touch the box x0..x1, z0..z1 (cm), as
+/// cells `s` cm wide have them: what a falling tree can come down on (fall.rs).
+pub fn placed(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32)) -> Vec<Prim> {
+    let mut all = Vec::new();
+    if scene() != Scene::World {
+        crate::showcase::shapes(s, (x0, z0), (x1, z1), &mut all);
+        return all;
+    }
+    if x0 < HOUSE_X + 440 && x1 > HOUSE_X - 440 && z0 < HOUSE_Z + 380 && z1 > HOUSE_Z - 380 {
+        house(&mut all);
+    }
+    let (g, m) = (192, 260);
+    for gz in (z0 - m).div_euclid(g)..=(z1 + m).div_euclid(g) {
+        for gx in (x0 - m).div_euclid(g)..=(x1 + m).div_euclid(g) {
+            boulder(gx, gz, 30.0, &mut all);
+        }
+    }
+    crate::trees::place(s, (x0, z0), (x1, z1), &mut all);
+    all
 }
 
 #[cfg(test)]

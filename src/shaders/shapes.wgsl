@@ -119,9 +119,24 @@ fn most3(v: vec3<f32>) -> f32 {
 fn dist(p: Prim, at: vec3<f32>) -> f32 {
     let d = at - p.c;
     let h = p.h;
-    switch (p.kind & 255u) {
+    let shape = p.kind & 255u;
+    switch (shape) {
         case 5u: {
             return length(d - h * clamp(dot(d, h) / dot(h, h), 0.0, 1.0)) - p.r;
+        }
+        case 6u, 7u, 8u: {
+            // A sawn stick (`STICK_FROM`, `STICK_TO`, `STICK_BOTH`): the capsule, and not
+            // beyond the plane of a sawn end.
+            let len = length(h);
+            let along = dot(d, h) / len;
+            var v = length(d - h * clamp(along / len, 0.0, 1.0)) - p.r;
+            if (shape != 7u) {
+                v = max(v, -along);
+            }
+            if (shape != 6u) {
+                v = max(v, along - len);
+            }
+            return v;
         }
         case 1u: {
             return most3(abs(d) - h);
@@ -174,7 +189,7 @@ fn shapes(@builtin(global_invocation_id) gid: vec3<u32>) {
         var bc = p.c;
         var bh = p.h + 1.0;
         let shape = p.kind & 255u;
-        if (shape == 5u) {
+        if (shape >= 5u && shape <= 8u) {
             bc = p.c + p.h * 0.5;
             bh = abs(p.h) * 0.5 + p.r + 1.0;
         } else if (shape == 0u && p.r > 0.0) {

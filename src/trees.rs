@@ -849,15 +849,96 @@ const LAYERS: [Layer; 5] = [
     Layer { cell: 270, salt: 0xA5, chance: |_| 0.62, max_cell: 256 },
 ];
 
-/// All tree shapes that can touch the box x0..x1, z0..z1 (cm), for cells `s` cm wide.
-pub fn place(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<Prim>) {
-    // The house oak: one full-grown oak planted by hand, on your left as
-    // you face the door.
+/// One tree of the forest: which it is, where it stands and what it is like. Its number
+/// is its layer and its cell in that layer's grid (the oak by the house has one of its
+/// own), so that what is known of a tree (felled.rs) can be kept against it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tree {
+    pub id: u64,
+    pub sp: Species,
+    pub foot: Vec3,
+    pub seed: u32,
+    pub age: f32,
+}
+
+/// The number of the oak by the house.
+const HOUSE_OAK: u64 = u64::MAX;
+
+impl Tree {
+    /// Its shapes as it grew, for cells `s` cm wide.
+    pub fn grow(&self, s: i32, out: &mut Vec<Prim>) {
+        grow(self.sp, self.foot, self.seed, self.age, s, out)
+    }
+
+    /// Farthest its shapes can lie from its foot, sideways (cm).
+    pub fn reach(&self) -> f32 {
+        spread(self.sp) * if self.id == HOUSE_OAK { 1.3 } else { 1.0 }
+    }
+
+    /// The tree with this number, if there is one.
+    pub fn by_id(id: u64) -> Option<Tree> {
+        if id == HOUSE_OAK {
+            return Some(house_oak());
+        }
+        let cell = |v: u64| ((v & 0x3FFF_FFFF) as i32) << 2 >> 2;
+        tree_at((id >> 60) as usize, cell(id >> 30), cell(id))
+    }
+}
+
+/// The house oak: one full-grown oak planted by hand, on your left as you face the
+/// door. It is older and bigger than any other.
+fn house_oak() -> Tree {
     let (hx, hz) = (t::HOUSE_X + 900, t::HOUSE_Z - 650);
-    let m = spread(Species::Oak).ceil() as i32;
-    let m = m * 13 / 10;   // it is older and bigger than any other
+    Tree { id: HOUSE_OAK, sp: Species::Oak, foot: Vec3::new(hx as f32, t::surface_height(hx, hz), hz as f32), seed: 0x0A4, age: 1.25 }
+}
+
+/// The tree of cell (gx, gz) of layer `li`, if one grows there.
+fn tree_at(li: usize, gx: i32, gz: i32) -> Option<Tree> {
+    let layer = LAYERS.get(li)?;
+    let g = layer.cell;
+    let h = t::hash3(gx, 91, gz, t::SEED ^ 0x7EE ^ layer.salt);
+    let h2 = t::hash3(gx, 92, gz, t::SEED ^ 0x7EF ^ layer.salt);
+    let (x, z) = (gx * g + (h % (g as u32 * 3 / 4)) as i32, gz * g + ((h >> 10) % (g as u32 * 3 / 4)) as i32);
+    let roll = (h2 & 1023) as f32 / 1023.0;
+    // A birch grove is all birch (with bushes): the other trees keep out.
+    let grove = if li == 3 { 0.0 } else { birch_grove(x, z) };
+    let chance = if li == 4 { (layer.chance)(0.0) * grove } else { (layer.chance)(t::forest(x, z)) * (1.0 - grove) };
+    if roll >= chance {
+        return None;
+    }
+    let ground = ground_for_tree(x, z, if li < 2 { 900 } else { 520 })?;
+    // Toward the treeline the forest thins out and the trees are
+    // stunted; above it there are none. Crests and summits that
+    // stand well above the land around them stay bare too.
+    let line = t::treeline(x, z);
+    let thin = t::smoothstep(line - 4500.0, line, ground);
+    let around = (t::base_height(x + 5000, z) + t::base_height(x - 5000, z) + t::base_height(x, z + 5000) + t::base_height(x, z - 5000)) * 0.25;
+    let exposed = t::smoothstep(500.0, 1700.0, ground - around);
+    if roll >= chance * (1.0 - thin) * (1.0 - exposed) {
+        return None;
+    }
+    let foot = Vec3::new(x as f32, ground, z as f32);
+    let size = (h2 >> 10 & 1023) as f32 / 1023.0;
+    let (sp, age) = match li {
+        0 => (if ground > 10500.0 { Species::Fir } else { Species::Camphor }, 0.85 + size * 0.15),
+        1 => (species_at(x, z, ground, h2), 0.62 + size * 0.38),
+        2 => (species_at(x, z, ground, h2), 0.22 + size * 0.26),
+        4 => (Species::Birch, 0.6 + size * 0.4),
+        _ => (Species::Bush, 0.6 + size * 0.4),
+    };
+    let age = age * (1.0 - 0.45 * t::smoothstep(line - 3500.0, line, ground));
+    let id = (li as u64) << 60 | (gx as u32 as u64 & 0x3FFF_FFFF) << 30 | (gz as u32 as u64 & 0x3FFF_FFFF);
+    Some(Tree { id, sp, foot, seed: h ^ h2.rotate_left(13), age })
+}
+
+/// Every tree whose shapes can touch the box x0..x1, z0..z1 (cm), for cells `s` cm wide
+/// (the coarser levels leave the small ones out).
+pub fn each_tree(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), mut f: impl FnMut(Tree)) {
+    let oak = house_oak();
+    let m = oak.reach().ceil() as i32;
+    let (hx, hz) = (oak.foot.x as i32, oak.foot.z as i32);
     if x0 - m < hx && hx < x1 + m && z0 - m < hz && hz < z1 + m {
-        grow_as(Species::Oak, Vec3::new(hx as f32, t::surface_height(hx, hz), hz as f32), 0x0A4, 1.25, s, out, true);
+        f(oak);
     }
     for (li, layer) in LAYERS.iter().enumerate() {
         if s > layer.max_cell {
@@ -874,51 +955,39 @@ pub fn place(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<P
         let m = widest.ceil() as i32 + g;
         for gz in (z0 - m).div_euclid(g)..=(z1 + m).div_euclid(g) {
             for gx in (x0 - m).div_euclid(g)..=(x1 + m).div_euclid(g) {
-                let h = t::hash3(gx, 91, gz, t::SEED ^ 0x7EE ^ layer.salt);
-                let h2 = t::hash3(gx, 92, gz, t::SEED ^ 0x7EF ^ layer.salt);
-                let (x, z) = (gx * g + (h % (g as u32 * 3 / 4)) as i32, gz * g + ((h >> 10) % (g as u32 * 3 / 4)) as i32);
-                let roll = (h2 & 1023) as f32 / 1023.0;
-                // A birch grove is all birch (with bushes): the other trees keep out.
-                let grove = if li == 3 { 0.0 } else { birch_grove(x, z) };
-                let chance = if li == 4 { (layer.chance)(0.0) * grove } else { (layer.chance)(t::forest(x, z)) * (1.0 - grove) };
-                if roll >= chance {
-                    continue;
+                if let Some(tree) = tree_at(li, gx, gz) {
+                    f(tree);
                 }
-                let Some(ground) = ground_for_tree(x, z, if li < 2 { 900 } else { 520 }) else { continue };
-                // Toward the treeline the forest thins out and the trees are
-                // stunted; above it there are none. Crests and summits that
-                // stand well above the land around them stay bare too.
-                let line = t::treeline(x, z);
-                let thin = t::smoothstep(line - 4500.0, line, ground);
-                let around = (t::base_height(x + 5000, z) + t::base_height(x - 5000, z) + t::base_height(x, z + 5000) + t::base_height(x, z - 5000)) * 0.25;
-                let exposed = t::smoothstep(500.0, 1700.0, ground - around);
-                if roll >= chance * (1.0 - thin) * (1.0 - exposed) {
-                    continue;
-                }
-                let foot = Vec3::new(x as f32, ground, z as f32);
-                let size = (h2 >> 10 & 1023) as f32 / 1023.0;
-                let (sp, age) = match li {
-                    0 => (if ground > 10500.0 { Species::Fir } else { Species::Camphor }, 0.85 + size * 0.15),
-                    1 => (species_at(x, z, ground, h2), 0.62 + size * 0.38),
-                    2 => (species_at(x, z, ground, h2), 0.22 + size * 0.26),
-                    4 => (Species::Birch, 0.6 + size * 0.4),
-                    _ => (Species::Bush, 0.6 + size * 0.4),
-                };
-                let age = age * (1.0 - 0.45 * t::smoothstep(line - 3500.0, line, ground));
-                let first = out.len();
-                grow(sp, foot, h ^ h2.rotate_left(13), age, s, out);
-                // Keep only what reaches the box.
-                let (lo, hi) = (Vec3::new(x0 as f32, -1e9, z0 as f32), Vec3::new(x1 as f32, 1e9, z1 as f32));
-                let mut keep = first;
-                for i in first..out.len() {
-                    if out[i].overlaps(lo, hi) {
-                        out[keep] = out[i];
-                        keep += 1;
-                    }
-                }
-                out.truncate(keep);
             }
         }
+    }
+}
+
+/// All tree shapes that can touch the box x0..x1, z0..z1 (cm), for cells `s` cm wide:
+/// the trees as they grew, but for those that have been cut (felled.rs), of which what
+/// still stands and what lies on the ground.
+pub fn place(s: i32, (x0, z0): (i32, i32), (x1, z1): (i32, i32), out: &mut Vec<Prim>) {
+    let (lo, hi) = (Vec3::new(x0 as f32, -1e9, z0 as f32), Vec3::new(x1 as f32, 1e9, z1 as f32));
+    let cut = crate::felled::any();
+    each_tree(s, (x0, z0), (x1, z1), |tree| {
+        let first = out.len();
+        tree.grow(s, out);
+        if cut {
+            crate::felled::apply(&tree, out, first);
+        }
+        // Keep only what reaches the box.
+        let mut keep = first;
+        for i in first..out.len() {
+            if out[i].overlaps(lo, hi) {
+                out[keep] = out[i];
+                keep += 1;
+            }
+        }
+        out.truncate(keep);
+    });
+    // What lies where it fell, which may be further from its foot than a tree reaches.
+    if cut {
+        crate::felled::lying(s, lo, hi, out);
     }
 }
 

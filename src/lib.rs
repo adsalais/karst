@@ -52,6 +52,8 @@ mod chunk;
 mod clouds;
 mod detail;
 mod edits;
+mod fall;
+mod felled;
 mod flow;
 mod gpu;
 mod occlusion;
@@ -329,7 +331,16 @@ fn visible(cam: &Camera, s: &Settings, st: &Streamer, r: &mut Renderer, occlusio
     0
 }
 
+/// The cut trees of a save: for each its number and its pieces (felled.rs).
+type CutTrees = Vec<(u64, Vec<felled::Piece>)>;
+
 fn save_ops(ops: &[Op], path: &str) -> std::io::Result<usize> {
+    save_edits(ops, &Vec::new(), path)
+}
+
+/// A save: the edits, 18 bytes each, and after them the trees that have been cut, if
+/// there are any (`felled::encode`).
+fn save_edits(ops: &[Op], cut: &CutTrees, path: &str) -> std::io::Result<usize> {
     let mut buf = Vec::with_capacity(12 + ops.len() * 18);
     buf.extend_from_slice(b"VXO2");
     buf.extend_from_slice(&terrain::SEED.to_le_bytes()); // edits only make sense on the terrain they were made on
@@ -342,6 +353,10 @@ fn save_ops(ops: &[Op], path: &str) -> std::io::Result<usize> {
         buf.push(op.mat);
         buf.push(op.shape);
     }
+    if !cut.is_empty() {
+        buf.extend_from_slice(b"FELL");
+        felled::encode(cut, &mut buf);
+    }
     // Write beside the file and swap it in, so a crash mid-save cannot destroy the old save.
     let tmp = format!("{path}.tmp");
     let mut f = std::fs::File::create(&tmp)?;
@@ -352,6 +367,10 @@ fn save_ops(ops: &[Op], path: &str) -> std::io::Result<usize> {
 }
 
 fn load_ops(path: &str) -> std::io::Result<Vec<Op>> {
+    load_edits(path).map(|(ops, _)| ops)
+}
+
+fn load_edits(path: &str) -> std::io::Result<(Vec<Op>, CutTrees)> {
     let mut d = Vec::new();
     std::fs::File::open(path)?.read_to_end(&mut d)?;
     let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
@@ -363,7 +382,8 @@ fn load_ops(path: &str) -> std::io::Result<Vec<Op>> {
         return Err(bad("edits were made on a different terrain seed"));
     }
     let n = u32_at(8) as usize;
-    if d.len() != 12 + n * 18 {
+    let end = 12 + n.saturating_mul(18);
+    if d.len() < end {
         return Err(bad("truncated edits file"));
     }
     let ops: Vec<Op> = (0..n)
@@ -381,7 +401,22 @@ fn load_ops(path: &str) -> std::io::Result<Vec<Op>> {
     if let Some(k) = ops.iter().position(|o| !edits::valid(o)) {
         return Err(bad(&format!("edit {k} is damaged (radius {}, material {}, shape {})", ops[k].r, ops[k].mat, ops[k].shape)));
     }
-    Ok(ops)
+    // After the edits: nothing, or the cut trees, to the last byte.
+    let mut cut = Vec::new();
+    if d.len() > end {
+        let mut at = end + 4;
+        cut = (d.get(end..end + 4) == Some(b"FELL")).then(|| felled::decode(&d, &mut at)).flatten().filter(|_| at == d.len()).ok_or_else(|| bad("truncated edits file"))?;
+    }
+    Ok((ops, cut))
+}
+
+/// Take in a save: the edits, and the trees that were cut.
+fn take_edits(st: &mut Streamer, falls: &mut fall::Falls, (ops, cut): (Vec<Op>, CutTrees)) {
+    falls.clear(st);
+    let boxes: Vec<(IVec3, IVec3)> = felled::replace(cut).into_iter().map(|(lo, hi)| (lo.floor().as_ivec3(), hi.ceil().as_ivec3())).collect();
+    terrain::forget_tiles();
+    st.set_ops(ops);
+    st.remake(&boxes);
 }
 
 /// The edit a click makes: dig a smooth sphere at the surface, or build a
@@ -567,6 +602,8 @@ struct App {
     settings: Settings,
     walker: walk::Walker,
     shelter: shelter::Shelter,
+    /// What has been cut loose and is on its way down (fall.rs).
+    falls: fall::Falls,
     /// Smoothed frame time (ms) for the readout.
     frame_ms: f32,
     /// Automatic lighting resolution: seconds spent too slow, seconds with
@@ -717,6 +754,7 @@ impl App {
             return;
         };
         st.edit(op);
+        self.falls.dug(st, op);
         self.relight_frames = 45;
         self.walker.world_changed();
         self.shelter.world_changed();
@@ -910,18 +948,24 @@ impl App {
                 self.light_changed = true;
             }
             KeyCode::F5 => {
-                let Some(st) = &self.streamer else { return };
+                let (Some(st), Some(r)) = (&mut self.streamer, &mut self.renderer) else { return };
+                // (What is on its way down is saved where it will lie: it is brought there now.)
+                self.falls.finish(st, r, |st, r| {
+                    st.pump(r, Duration::from_millis(4));
+                });
+                self.walker.world_changed();
+                self.shelter.world_changed();
                 let log = st.ops.read().unwrap();
-                match save_ops(log.all(), EDITS_FILE) {
+                match save_edits(log.all(), &felled::all(), EDITS_FILE) {
                     Ok(bytes) => println!("saved {} edits to {EDITS_FILE} ({bytes} bytes)", log.len()),
                     Err(e) => println!("save failed: {e}"),
                 }
             }
-            KeyCode::F9 => match load_ops(EDITS_FILE) {
-                Ok(ops) => {
-                    println!("loaded {} edits", ops.len());
+            KeyCode::F9 => match load_edits(EDITS_FILE) {
+                Ok(saved) => {
+                    println!("loaded {} edits and {} cut trees", saved.0.len(), saved.1.len());
                     if let Some(st) = &mut self.streamer {
-                        st.set_ops(ops);
+                        take_edits(st, &mut self.falls, saved);
                         self.relight_frames = 180;
                     }
                     self.walker.world_changed();
@@ -1068,6 +1112,19 @@ impl ApplicationHandler for App {
                 self.update(dt);
                 let (Some(r), Some(st)) = (&mut self.renderer, &mut self.streamer) else { return };
                 st.set_camera(self.cam.pos);
+                if self.falls.any() {
+                    if self.falls.update(dt, st, r) {
+                        self.walker.world_changed();
+                        self.shelter.world_changed();
+                        self.relight_frames = self.relight_frames.max(45);
+                    }
+                    // What falls moves in the picture: the light on it is new each frame,
+                    // and no frames are averaged while it does.
+                    self.relight_frames = self.relight_frames.max(2);
+                    self.light_changed = true;
+                    self.samples = 0;
+                    r.write_bodies(&self.falls.poses(self.cam.pos));
+                }
                 // Loading screen: from the start until everything first asked
                 // for has arrived, then it fades away.
                 if self.loading {
@@ -1405,6 +1462,7 @@ pub fn run(scene: Scene) {
         window: None,
         renderer: None,
         streamer: None,
+        falls: Default::default(),
         scene,
         viewer: Viewer::new(plot),
         turning: false,
@@ -1611,6 +1669,56 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
         st.edit(op);
         wait_loaded(&mut st, &mut r);
         println!("edit r={:.0} cm: picked in {pick_ms:.1} ms, all levels rebuilt in {:.1} ms", op.r, t.elapsed().as_secs_f64() * 1000.0 - pick_ms);
+    }
+    // Optional: `--fell S`: the tree nearest the camera is cut through, a metre and a
+    // half up, and given S seconds to fall before the picture (`--fell rest`: as long
+    // as it takes to come to rest). `--fell-save FILE` then saves, and loads the save again.
+    let mut falls = fall::Falls::default();
+    if let Some(wait) = arg::<String>(args, "--fell") {
+        // (`--fell-at " x,z"`, metres: the tree nearest that place and not the camera.)
+        let to = floats(args, "--fell-at").filter(|c| c.len() == 2).map_or(cam.pos, |c| DVec3::new(c[0] * 100.0, cam.pos.y, c[1] * 100.0));
+        let at = (to.x as i32, to.z as i32);
+        let mut nearest: Option<trees::Tree> = None;
+        // (`each_tree` gives the trees whose crowns can reach a box: a box of 60 m, then.)
+        trees::each_tree(4, (at.0 - 3000, at.1 - 3000), (at.0 + 3000, at.1 + 3000), |tree| {
+            let d = |t: &trees::Tree| (t.foot.as_dvec3() - to).length();
+            if tree.sp != trees::Species::Bush && nearest.is_none_or(|n| d(&tree) < d(&n)) {
+                nearest = Some(tree);
+            }
+        });
+        let tree = nearest.expect("--fell: no tree within 30 m of the camera");
+        let mut shapes = Vec::new();
+        tree.grow(4, &mut shapes);
+        // The trunk at that height: the thickest stick that passes it.
+        let high = tree.foot.y + arg::<f32>(args, "--fell-height").unwrap_or(150.0);
+        let trunk = shapes
+            .iter()
+            .filter(|p| terrain::is_stick(p.shape) && p.c.y.min(p.c.y + p.h.y) <= high && high <= p.c.y.max(p.c.y + p.h.y))
+            .max_by(|a, b| a.r.total_cmp(&b.r))
+            .expect("--fell: the tree has no trunk at that height");
+        let c = trunk.c + trunk.h * ((high - trunk.c.y) / trunk.h.y);
+        let op = Op { c: c.as_ivec3(), r: trunk.r * 1.3 + 12.0, mat: terrain::AIR, shape: chunk::SPHERE };
+        println!("--fell: a {:?} of age {:.2} at {:?} m, its trunk {:.0} cm thick, cut with a hole of radius {:.0} cm", tree.sp, tree.age, (tree.foot / 100.0).round(), trunk.r * 2.0, op.r);
+        let t = Instant::now();
+        st.edit(op);
+        falls.dug(&st, op);
+        let seconds = wait.parse::<f32>().unwrap_or(f32::MAX);
+        falls.run(seconds, &mut st, &mut r, |st, r| {
+            st.pump(r, Duration::from_millis(4));
+        });
+        wait_loaded(&mut st, &mut r);
+        r.write_bodies(&falls.poses(cam.pos));
+        println!("--fell: {:.1} s; {} still on its way down", t.elapsed().as_secs_f64(), if falls.any() { "something is" } else { "nothing is" });
+        if let Some(path) = arg::<String>(args, "--fell-save") {
+            let ops = st.ops.read().unwrap().all().to_vec();
+            let cut = felled::all();
+            let bytes = save_edits(&ops, &cut, &path).expect("save");
+            let saved = load_edits(&path).expect("load");
+            assert!(saved.0 == ops && saved.1 == cut, "the save does not read back as it was written");
+            take_edits(&mut st, &mut falls, saved);
+            wait_loaded(&mut st, &mut r);
+            println!("--fell-save: {} edits and {} cut trees in {bytes} bytes, loaded again", ops.len(), cut.len());
+        }
     }
     // Optional: `--smiley CM`: a smiling face of that radius dug into the
     // ground at the crosshair, upright as seen from the camera. (For the
