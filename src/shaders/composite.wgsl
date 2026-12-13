@@ -536,7 +536,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (foliage && ((info >> 9u) & 1u) == 0u) {
             rough = 0.95;   // a mass of leaves has no sheen of its own (it looked like plastic)
         }
-        var rc = recipe(dmat, n);
+        var rc = recipe(dmat, tn);
         if (dmat == 2u) {
             // Soil is cloddy here and trodden smooth there: evenly crumbed
             // all over, it looked like a printed pattern.
@@ -550,7 +550,12 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // the slope of the detail tilts the normal so the sun picks out
             // every grain.
             let px_cm = g1.w * 2.0 * params.cam_fwd.w / f32(params.height);
-            let d = surface_detail(rc, ring, pos, px_cm / sqrt(max(dot(n, v), 0.08)));
+            // (A piece on its way down has it where it grew, and turned as the
+            // piece is: the bark's furrows run along the trunk as it falls.)
+            var d = surface_detail(rc, ring, tpos, px_cm / sqrt(max(dot(n, v), 0.08)));
+            if (body != 0u) {
+                d = vec4<f32>(body_turn(params.bodies[body], d.xyz), d.w);
+            }
             let tilt = d.xyz - n * dot(d.xyz, n);
             ns = normalize(ns - tilt * rc.relief);
             alb *= (1.0 - rc.tone * 0.5 + rc.tone * d.w) * mix(1.0 - rc.pit, 1.0, smoothstep(0.12, 0.38, d.w));

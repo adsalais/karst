@@ -494,8 +494,11 @@ each point, so a moving piece's bark and leaves slid through it and
 blurred. Where the piece grew is its *reference position*, and the pose
 already leads back to it: each pixel of a piece carries the pose's number
 (bits 19 to 22 of the G-buffer's info, free until now), and the shading
-pass draws its textures and relief at the point the pose leads back to,
-then turns the relief as the piece is turned (`Body` in common.wgsl). No
+pass draws its textures, relief and finer detail at the point the pose
+leads back to, then turns the relief as the piece is turned (`Body` in
+common.wgsl): so a texture with a direction, such as the bark's furrows
+that run up the trunk, still runs along the trunk as it falls. (Snow and
+frost are not of the piece: they still settle on what faces up now.) No
 memory is added for it: the poses of this frame and the last are in the
 frame's parameters (2 x 16 x 48 bytes). The light and the anti-aliasing
 look a moving point's history up where that point of the piece was last
