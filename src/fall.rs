@@ -33,6 +33,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 /// A piece's mesh, chunk by chunk: the chunk, its vertices, its indices and how many
 /// of them are one-sided triangles.
+/// A piece's chunk meshes at one level: chunk, vertices, indices, one-sided indices.
 type Meshes = Vec<(IVec3, Vec<chunk::Vert>, Vec<u16>, u32)>;
 
 /// A piece no longer moves when it has been slower than this (m/s, and rad/s) for `STILL` seconds.
@@ -84,7 +85,8 @@ struct Group {
     tree: Tree,
     origin: DVec3,
     bodies: Vec<Body>,
-    made: Receiver<(Vec<Meshes>, f64)>,
+    /// For each piece, its meshes at the level of each ring.
+    made: Receiver<(Vec<Vec<(usize, Meshes)>>, f64)>,
     /// The edits near the tree when it was cut.
     ops: Vec<Op>,
     world: Option<PhysicsWorld>,
@@ -234,14 +236,21 @@ impl Falls {
                 continue;
             }
             let (tx, made) = channel();
-            let level = st.base;
+            let (level, rings) = (st.base, st.num_rings);
             let near_ops = ops.clone();
             std::thread::Builder::new()
                 .name("felled mesh".into())
                 .spawn(move || {
-                    let s = t::cell_size(level);
+                    // At the level of each ring, as the world's chunks are, each drawn
+                    // where that ring is (see `add_loose`): so a piece far off is as
+                    // coarse on its way down as when it lies, and coming to rest does
+                    // not change it. (Made only at the finest, it was drawn finer
+                    // than everything round it while it fell, and changed at rest.)
                     let t0 = std::time::Instant::now();
-                    let all: Vec<Meshes> = work.iter().map(|&k| mesh_piece(level, rec.piece_shapes(k, s), ops.clone())).collect();
+                    let all: Vec<Vec<(usize, Meshes)>> = work
+                        .iter()
+                        .map(|&k| (0..rings).map(|ring| (ring, mesh_piece(level + ring as u32, rec.piece_shapes(k, t::cell_size(level + ring as u32)), ops.clone()))).collect())
+                        .collect();
                     let _ = tx.send((all, t0.elapsed().as_secs_f64()));
                 })
                 .expect("start thread");
@@ -259,11 +268,14 @@ impl Falls {
             // 1. The meshes are there: the pieces leave the world.
             if let Ok((all, took)) = g.made.try_recv() {
                 let t0 = std::time::Instant::now();
-                let (chunks, triangles) = (all.iter().map(Vec::len).sum::<usize>(), all.iter().flatten().map(|m| m.2.len() / 3).sum::<usize>());
+                let each = || all.iter().flatten().flat_map(|r| r.1.iter());
+                let (chunks, triangles) = (each().count(), each().map(|m| m.2.len() / 3).sum::<usize>());
                 let mut boxes = Vec::new();
                 for (b, meshes) in g.bodies.iter_mut().zip(all) {
-                    for (cc, verts, idx, one_sided) in &meshes {
-                        b.meshes.extend(st.add_loose(gpu, *cc, b.slot as u32, verts, idx, *one_sided));
+                    for (ring, meshes) in &meshes {
+                        for (cc, verts, idx, one_sided) in meshes {
+                            b.meshes.extend(st.add_loose(gpu, *cc, *ring, b.slot as u32, verts, idx, *one_sided));
+                        }
                     }
                     felled::set(g.tree.id, b.piece, State::Moving, Pose::GROWN);
                     boxes.push(int_box(rec.piece_box(b.piece, &Pose::GROWN)));
