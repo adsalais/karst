@@ -943,9 +943,12 @@ pub fn blades(g: &GrassGround, level: u8) -> (Vec<Vert>, Vec<u16>) {
     // gets evenly thinner cover instead of running out part-way (which
     // showed as bare strips along chunk edges).
     let grass_cm2: f32 = g.tris.iter().map(|t| area_of(&corners(t))).sum();
+    // (The share is for a chunk of 4 cm cells: one of 1 cm cells covers a
+    // sixteenth of the ground, and gets a sixteenth of the blades.)
+    let chunk_share = (sf / 4.0).powi(2);
     // Further off (level 1) a third as many blades, each wider.
     let thin = if level == 1 { 3.2 } else { 1.0 };
-    let per_blade = (grass_cm2 / 11500.0).max(4.6) * thin;
+    let per_blade = (grass_cm2 / (11500.0 * chunk_share)).max(4.6) * thin;
     let mut blades = 0u32;
     for t in &g.tris {
         let c = corners(t);
@@ -1012,7 +1015,8 @@ fn scatter(l: u32, cc: IVec3, net: &mut Net, tris: &mut Vec<[u32; 3]>, surface_t
                 leaf_cm2 += (pb - pa).cross(pc - pa).length() * 0.5 * sf * sf;
             }
         }
-        let per_leaf = (leaf_cm2 / 4200.0).max(120.0);
+        // (For a chunk of 4 cm cells, as with the grass in `blades`.)
+        let per_leaf = (leaf_cm2 / (4200.0 * (sf / 4.0).powi(2))).max(120.0);
         for ti in 0..surface_tris {
             let t = tris[ti];
             let m = verts[t[0] as usize].mat;

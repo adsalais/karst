@@ -366,9 +366,10 @@ pub struct Streamer {
     pub taken_back_count: u64,
     /// Grass blades came or went since the last `pump`: the picture has changed.
     redraw: bool,
-    /// Columns of the finest ring that carry real grass blades (those near the camera).
-    detail_cols: HashMap<(i32, i32), u8>,
-    detail_centre: Option<(i32, i32)>,
+    /// Per ring: its columns that carry real grass blades (those near the
+    /// camera). Only rings of 4 cm cells or finer have any.
+    detail_cols: Vec<HashMap<(i32, i32), u8>>,
+    detail_centre: Vec<Option<(i32, i32)>>,
     pub loaded_chunks: usize,
     /// Triangles currently resident in the mesh pools.
     pub triangles: u64,
@@ -441,8 +442,8 @@ impl Streamer {
             taken_back: Vec::new(),
             taken_back_count: 0,
             redraw: false,
-            detail_cols: Default::default(),
-            detail_centre: None,
+            detail_cols: vec![HashMap::new(); num_rings],
+            detail_centre: vec![None; num_rings],
             loaded_chunks: 0,
             triangles: 0,
             oom_warned: false,
@@ -684,18 +685,18 @@ impl Streamer {
 
     /// The density of grass blades a chunk should have now (see `update_detail`).
     fn blades_wanted(&self, ring: usize, cx: i32, cz: i32) -> u8 {
-        if ring == 0 { self.detail_cols.get(&(cx, cz)).copied().unwrap_or(0) } else { 0 }
+        self.detail_cols[ring].get(&(cx, cz)).copied().unwrap_or(0)
     }
 
-    fn enqueue_blades(&mut self, cols: TurfColumns) {
+    fn enqueue_blades(&mut self, ring: usize, cols: TurfColumns) {
         if cols.is_empty() {
             return;
         }
         let shared = self.shared.clone();
         let mut q = shared.queue.lock().unwrap();
         for ((cx, cz), turf) in cols {
-            let key = self.priority(0, cx, cz, When::Blades);
-            q.push(Job { key, ring: 0, level: self.base, mesh: self.mesh, detail: self.blades_wanted(0, cx, cz), cx, cz, items: Vec::new(), turf, when: When::Blades });
+            let key = self.priority(ring, cx, cz, When::Blades);
+            q.push(Job { key, ring: ring as u32, level: self.base + ring as u32, mesh: self.mesh, detail: self.blades_wanted(ring, cx, cz), cx, cz, items: Vec::new(), turf, when: When::Blades });
             self.outstanding += 1;
         }
         drop(q);
@@ -799,7 +800,7 @@ impl Streamer {
             self.fade_rescan[ring + 1] = true;
         }
         self.enqueue(ring, cols, When::New);
-        self.enqueue_blades(turfs);
+        self.enqueue_blades(ring, turfs);
     }
 
     /// Recentre the rings on the camera (position in cm).
@@ -831,49 +832,66 @@ impl Streamer {
     }
 
     /// Real grass blades are only worth their memory near the camera, so
-    /// only the nearest columns of the finest ring carry them: at full
-    /// density close by (2), thinned out with wider blades further off (1).
-    /// Blades have shrunk into the ground by the outer distance, so their
-    /// coming and going does not show.
+    /// only the nearest columns carry them: at full density close by (2),
+    /// thinned out with wider blades further off (1). Blades have shrunk into
+    /// the ground by the outer distance, so their coming and going does not
+    /// show.
+    ///
+    /// Every ring of 4 cm cells or finer has them, out to the same distances
+    /// (in cm), so that where a 1 cm ring hands over to the 4 cm ring the
+    /// grass goes on alike. (They were the finest ring's alone, out to a
+    /// number of its chunks: with 1 cm cells that was 3 to 8 m, and the
+    /// 4 cm ring beyond had none, a square edge in the grass.)
     /// Returns true if any column was queued again.
     fn update_detail(&mut self) -> bool {
-        // In chunks: a column gains a level inside the first distance and
-        // only loses it again outside the second.
-        const FULL: (i32, i32) = (4, 6);
-        const THIN: (i32, i32) = (10, 12);
-        if !self.mesh || self.cell(0) > 4 {
+        let mut any = false;
+        for ring in 0..self.num_rings {
+            if self.mesh && self.cell(ring) <= 4 {
+                any |= self.update_detail_ring(ring);
+            }
+        }
+        any
+    }
+
+    fn update_detail_ring(&mut self, ring: usize) -> bool {
+        // In cm: a column gains a level inside the first distance and only
+        // loses it again outside the second. (4, 6) and (10, 12) chunks of
+        // the 4 cm ring.
+        const FULL: (i32, i32) = (1024, 1536);
+        const THIN: (i32, i32) = (2560, 3072);
+        let size = CHUNK * self.cell(ring);
+        let (full, thin) = ((FULL.0 / size, FULL.1 / size), (THIN.0 / size, THIN.1 / size));
+        let c = ((self.cam.x / size as f64).floor() as i32, (self.cam.z / size as f64).floor() as i32);
+        if self.detail_centre[ring] == Some(c) {
             return false;
         }
-        let size = (CHUNK * self.cell(0)) as f64;
-        let c = ((self.cam.x / size).floor() as i32, (self.cam.z / size).floor() as i32);
-        if self.detail_centre == Some(c) {
-            return false;
-        }
-        self.detail_centre = Some(c);
+        self.detail_centre[ring] = Some(c);
         let mut changed: Vec<(i32, i32)> = Vec::new();
-        let mut cols: Vec<(i32, i32)> = self.detail_cols.keys().copied().collect();
-        for dz in -THIN.0..=THIN.0 {
-            for dx in -THIN.0..=THIN.0 {
-                if !self.detail_cols.contains_key(&(c.0 + dx, c.1 + dz)) {
+        let mut cols: Vec<(i32, i32)> = self.detail_cols[ring].keys().copied().collect();
+        // (No further than the ring's window reaches.)
+        let reach = thin.0.min(self.width(ring) / 2 + 1);
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
+                if !self.detail_cols[ring].contains_key(&(c.0 + dx, c.1 + dz)) {
                     cols.push((c.0 + dx, c.1 + dz));
                 }
             }
         }
         for k in cols {
             let d = (k.0 - c.0).abs().max((k.1 - c.1).abs());
-            let now = self.detail_cols.get(&k).copied().unwrap_or(0);
-            let want = if d <= FULL.0 || (now == 2 && d <= FULL.1) {
+            let now = self.detail_cols[ring].get(&k).copied().unwrap_or(0);
+            let want = if d <= full.0 || (now == 2 && d <= full.1) {
                 2
-            } else if d <= THIN.0 || (now >= 1 && d <= THIN.1) {
+            } else if d <= thin.0 || (now >= 1 && d <= thin.1) {
                 1
             } else {
                 0
             };
             if want != now {
                 if want == 0 {
-                    self.detail_cols.remove(&k);
+                    self.detail_cols[ring].remove(&k);
                 } else {
-                    self.detail_cols.insert(k, want);
+                    self.detail_cols[ring].insert(k, want);
                 }
                 changed.push(k);
             }
@@ -882,16 +900,16 @@ impl Streamer {
         // or given back at once where none are wanted any more. Chunks still
         // to come get the level of the moment they are made, and are looked
         // at again when they arrive (`pump`).
-        let o = self.origins[0];
+        let o = self.origins[ring];
         let mut cols = TurfColumns::new();
         for (cx, cz) in changed {
-            let want = self.blades_wanted(0, cx, cz);
-            for y in o.y.max(0)..o.y + self.r0 {
+            let want = self.blades_wanted(ring, cx, cz);
+            for y in o.y.max(0)..o.y + self.width(ring) {
                 let cc = IVec3::new(cx, y, cz);
-                if !self.in_window(0, cc) {
+                if !self.in_window(ring, cc) {
                     continue;
                 }
-                let i = self.slot_index(0, cc);
+                let i = self.slot_index(ring, cc);
                 let Some(turf) = self.slots[i].turf.clone() else { continue };
                 if want == 0 {
                     self.drop_blades(i);
@@ -902,7 +920,7 @@ impl Streamer {
             }
         }
         let any = !cols.is_empty();
-        self.enqueue_blades(cols);
+        self.enqueue_blades(ring, cols);
         any
     }
 
@@ -1038,7 +1056,7 @@ impl Streamer {
                 changed = true;
             }
         }
-        let mut late = TurfColumns::new();
+        let mut late = vec![TurfColumns::new(); self.num_rings];
         while let Ok(res) = self.rx.try_recv() {
             self.outstanding -= 1;
             let ring = res.ring as usize;
@@ -1080,7 +1098,7 @@ impl Streamer {
                         self.drop_blades(i);
                         self.slots[i].blade_level = 0;
                     } else {
-                        late.entry((c.x, c.z)).or_default().push((cy, ver, turf));
+                        late[ring].entry((c.x, c.z)).or_default().push((cy, ver, turf));
                     }
                 }
             }
@@ -1096,7 +1114,9 @@ impl Streamer {
                 break;
             }
         }
-        self.enqueue_blades(late);
+        for (ring, cols) in late.into_iter().enumerate() {
+            self.enqueue_blades(ring, cols);
+        }
         changed |= std::mem::take(&mut self.redraw);
         self.flush(gpu) || changed
     }
