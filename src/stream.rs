@@ -38,6 +38,10 @@ const EMPTY_FAR: u8 = 63;
 /// Frames between a chunk turning out EMPTY and the layer counts taking it in.
 const NEAR_WAIT: u8 = 30;
 pub const MAX_RINGS: usize = 8;
+/// Where a ring finer than 4 cm stands in the queue: after every other
+/// ring's new chunks (their keys stay well under this), before grass blades
+/// (see `priority`).
+const FINEST_AFTER: f64 = 500.0;
 
 // ------------------------------------------------------------ allocator ---
 
@@ -711,7 +715,21 @@ impl Streamer {
         let size = (CHUNK * self.cell(ring)) as f64;
         let dx = (cx as f64 + 0.5) * size - self.cam.x;
         let dz = (cz as f64 + 0.5) * size - self.cam.z;
-        ((dx * dx + dz * dz).sqrt() / size) as f32 + if when == When::Blades { 1000.0 } else { 0.0 }
+        let far = (dx * dx + dz * dz).sqrt();
+        // A ring finer than 4 cm waits for all the others, nearest first by
+        // the 4 cm ring's chunks: it is three times the work of the 4 cm
+        // ring for each metre walked, and the 4 cm ring stands in for it and
+        // looks alike. Ahead of the others, by its own chunks, it held the
+        // 4 cm ring back: running at 7.2 m/s (`--run 7.2 --metres 120`)
+        // that ring had chunks missing within its reach for 35 % of the way,
+        // as near as 8.3 m, and the 16 cm ring showed in its place. Behind
+        // the 4 cm ring's reach only, 35 % still, as near as 17.7 m (a 1 cm
+        // job started in a lull holds a thread when the next 4 cm slab comes).
+        // Last, 8 %, nearest at 28.6 m: as with 4 cm cells the finest (7 %,
+        // 28 m). The 1 cm ring itself then misses 11 % of the way at a walk
+        // instead of 9 %.
+        let key = if self.cell(ring) < 4 { far / (CHUNK * 4) as f64 + FINEST_AFTER } else { far / size };
+        key as f32 + if when == When::Blades { 1000.0 } else { 0.0 }
     }
 
     fn enqueue(&mut self, ring: usize, cols: Columns, when: When) {
