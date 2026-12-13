@@ -69,6 +69,11 @@ impl Pose {
         self.pivot + self.rot * (p - self.pivot) + self.shift
     }
 
+    /// Where a point that is now at `p` was where the piece grew.
+    pub fn back(&self, p: Vec3) -> Vec3 {
+        self.pivot + self.rot.inverse() * (p - self.shift - self.pivot)
+    }
+
     fn grown(&self) -> bool {
         self.rot == Quat::IDENTITY && self.shift == Vec3::ZERO
     }
@@ -95,8 +100,9 @@ pub struct Record {
     joints: Arc<std::sync::OnceLock<Vec<Joint>>>,
     /// For each fine shape, the stretches that have come away and with which piece, in order.
     owner: Vec<Vec<(f32, f32, u32)>>,
-    /// The shapes of what lies, for each cell size asked for so far, each with its piece.
-    lain: Mutex<HashMap<i32, Arc<Vec<(Prim, u32)>>>>,
+    /// The shapes of what lies, for each cell size asked for so far, each with its piece
+    /// and the shape as it grew.
+    lain: Mutex<HashMap<i32, Arc<Vec<(Prim, u32, Prim)>>>>,
     /// A box round all that lies (cm), if anything does.
     bounds: Option<(Vec3, Vec3)>,
 }
@@ -275,7 +281,7 @@ impl Record {
     }
 
     /// The shapes of all that lies, where it lies, for cells `s` cm wide.
-    fn lain(&self, s: i32) -> Arc<Vec<(Prim, u32)>> {
+    fn lain(&self, s: i32) -> Arc<Vec<(Prim, u32, Prim)>> {
         if let Some(l) = self.lain.lock().unwrap().get(&s) {
             return l.clone();
         }
@@ -287,7 +293,7 @@ impl Record {
                 if let Some(piece) = self.pieces.get(owner as usize)
                     && piece.state == State::Lying
                 {
-                    out.push((moved(&part, &piece.pose), owner));
+                    out.push((moved(&part, &piece.pose), owner, part));
                 }
             });
         }
@@ -319,15 +325,28 @@ pub fn lying(s: i32, lo: Vec3, hi: Vec3, out: &mut Vec<Prim>) {
     }
 }
 
-/// The shapes `lying` gives, each with the number of its piece's rest (`rest_number`).
-pub fn lying_rests(s: i32, lo: Vec3, hi: Vec3, out: &mut Vec<(Prim, u16)>) {
+/// A shape `lying` gives, with what the mesher needs to draw it as it was while it fell.
+#[derive(Clone, Copy)]
+pub struct Rested {
+    /// The shape as it lies.
+    pub lies: Prim,
+    /// The shape as it grew, and the pose that brings it to where it lies (but for
+    /// foliage, see `moved`).
+    pub grew: Prim,
+    pub pose: Pose,
+    /// Its piece's number (`rest_number`).
+    pub number: u16,
+}
+
+/// The shapes `lying` gives, as `Rested`.
+pub fn lying_rests(s: i32, lo: Vec3, hi: Vec3, out: &mut Vec<Rested>) {
     if !any() {
         return;
     }
     let near: Vec<Arc<Record>> = ALL.read().unwrap().values().filter(|r| r.bounds.is_some_and(|(a, b)| b.cmpge(lo).all() && a.cmplt(hi).all())).cloned().collect();
     for rec in near {
-        for (p, k) in rec.lain(s).iter().filter(|l| l.0.overlaps(lo, hi)) {
-            out.push((*p, rest_number(rec.tree.id, *k as usize)));
+        for (p, k, grew) in rec.lain(s).iter().filter(|l| l.0.overlaps(lo, hi)) {
+            out.push(Rested { lies: *p, grew: *grew, pose: rec.pieces[*k as usize].pose, number: rest_number(rec.tree.id, *k as usize) });
         }
     }
 }

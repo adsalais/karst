@@ -528,7 +528,12 @@ in the G-buffer's grass weight, which a tree has not (as the bits of a
 negative half float: as its value, only numbers up to 2048 were exact). The shading and
 lighting passes find its pose in a table of them, written each frame from
 the camera (48 bytes a piece: 384 KB for all), and draw it as they draw a piece on its way
-down. Nothing is added to a vertex or a voxel. What the weather leaves
+down. Its leaves stay as they were too: the mesher makes the leaf cards of
+its twigs and masses of foliage where they grew and brings them to where
+they lie by the pose, and chooses and turns the sprigs over its crowns
+where it grew (`Rests` in chunk.rs); before, they were chosen again from
+where they lay and turned towards the sky. Nothing is added to a vertex or
+a voxel. What the weather leaves
 (snow, frost, rain), the wind and the light are the world's, as before.
 At the start view, with nothing felled (A B B A, four runs each): mesh
 4.22 / 4.30 ms, shade 2.42 / 2.47 ms, trace 4.36 / 4.34 ms, before /
