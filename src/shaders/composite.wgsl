@@ -313,6 +313,8 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         // The material whose relief and sheen the pixel shows: at a border
         // between two grounds, the one that wins there (see below).
         var dmat = mat;
+        // How far fallen leaves on stone smooth its fine grain (see below).
+        var leaf_smooth = 0.0;
         var grassy = select(0.0, 1.0, mat == 1u);
         let foliage = mat == 14u || mat == 15u;
         if (params.mode == 1u) {
@@ -511,11 +513,15 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // Nor has it the relief of what it lies on, as far as it hides it,
                     // nor its sheen where it hides most.
                     ns = normalize(mix(ns, n, hidden * 0.85));
-                    if (hidden > 0.5) {
-                        // On stone, no fine grain at all: the litter's crumbs and
-                        // pits (20) made the leaves on a boulder look like soil,
-                        // grainy and dark. (41 has no recipe: no relief, no tone.)
-                        dmat = select(20u, 41u, mat == 3u || mat == 4u || mat == 12u);
+                    if (mat == 3u || mat == 4u || mat == 12u) {
+                        // On stone the grain stays the stone's, smoothed as far as
+                        // the leaves hide it. (Taking the litter's where they hid
+                        // more than half, its crumbs and pits made the top of a
+                        // boulder look like soil, grainy and dark; taking none
+                        // there, the grain stopped at a line across the stone.)
+                        leaf_smooth = hidden;
+                    } else if (hidden > 0.5) {
+                        dmat = 20u;
                     }
                 }
             }
@@ -606,6 +612,9 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             rough = 0.95;   // a mass of leaves has no sheen of its own (it looked like plastic)
         }
         var rc = recipe(dmat, tn);
+        rc.relief *= 1.0 - 0.8 * leaf_smooth;
+        rc.tone *= 1.0 - 0.8 * leaf_smooth;
+        rc.pit *= 1.0 - leaf_smooth;
         if (dmat == 2u) {
             // Soil is cloddy here and trodden smooth there: evenly crumbed
             // all over, it looked like a printed pattern.
