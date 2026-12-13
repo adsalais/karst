@@ -620,10 +620,12 @@ struct Joint {
     at_b: f32,
 }
 
-/// The joints a tree has by its growing that `Net::touching` does not see: a bough
-/// that starts a little way off the limb it grows from, a twig that starts inside a
-/// mass of foliage. Each set of sticks that holds to nothing in the ground is joined
-/// to the stick nearest to it, until the whole tree holds: only a cut parts it.
+/// The joints a tree has by its growing that `Net::touching` does not see. There
+/// should be none: every stick starts on the wood it grows from (the rule at the top
+/// of trees.rs). This is the guard should a gap come back (a bough a little way off
+/// the limb it grows from): each set of sticks that holds to nothing in the ground is
+/// joined to the stick nearest to it, until the whole tree holds, so that only a cut
+/// parts it.
 fn grown_joints(tree: &Tree, fine: &[Prim]) -> Vec<Joint> {
     let mut net = Net { tree, fine, parts: Vec::new(), of_stick: vec![(0, 0); fine.len()], near: HashMap::new() };
     for (i, p) in fine.iter().enumerate() {
@@ -881,14 +883,27 @@ mod tests {
             let rec = Record::new(tree(sp, 4321, if sp == Species::Birch { 0.45 } else { 1.0 }), Vec::new());
             let (stick, c) = trunk(&rec, 150.0);
             let hole = |at: Vec3, r: f32| Op { c: at.as_ivec3(), r, mat: t::AIR, shape: t::SPHERE };
-            let through = come_away(&rec, &[hole(c, stick.r * 1.3 + 12.0)], false);
-            let heavy: Vec<f32> = through.iter().map(|segs| segs.iter().map(|s| weight(&rec.fine[s.prim as usize], s.t1 - s.t0)).sum::<f32>()).filter(|&m| m >= LEAST).collect();
-            assert_eq!(heavy.len(), 1, "{sp:?}: {} pieces of some weight come away, not one", heavy.len());
+            let r = stick.r * 1.3 + 12.0;
+            let through = come_away(&rec, &[hole(c, r)], false);
+            let mass = |segs: &Vec<Seg>| segs.iter().map(|s| weight(&rec.fine[s.prim as usize], s.t1 - s.t0)).sum::<f32>();
+            let mut through: Vec<Vec<Seg>> = through.into_iter().filter(|segs| mass(segs) >= LEAST).collect();
+            through.sort_by(|a, b| mass(b).total_cmp(&mass(a)));
+            assert!(!through.is_empty(), "{sp:?}: nothing of some weight came away");
+            let heavy: Vec<f32> = through.iter().map(mass).collect();
+            // The top comes away as one piece. Another can only be a bough that grows
+            // from the trunk inside the hole, cut off at its base by the same hole.
+            for (k, segs) in through.iter().enumerate().skip(1) {
+                let cut_in_hole = segs.iter().any(|s| {
+                    let p = &rec.fine[s.prim as usize];
+                    s.t0 > 0.0 && (p.c + p.h * s.t0 - c).length() <= r + p.r + 2.0
+                });
+                assert!(cut_in_hole && heavy[k] < heavy[0] * 0.25, "{sp:?}: a second piece of {} kg came away (the top is {} kg), and not cut in the hole", heavy[k], heavy[0]);
+            }
             // Most of the tree's wood and foliage is above a metre and a half.
             let all: f32 = rec.fine.iter().map(|p| weight(p, 1.0)).sum();
             assert!(heavy[0] > all * 0.35, "{sp:?}: only {} kg of {all} came away", heavy[0]);
             // What came away is above the cut, and what stands of the trunk is below it.
-            let segs = through.iter().max_by_key(|s| s.len()).unwrap();
+            let segs = &through[0];
             let cut_stick = segs.iter().filter(|s| s.t0 > 0.0 || s.t1 < 1.0).count();
             assert!(cut_stick >= 1, "{sp:?}: no stick was cut in two");
             for s in segs.iter().filter(|s| t::is_stick(rec.fine[s.prim as usize].shape)) {
