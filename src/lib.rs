@@ -20,6 +20,8 @@
 //!
 //! Options
 //!   --ring 16|32|64     ring width in chunks (detail distance vs memory), default 32
+//!   --fine-ring 16|32|64  width of the finest ring alone, at most --ring. Default: 16 with
+//!                       --base 0 (1 cm cells, under a pixel from 5 m), otherwise as --ring
 //!   --rings N           number of rings (view distance), default 5
 //!   --base 0|1|2        finest cell size: 1, 4 or 16 cm. Default 1 (4 cm)
 //!   --voxels            the previous demo: 1 cm voxels, ray traced only, no mesh
@@ -117,6 +119,8 @@ struct Settings {
     exposure: f32,
     rings: usize,
     ring_chunks: i32,
+    /// Width of the finest ring in chunks (`--fine-ring`).
+    fine_chunks: i32,
     base: u32,
     mesh: bool,
     /// Show the pure voxel view instead of the smooth mesh.
@@ -992,16 +996,16 @@ impl ApplicationHandler for App {
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         let size = window.inner_size();
         let instance = make_instance(|| wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(el.owned_display_handle())));
-        let (n, r) = (self.settings.rings, self.settings.ring_chunks);
+        let (n, r0, r) = (self.settings.rings, self.settings.fine_chunks, self.settings.ring_chunks);
         let renderer = pollster::block_on(Renderer::new(
             instance,
             Some(window.clone()),
             size.width.max(1),
             size.height.max(1),
-            Streamer::grid_words(n, r),
+            Streamer::grid_words(n, r0, r),
         ));
         start_gpu_gen(&renderer);
-        let streamer = Streamer::new(n, r, self.settings.base, self.settings.mesh, &renderer);
+        let streamer = Streamer::new(n, r0, r, self.settings.base, self.settings.mesh, &renderer);
         self.walker.share_ops(streamer.ops.clone());
         self.shelter.share_ops(streamer.ops.clone());
         self.streamer = Some(streamer);
@@ -1367,6 +1371,7 @@ pub fn run(scene: Scene) {
         exposure: 0.7,
         rings: 0,
         ring_chunks: 0,
+        fine_chunks: 0,
         base: 0,
         mesh: !args.iter().any(|a| a == "--voxels"),
         voxel_view: args.iter().any(|a| a == "--voxel-view"),
@@ -1407,6 +1412,11 @@ pub fn run(scene: Scene) {
     settings.base = arg(&args, "--base").unwrap_or(if settings.mesh { 1 } else { 0 });
     settings.rings = arg(&args, "--rings").unwrap_or(if settings.mesh { 5 } else { 6 });
     settings.ring_chunks = arg(&args, "--ring").unwrap_or(32);
+    // A 1 cm finest ring as wide as the others (±10 m) holds some 5 000
+    // chunks and 21 M triangles, for cells that are under a pixel from 5 m
+    // on: in the mesh view it is 16 chunks wide (±5 m) unless told otherwise.
+    let fine_default = if settings.mesh && settings.base == 0 { 16.min(settings.ring_chunks) } else { settings.ring_chunks };
+    settings.fine_chunks = arg(&args, "--fine-ring").unwrap_or(fine_default);
     assert!(settings.base + settings.rings as u32 <= 7, "--base + --rings must be at most 7");
     if let Some(s) = floats(&args, "--sun")
         && s.len() == 2 {
@@ -1548,12 +1558,12 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
     let w: u32 = arg(args, "--width").unwrap_or(1280);
     let h: u32 = arg(args, "--height").unwrap_or(720);
     let spp: u32 = arg(args, "--spp").unwrap_or(64);
-    let (n, rc) = (settings.rings, settings.ring_chunks);
+    let (n, r0, rc) = (settings.rings, settings.fine_chunks, settings.ring_chunks);
 
     let instance = make_instance(wgpu::InstanceDescriptor::new_without_display_handle_from_env);
-    let mut r = pollster::block_on(Renderer::new(instance, None, w, h, Streamer::grid_words(n, rc)));
+    let mut r = pollster::block_on(Renderer::new(instance, None, w, h, Streamer::grid_words(n, r0, rc)));
     start_gpu_gen(&r);
-    let mut st = Streamer::new(n, rc, settings.base, settings.mesh, &r);
+    let mut st = Streamer::new(n, r0, rc, settings.base, settings.mesh, &r);
 
     let t0 = Instant::now();
     st.set_camera(cam.pos);

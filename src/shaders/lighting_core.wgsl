@@ -15,7 +15,8 @@
 // camera rays as well (the pure voxel look).
 //
 // The world is a set of nested rings around the camera. Ring L has cells of
-// 4^L cm and is `ring_chunks` chunks (of 64^3 cells) wide. All ray maths is
+// 4^L cm and is `rings[L].chunks` chunks (of 64^3 cells) wide: `ring_chunks`,
+// except the finest, which can be narrower. All ray maths is
 // done in the *current ring's cell coordinates* (0 .. ring width), so numbers
 // stay small and exact no matter where in the world the camera is.
 //
@@ -38,6 +39,16 @@ struct Node {
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
+
+// The first grid word of ring L: the finest ring's slots come first.
+fn grid_base(L: u32) -> u32 {
+    if (L == 0u) {
+        return 0u;
+    }
+    let f = params.rings[0].chunks;
+    let R = params.ring_chunks;
+    return f * f * f + (L - 1u) * R * R * R;
+}
 @group(0) @binding(1) var<storage, read> nodes: array<Node>;
 @group(0) @binding(2) var<storage, read> mats: array<u32>;
 @group(0) @binding(3) var<storage, read> grid: array<u32>;
@@ -228,7 +239,7 @@ fn ray_begin(o: vec3<f32>, ring: u32, rd_in: vec3<f32>, lod: f32, max_steps: u32
     ray_inv = 1.0 / ray_rd;
     ray_ring = ring;
     ray_ring_origin = params.rings[ring].origin;
-    ray_grid_base = ring * params.ring_chunks * params.ring_chunks * params.ring_chunks;
+    ray_grid_base = grid_base(ring);
     ray_o = o;
     ray_t = 0.0;
     ray_pos = o;
@@ -251,8 +262,8 @@ fn ray_step() {
         return;
     }
     ray_steps -= 1u;
-    let R = params.ring_chunks;
     let L = ray_ring;
+    let R = params.rings[L].chunks;
     let t = ray_t;
     let lod = ray_lod;
     // All sizes are powers of two, so the cell holding `pos` at every
@@ -332,7 +343,7 @@ fn ray_step() {
         ray_t = t * 0.25;
         ray_ring = L + 1u;
         ray_ring_origin = params.rings[L + 1u].origin;
-        ray_grid_base = (L + 1u) * R * R * R;
+        ray_grid_base = grid_base(L + 1u);
         ray_have = 0u;
         ray_pos = ray_o + ray_rd * (ray_t + 0.004);
         return;

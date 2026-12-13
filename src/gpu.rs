@@ -22,7 +22,8 @@ pub struct RingU {
     pub cell: f32,
     /// World chunk coordinate of the window's minimum corner.
     pub origin: [i32; 3],
-    pub _pad0: u32,
+    /// Width of this ring in chunks.
+    pub chunks: u32,
     /// Converts a position in this ring to the next coarser one: p / 4 + to_next.
     pub to_next: [f32; 3],
     /// Distance (cm) at which this ring hands over to the next coarser one; 0 = never.
