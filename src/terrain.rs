@@ -840,6 +840,12 @@ impl Prim {
     }
 
     /// Signed distance to the surface (approximate), negative inside.
+    /// A twig with no thickness: there for the leaves on it (`chunk::twig_leaves`)
+    /// where the cells are too coarse to draw it, and never made into voxels.
+    pub fn ghost(&self) -> bool {
+        is_stick(self.shape) && self.r <= 0.0
+    }
+
     pub fn dist(&self, p: Vec3) -> f32 {
         let d = p - self.c;
         let h = self.h;

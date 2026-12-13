@@ -144,6 +144,10 @@ impl Bins {
         let mut lists = vec![Vec::new(); Self::NB * Self::NB * Self::NB];
         let last = (PAD - 1) as f32;
         for (i, op) in ops.iter().enumerate() {
+            // (A twig with no thickness is not near anything: see `Prim::ghost`.)
+            if op.ghost() {
+                continue;
+            }
             let (bc, bh) = op.bounds();
             // In cells of the chunk, with the two cells of reach and one to spare.
             let lo = ((bc - bh) / sf - o.as_vec3() - 3.5).floor();
@@ -253,7 +257,7 @@ fn mask_of(l: u32, cc: IVec3, tile: &Tile, my_ops: &[Prim]) -> Mask {
     }
 
     // 2. Features and edits, in order, as vertical spans per column.
-    for op in my_ops {
+    for op in my_ops.iter().filter(|op| !op.ghost()) {
         let c = op.c;
         let (bc, bh) = op.bounds();
         let x0 = (((bc.x - bh.x) / sf - 0.5).ceil() as i32).max(o.x);
