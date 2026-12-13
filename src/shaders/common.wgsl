@@ -77,6 +77,24 @@ fn anything_falling() -> bool {
     return params.bodies[0].r0.w > 0.0;
 }
 
+// The piece of a felled tree at rest a pixel is part of goes in the G-buffer's
+// grass weight (`nrm.w`, a half float), which a tree has not, and which is never
+// negative: as a negative half float whose bits are the number (from the smallest
+// normal one up, so none is lost on the way). As the value itself, only the
+// numbers up to 2048 were exact. Its pose is `rests[k]`, in the lighting's and
+// shading's bindings.
+fn rest_to_grass(k: u32) -> f32 {
+    return unpack2x16float(0x8400u + k - 1u).x;
+}
+
+// And back (0: none).
+fn rest_of(grass_w: f32) -> u32 {
+    if (grass_w >= 0.0) {
+        return 0u;
+    }
+    return (pack2x16float(vec2<f32>(grass_w, 0.0)) & 0xffffu) - 0x8400u + 1u;
+}
+
 fn body_of(info: u32) -> u32 {
     return (info >> 19u) & 15u;
 }

@@ -224,6 +224,9 @@ pub struct Renderer {
     verts_buf: wgpu::Buffer,
     idx_buf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
+    /// See `write_rest_poses` and `write_rests`.
+    rests_buf: wgpu::Buffer,
+    chunk_rests_buf: wgpu::Buffer,
     /// The poses of what is on its way down, this frame and last (see `write_bodies`).
     bodies: [[f32; 12]; BODIES],
     prev_bodies: [[f32; 12]; BODIES],
@@ -407,6 +410,7 @@ impl Renderer {
                 storage_entry(8, cs, true),
                 storage_entry(9, cs, false),
                 storage_entry(14, cs, false),
+                storage_entry(17, cs, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 10,
                     visibility: cs,
@@ -512,14 +516,18 @@ impl Renderer {
         let pixel_queue = Self::make_queue(&device, width, height);
         let detail = Self::make_detail(&device, &queue);
         let cloud_noise = Self::make_cloud_noise(&device, &queue);
+        // The pieces of felled trees at rest: where each lies (see `write_rest_poses`),
+        // and which of them each chunk's vertices are marked with (`write_rests`).
+        let rests_buf = buffer("rest poses", crate::felled::RESTS as u64 * 48, wgpu::BufferUsages::STORAGE | dst);
+        let chunk_rests_buf = buffer("chunk rests", slots as u64 * crate::chunk::RESTS_PER_CHUNK as u64 * 4, wgpu::BufferUsages::STORAGE | dst);
         let compute_bg = Self::make_compute_bgs(
-            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &accum_buf, &gbuffer, &hist, &pixel_queue, &detail, &cloud_noise,
+            &device, &compute_bgl, &params_buf, &nodes_buf, &mats_buf, &grid_buf, &accum_buf, &gbuffer, &hist, &pixel_queue, &detail, &cloud_noise, &rests_buf,
         );
 
         // Mesh -> G-buffer pipeline.
         let mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mesh bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT)],
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT), storage_entry(1, wgpu::ShaderStages::VERTEX, true), storage_entry(2, wgpu::ShaderStages::VERTEX, true)],
         });
         let mesh_module = shader_module(&device, "mesh", shader(&[include_str!("shaders/mesh.wgsl")]));
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -610,7 +618,7 @@ impl Renderer {
         let mesh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh bg"),
             layout: &mesh_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: chunk_rests_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: rests_buf.as_entire_binding() }],
         });
 
         // Running water, out of a volume: see water_vol.wgsl.
@@ -775,6 +783,8 @@ impl Renderer {
             verts_buf,
             idx_buf,
             inst_buf,
+            rests_buf,
+            chunk_rests_buf,
             bodies: [STILL_BODY; BODIES],
             prev_bodies: [STILL_BODY; BODIES],
             vol_tex,
@@ -935,6 +945,7 @@ impl Renderer {
         queue: &[wgpu::Buffer; 2],
         detail: &([wgpu::TextureView; 3], wgpu::Sampler),
         cloud_noise: &wgpu::TextureView,
+        rests: &wgpu::Buffer,
     ) -> [wgpu::BindGroup; 2] {
         fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
@@ -961,6 +972,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(&detail.1) },
                     wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(cloud_noise) },
                     wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&g.water) },
+                    e(17, rests),
                 ],
             })
         };
@@ -1059,6 +1071,7 @@ impl Renderer {
             &self.pixel_queue,
             &self.detail,
             &self.cloud_noise,
+            &self.rests_buf,
         );
         if let Some(s) = &mut self.surface {
             s.bg = Self::make_blit_bg(&self.device, &s.bgl, &self.params_buf, &self.accum_buf, &self.gbuffer, &self.shelter_buf, &self.menu_buf);
@@ -1190,6 +1203,25 @@ impl Renderer {
         self.prev_bodies = self.bodies;
         self.bodies = *poses;
     }
+    /// Where each piece of a felled tree at rest lies, from the camera, by its number
+    /// (`felled::rest_poses`): for the shading pass, which draws its textures where it grew.
+    pub fn write_rest_poses(&self, poses: &[[f32; 12]]) {
+        let n = poses.len().min(crate::felled::RESTS);
+        if n > 1 {
+            self.queue.write_buffer(&self.rests_buf, 0, bytemuck::cast_slice(&poses[..n]));
+        }
+    }
+
+    /// Which pieces at rest the vertices of the chunk in `slot` are marked with
+    /// (`ChunkMesh::rests`). Only a chunk with marks reads its list.
+    pub fn write_rests(&self, slot: usize, rests: &[u16]) {
+        let mut list = [0u32; crate::chunk::RESTS_PER_CHUNK];
+        for (l, &r) in list.iter_mut().zip(rests) {
+            *l = r as u32;
+        }
+        self.queue.write_buffer(&self.chunk_rests_buf, (slot * crate::chunk::RESTS_PER_CHUNK * 4) as u64, bytemuck::cast_slice(&list));
+    }
+
     pub fn write_instance(&self, slot: usize, data: [i32; 4]) {
         self.queue.write_buffer(&self.inst_buf, slot as u64 * 16, bytemuck::cast_slice(&data));
     }

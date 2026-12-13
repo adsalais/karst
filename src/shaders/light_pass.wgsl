@@ -896,12 +896,16 @@ fn pixel_surface(lp: vec2<u32>) {
             s.n = gn.xyz;
             s.foliage = (info & 0xffu) == 14u || (info & 0xffu) == 15u;
             s.crown = s.foliage && ((info >> 9u) & 1u) == 0u;
-            // (A piece on its way down has its relief where it grew: see `Body`.)
+            // (A piece of a felled tree has its relief where it grew: see `Body`.)
             let body = body_of(info);
-            if (body == 0u) {
+            let rest = rest_of(gn.w);
+            if (body == 0u && rest == 0u) {
                 s.ns = bumped(info & 0xffu, ring, s.pos, s.n, length(g.xyz));
             } else {
-                let b = params.bodies[body];
+                var b = rests[rest];
+                if (body != 0u) {
+                    b = params.bodies[body];
+                }
                 s.ns = body_turn(b, bumped(info & 0xffu, ring, r.cam + body_back(b, g.xyz) / r.cell, body_turn_back(b, s.n), length(g.xyz)));
             }
             s.lift = select(0.75, 0.05, hard);

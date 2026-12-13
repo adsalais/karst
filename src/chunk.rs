@@ -53,6 +53,8 @@ pub struct ChunkData {
     /// Its blades of grass, a mesh of their own (two-sided), at density `blade_level`.
     pub blades: (Vec<Vert>, Vec<u16>),
     pub blade_level: u8,
+    /// See `ChunkMesh::rests`.
+    pub rests: Vec<u16>,
 }
 
 /// The grass-covered part of a chunk's surface, as `blades` wants it: the
@@ -81,6 +83,9 @@ pub struct ChunkMesh {
     pub one_sided: u32,
     /// See `ChunkData::grass`.
     pub grass: Option<GrassGround>,
+    /// The pieces of felled trees at rest in it whose vertices are marked (`tag_rests`):
+    /// their numbers (`felled::rest_number`), by the mark less one.
+    pub rests: Vec<u16>,
 }
 
 pub use crate::terrain::{BOX, SPHERE};
@@ -1304,7 +1309,7 @@ fn compact(net: &Net, nv: usize, tris: &[[u32; 3]], inside_out: &[bool], keep_bo
     // of loading in a wood, and chunks, foliage with them, came that much later to a runner.)
     let one_sided = idx.len() as u32;
     idx.extend(both_sides);
-    ChunkMesh { verts: out, idx, n_base, one_sided, grass: None }
+    ChunkMesh { verts: out, idx, n_base, one_sided, grass: None, rests: Vec::new() }
 }
 
 /// Surface nets: one vertex per grid cube that the surface passes through,
@@ -1332,6 +1337,72 @@ fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
 
 pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> ChunkMesh {
     let my_ops = timed(3, || local_prims(l, cc, tile, ops));
+    let mut mesh = mesh_shapes(l, cc, tile, cols, &my_ops);
+    tag_rests(l, cc, &my_ops, &mut mesh);
+    mesh
+}
+
+/// How many pieces at rest one chunk's vertices can tell apart (see `tag_rests`); any
+/// more are drawn with the world's textures.
+pub const RESTS_PER_CHUNK: usize = 8;
+
+/// Mark the vertices of the felled trees that lie in the chunk, so that their textures
+/// are drawn where they grew, as they were while they fell: lying, a trunk's furrows run
+/// along it and not up. Each tree vertex nearest to a shape of a piece at rest gets the
+/// place of that piece in the chunk's list (`ChunkMesh::rests`), from 1, in the spare
+/// number of its normal (which only the ground, grass and water use). See
+/// `felled::rest_number` and `vs` in mesh.wgsl.
+fn tag_rests(l: u32, cc: IVec3, my_ops: &[Prim], mesh: &mut ChunkMesh) {
+    if !crate::felled::any() || mesh.verts.is_empty() {
+        return;
+    }
+    let s = t::cell_size(l);
+    let o = cc * CHUNK - IVec3::ONE;
+    let (lo, hi) = (((o - 2) * s).as_vec3(), ((o + IVec3::splat(PAD as i32 + 2)) * s).as_vec3());
+    let mut rests = Vec::new();
+    crate::felled::lying_rests(s, lo, hi, &mut rests);
+    if rests.is_empty() {
+        return;
+    }
+    // Which of the chunk's shapes are of a piece at rest, and of which.
+    let of: Vec<u16> = my_ops.iter().map(|p| rests.iter().find(|r| r.0 == *p).map_or(0, |r| r.1)).collect();
+    if of.iter().all(|&n| n == 0) {
+        return;
+    }
+    let bins = Bins::new(l, o, my_ops);
+    let sf = s as f32;
+    let corner = (cc * CHUNK).as_vec3();
+    for v in mesh.verts.iter_mut() {
+        if !matches!(v.mat as u8, t::BARK | t::LEAVES | t::NEEDLES | t::TWIG | t::BIRCH | t::BIRCH_TWIG | t::PINE_BARK) {
+            continue;
+        }
+        let p = Vec3::from_array(v.pos.map(|c| c as f32)) / 256.0 - 4.0;
+        let cell = (p.floor() + 1.0).clamp(Vec3::ZERO, Vec3::splat((PAD - 1) as f32)).as_uvec3();
+        let at = (corner + p) * sf;
+        let nearest = bins
+            .at(cell.x as usize, cell.y as usize, cell.z as usize)
+            .iter()
+            .filter(|&&i| my_ops[i as usize].mat != t::AIR)
+            .map(|&i| (my_ops[i as usize].dist(at), i))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, i)) = nearest else { continue };
+        let n = of[i as usize];
+        if n == 0 {
+            continue;
+        }
+        let k = match mesh.rests.iter().position(|&r| r == n) {
+            Some(k) => k,
+            None if mesh.rests.len() < RESTS_PER_CHUNK => {
+                mesh.rests.push(n);
+                mesh.rests.len() - 1
+            }
+            None => continue,
+        };
+        v.n[3] = k as i8 + 1;
+    }
+}
+
+fn mesh_shapes(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim]) -> ChunkMesh {
     // Where there are masses of broadleaf foliage, the mesh is made in two
     // parts: everything without them (so that the trunk, boughs and twigs
     // they hide have a surface of their own, to be seen when the leaves have
@@ -1529,7 +1600,7 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
         Mask::Solid => return None,
     };
     let (nodes, mats) = cols.as_ref().and_then(|cols| timed(2, || tree_build(l, cc, tile, cols, ops))).unwrap_or_default();
-    let ChunkMesh { mut verts, mut idx, one_sided, grass, .. } = match &cols {
+    let ChunkMesh { mut verts, mut idx, one_sided, grass, rests, .. } = match &cols {
         Some(cols) if mesh => mesh_chunk(l, cc, tile, cols, ops),
         _ => Default::default(),
     };
@@ -1546,7 +1617,7 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
             water = wi.len() as u32;
         }
     }
-    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided, water, grass, blades, blade_level: detail })
+    (!nodes.is_empty() || !idx.is_empty()).then_some(ChunkData { nodes, mats, verts, idx, one_sided, water, grass, blades, blade_level: detail, rests })
 }
 
 /// The generated river over one column of chunks, at the corners of its

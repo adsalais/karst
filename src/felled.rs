@@ -95,8 +95,8 @@ pub struct Record {
     joints: Arc<std::sync::OnceLock<Vec<Joint>>>,
     /// For each fine shape, the stretches that have come away and with which piece, in order.
     owner: Vec<Vec<(f32, f32, u32)>>,
-    /// The shapes of what lies, for each cell size asked for so far.
-    lain: Mutex<HashMap<i32, Arc<Vec<Prim>>>>,
+    /// The shapes of what lies, for each cell size asked for so far, each with its piece.
+    lain: Mutex<HashMap<i32, Arc<Vec<(Prim, u32)>>>>,
     /// A box round all that lies (cm), if anything does.
     bounds: Option<(Vec3, Vec3)>,
 }
@@ -275,7 +275,7 @@ impl Record {
     }
 
     /// The shapes of all that lies, where it lies, for cells `s` cm wide.
-    fn lain(&self, s: i32) -> Arc<Vec<Prim>> {
+    fn lain(&self, s: i32) -> Arc<Vec<(Prim, u32)>> {
         if let Some(l) = self.lain.lock().unwrap().get(&s) {
             return l.clone();
         }
@@ -287,7 +287,7 @@ impl Record {
                 if let Some(piece) = self.pieces.get(owner as usize)
                     && piece.state == State::Lying
                 {
-                    out.push(moved(&part, &piece.pose));
+                    out.push((moved(&part, &piece.pose), owner));
                 }
             });
         }
@@ -315,8 +315,72 @@ pub fn apply(tree: &Tree, out: &mut Vec<Prim>, first: usize) {
 pub fn lying(s: i32, lo: Vec3, hi: Vec3, out: &mut Vec<Prim>) {
     let near: Vec<Arc<Record>> = ALL.read().unwrap().values().filter(|r| r.bounds.is_some_and(|(a, b)| b.cmpge(lo).all() && a.cmplt(hi).all())).cloned().collect();
     for rec in near {
-        out.extend(rec.lain(s).iter().filter(|p| p.overlaps(lo, hi)));
+        out.extend(rec.lain(s).iter().map(|l| l.0).filter(|p| p.overlaps(lo, hi)));
     }
+}
+
+/// The shapes `lying` gives, each with the number of its piece's rest (`rest_number`).
+pub fn lying_rests(s: i32, lo: Vec3, hi: Vec3, out: &mut Vec<(Prim, u16)>) {
+    if !any() {
+        return;
+    }
+    let near: Vec<Arc<Record>> = ALL.read().unwrap().values().filter(|r| r.bounds.is_some_and(|(a, b)| b.cmpge(lo).all() && a.cmplt(hi).all())).cloned().collect();
+    for rec in near {
+        for (p, k) in rec.lain(s).iter().filter(|l| l.0.overlaps(lo, hi)) {
+            out.push((*p, rest_number(rec.tree.id, *k as usize)));
+        }
+    }
+}
+
+/// How many pieces at rest can be told apart in the picture, the first number
+/// (0) being none. A piece at rest is voxels like the rest of the world, but its
+/// textures are drawn where it grew, like those of a piece on its way down: its
+/// vertices carry its number (see `tag_rests` in chunk.rs), and the shading pass
+/// finds its pose by it (`rest_poses`). Through the mesh pass it shares 13 bits with
+/// the number of a piece on its way down (1 to 15), hence 8191 - 15 numbers; through
+/// the G-buffer it goes as the bits of a negative half float (see `rest_to_grass` in
+/// common.wgsl). The table of poses is 48 bytes a number.
+pub const RESTS: usize = 8192 - 15;
+
+/// The pieces that have been given a number, in order (the first is none).
+static RESTED: LazyLock<Mutex<(Vec<(u64, usize)>, HashMap<(u64, usize), u16>)>> = LazyLock::new(|| Mutex::new((vec![(0, usize::MAX)], HashMap::new())));
+
+/// The number of piece `k` of tree `id` among the pieces at rest, given the first time it
+/// is asked for and kept: 0 once all are taken (its textures are then the world's).
+pub fn rest_number(id: u64, k: usize) -> u16 {
+    let mut r = RESTED.lock().unwrap();
+    if let Some(&n) = r.1.get(&(id, k)) {
+        return n;
+    }
+    if r.0.len() >= RESTS {
+        return 0;
+    }
+    let n = r.0.len() as u16;
+    r.0.push((id, k));
+    r.1.insert((id, k), n);
+    n
+}
+
+/// Where each numbered piece lies, from the camera, as `fall::Falls::poses` gives the
+/// pieces on their way down: a point of it that was at `p` from the camera where it
+/// grew is at `m * p + d` (the rows of `m`, each followed by its part of `d`, cm).
+/// As many as have been numbered; the first is none.
+pub fn rest_poses(cam: glam::DVec3) -> Vec<[f32; 12]> {
+    let keys = RESTED.lock().unwrap().0.clone();
+    let all = ALL.read().unwrap();
+    keys.iter()
+        .map(|&(id, k)| {
+            let Some(piece) = all.get(&id).and_then(|r| r.pieces.get(k)).filter(|p| p.state == State::Lying) else {
+                return crate::gpu::STILL_BODY;
+            };
+            let pose = &piece.pose;
+            let o = (pose.pivot.as_dvec3() - cam).as_vec3();
+            let m = glam::Mat3::from_quat(pose.rot);
+            let d = o + pose.shift - m * o;
+            let (r0, r1, r2) = (m.row(0), m.row(1), m.row(2));
+            [r0.x, r0.y, r0.z, d.x, r1.x, r1.y, r1.z, d.y, r2.x, r2.y, r2.z, d.z]
+        })
+        .collect()
 }
 
 fn store(rec: Record) {
