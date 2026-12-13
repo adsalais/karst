@@ -115,6 +115,11 @@ Decided against, for the picture:
 - The sky's whole powers (`pow(x, 8.0)` and the like) written as
   multiplications: nothing measurable, 0.05 % of the pixels change by one
   level, and it reads worse.
+- The snow's open-sky value (under trees) smoothed for each screen pixel
+  in the shading pass: 1.0 ms more there on a snowy view under trees, even
+  skipped in the open; 0.6 ms over 5 x 5 taps, with grainier edges. It is
+  done once per lighting pixel in the denoiser's first pass instead
+  (`open_prefilter`, 0.3 ms).
 - The sky's per-frame constants worked out on the CPU: not made. The formulas
   would be written twice, or new uniform fields added, for a few operations a
   pixel.
