@@ -122,6 +122,35 @@ fn local_prims(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Vec<Prim> {
     tile.feats.iter().copied().chain(ops.iter().map(Op::prim)).filter(|p| p.overlaps(lo, hi)).collect()
 }
 
+/// The shapes a chunk's leaf cards come from (`twig_leaves`): its own, and
+/// the masses of foliage further off, in the same order. The twigs of a
+/// mass's cards end up to 22 cm outside it, and a card is made by the chunk
+/// its foot is in. (Known only to the chunks within two cells of it, at 1 cm
+/// the chunks just outside a bush did not know of it, and its outermost
+/// leaves were not made there: they went as one came near and the 1 cm ring
+/// took over. Not in `local_prims`, which decides a chunk's voxels: there
+/// the masses further off made a load at `--ring 16` 4.6 to 5.9 s instead
+/// of 4.2 to 4.4, for nothing; kept apart, 4.1 to 4.3 against 4.2 to 4.7.)
+fn card_prims(l: u32, cc: IVec3, tile: &Tile, ops: &[Op]) -> Vec<Prim> {
+    let s = t::cell_size(l);
+    let o = cc * CHUNK - IVec3::ONE;
+    let (lo, hi) = (((o - 2) * s).as_vec3(), ((o + IVec3::splat(PAD as i32 + 2)) * s).as_vec3());
+    let reach = Vec3::splat(CARD_REACH);
+    tile.feats
+        .iter()
+        .copied()
+        .chain(ops.iter().map(Op::prim))
+        .filter(|p| p.overlaps(lo, hi) || (shade_kind(p.mat).is_some() && p.overlaps(lo - reach, hi + reach)))
+        .collect()
+}
+
+/// What a chunk's leaf cards are made from: `card_prims`, and the pieces at
+/// rest among them (indexed as they are).
+struct Cards<'a> {
+    ops: &'a [Prim],
+    rests: Option<&'a Rests<'a>>,
+}
+
 /// Which shapes can matter where in a padded chunk: for each block of
 /// `Bins::B`^3 cells, the shapes (by index, in order) whose bounding box
 /// comes within two cells of it. A tree is thousands of shapes, and a point
@@ -520,6 +549,7 @@ const C: usize = PAD - 1;
 /// The vertices of a chunk's surface net, with what later steps need to know
 /// about each. `outer` and `cubes` cover the net's own vertices only; merged
 /// vertices are appended to the other three lists.
+#[derive(Default)]
 struct Net {
     verts: Vec<Vert>,
     positions: Vec<Vec3>,
@@ -1127,6 +1157,41 @@ fn shade_kind(mat: u8) -> Option<(u8, u16, f32, [f32; 3], f32)> {
 /// twig, with the twig up its middle, and the shader draws leaves leaving
 /// the twig on either side, angled toward its tip (see `shoot` in
 /// mesh.wgsl): the leaves are attached where real ones are.
+/// How far outside a mass of foliage the feet of its leaf cards go (cm):
+/// its twigs end 22 cm outside it, and a little to spare.
+const CARD_REACH: f32 = 24.0;
+
+/// A chunk's leaf cards alone (`twig_leaves`), for a chunk with no surface of
+/// its own: air beside a bush, or round a crown, can hold the feet of its
+/// cards. (They were made only with a chunk's surface: at 4 cm a chunk is
+/// 2.56 m and nearly always has some, at 1 cm it is 64 cm, and the leaves at
+/// the edge of a bush went missing near the camera.)
+fn card_mesh(l: u32, cc: IVec3, cards: &Cards) -> ChunkMesh {
+    let mut net = Net::default();
+    let mut tris = Vec::new();
+    timed(8, || twig_leaves(l, cc, cards.ops, cards.rests, &mut net, &mut tris));
+    if tris.is_empty() {
+        return ChunkMesh::default();
+    }
+    timed(9, || compact(&net, 0, &tris, &[], false))
+}
+
+/// The leaf cards of a chunk of air (`card_mesh`).
+fn air_cards(l: u32, cc: IVec3, ops: &[Op], tile: &Tile) -> ChunkMesh {
+    let card_ops = timed(3, || card_prims(l, cc, tile, ops));
+    if !card_ops.iter().any(|p| p.mat == t::TWIG || p.mat == t::BIRCH_TWIG || shade_kind(p.mat).is_some()) {
+        return ChunkMesh::default();
+    }
+    let rests = Rests::new(l, cc, &card_ops);
+    let mut mesh = card_mesh(l, cc, &Cards { ops: &card_ops, rests: rests.as_ref() });
+    if let Some(rests) = &rests
+        && !mesh.verts.is_empty()
+    {
+        tag_rests(cc, rests, &mut mesh);
+    }
+    mesh
+}
+
 fn twig_leaves(l: u32, cc: IVec3, my_ops: &[Prim], rests: Option<&Rests>, net: &mut Net, tris: &mut Vec<[u32; 3]>) {
     let s = t::cell_size(l);
     if s > 4 {
@@ -1387,7 +1452,11 @@ fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
 pub fn mesh_chunk(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], ops: &[Op]) -> ChunkMesh {
     let my_ops = timed(3, || local_prims(l, cc, tile, ops));
     let rests = Rests::new(l, cc, &my_ops);
-    let mut mesh = mesh_shapes(l, cc, tile, cols, &my_ops, rests.as_ref());
+    let card_ops = if t::cell_size(l) <= 4 { timed(3, || card_prims(l, cc, tile, ops)) } else { Vec::new() };
+    let card_rests = if card_ops.len() == my_ops.len() { None } else { Rests::new(l, cc, &card_ops) };
+    // (The same shapes as the chunk's, most often: then its pieces at rest too.)
+    let cards = Cards { ops: if card_ops.len() == my_ops.len() { &my_ops } else { &card_ops }, rests: if card_ops.len() == my_ops.len() { rests.as_ref() } else { card_rests.as_ref() } };
+    let mut mesh = mesh_shapes(l, cc, tile, cols, &my_ops, &cards, rests.as_ref());
     if let Some(rests) = &rests
         && !mesh.verts.is_empty()
     {
@@ -1478,17 +1547,17 @@ fn tag_rests(cc: IVec3, rests: &Rests, mesh: &mut ChunkMesh) {
     }
 }
 
-fn mesh_shapes(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], rests: Option<&Rests>) -> ChunkMesh {
+fn mesh_shapes(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], cards: &Cards, rests: Option<&Rests>) -> ChunkMesh {
     // Where there are masses of broadleaf foliage, the mesh is made in two
     // parts: everything without them (so that the trunk, boughs and twigs
     // they hide have a surface of their own, to be seen when the leaves have
     // fallen), then the masses.
-    let Some(bare) = bare_prims(&my_ops) else { return mesh_part(l, cc, tile, cols, &my_ops, &my_ops, rests, false) };
+    let Some(bare) = bare_prims(&my_ops) else { return mesh_part(l, cc, tile, cols, &my_ops, cards, rests, false) };
     let mut mesh = match mask_of(l, cc, tile, &bare) {
-        Mask::Mixed(bare_cols) => mesh_part(l, cc, tile, &bare_cols, &bare, &my_ops, rests, false),
-        _ => ChunkMesh::default(),
+        Mask::Mixed(bare_cols) => mesh_part(l, cc, tile, &bare_cols, &bare, cards, rests, false),
+        _ => card_mesh(l, cc, cards),
     };
-    let leaves = mesh_part(l, cc, tile, cols, &my_ops, &my_ops, rests, true);
+    let leaves = mesh_part(l, cc, tile, cols, &my_ops, cards, rests, true);
     // Indices are 16 bits: leaves that would not fit are left out.
     let mut new_id = vec![u32::MAX; leaves.verts.len()];
     for tri in leaves.idx.chunks_exact(3) {
@@ -1623,14 +1692,16 @@ fn mark_canopy(l: u32, cc: IVec3, tile: &Tile, net: &mut Net, nv: usize) {
 #[allow(clippy::too_many_arguments)]
 /// `card_ops` are the chunk's shapes, all of them (`rests` is of those).
 #[allow(clippy::too_many_arguments)]
-fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], card_ops: &[Prim], rests: Option<&Rests>, leaves_only: bool) -> ChunkMesh {
+fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], cards: &Cards, rests: Option<&Rests>, leaves_only: bool) -> ChunkMesh {
+    // (No surface: its leaf cards still, if it is not the masses' part.)
+    let none = || if leaves_only { ChunkMesh::default() } else { card_mesh(l, cc, cards) };
     let mut net = timed(4, || net_vertices(l, cc, tile, cols, my_ops));
     if net.verts.is_empty() {
-        return ChunkMesh::default();
+        return none();
     }
     let (quads, inside_out) = timed(5, || net_quads(cols, &net.vid));
     if quads.is_empty() {
-        return ChunkMesh::default();
+        return none();
     }
     let nv = net.verts.len();
     let (mut tris, mut inside_out) = timed(6, || simplify(&mut net, &quads, &inside_out));
@@ -1673,7 +1744,7 @@ fn mesh_part(l: u32, cc: IVec3, tile: &Tile, cols: &[u128], my_ops: &[Prim], car
             mark_cover(tile, &mut net);
             mark_canopy(l, cc, tile, &mut net, nv);
             mark_shore(l, cc, tile, &mut net);
-            twig_leaves(l, cc, card_ops, rests, &mut net, &mut tris)
+            twig_leaves(l, cc, cards.ops, cards.rests, &mut net, &mut tris)
         });
     }
     let mut mesh = timed(9, || compact(&net, nv, &tris, &inside_out, !leaves_only));
@@ -1693,6 +1764,8 @@ pub fn chunk_gen(l: u32, cc: IVec3, tile: &Tile, ops: &[Op], mesh: bool, detail:
     let (nodes, mats) = cols.as_ref().and_then(|cols| timed(2, || tree_build(l, cc, tile, cols, ops))).unwrap_or_default();
     let ChunkMesh { mut verts, mut idx, one_sided, grass, rests, .. } = match &cols {
         Some(cols) if mesh => mesh_chunk(l, cc, tile, cols, ops),
+        // Air, but perhaps the feet of leaf cards (see `card_mesh`).
+        None if mesh && t::cell_size(l) <= 4 => air_cards(l, cc, ops, tile),
         _ => Default::default(),
     };
     let grass = grass.map(std::sync::Arc::new);
