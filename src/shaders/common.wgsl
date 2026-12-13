@@ -6,7 +6,7 @@ struct Ring {
     cam: vec3<f32>,
     cell: f32,
     origin: vec3<i32>,
-    pad0: u32,
+    chunks: u32,          // width of this ring in chunks (the finest can be narrower)
     to_next: vec3<f32>,
     fade: f32,            // distance (cm) where this ring hands over to the next coarser one; 0 = never
 };
@@ -19,7 +19,7 @@ struct Params {
     gamma_correct: u32,
     exposure: f32,
     num_rings: u32,
-    ring_chunks: u32,
+    ring_chunks: u32,     // width in chunks of every ring but the finest (see Ring.chunks)
     lod_primary: f32,     // a node is drawn as one block when size <= distance * lod
     lod_secondary: f32,
     max_bounces: u32,

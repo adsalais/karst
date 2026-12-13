@@ -297,7 +297,11 @@ type Columns = HashMap<(i32, i32), Vec<(i32, u32)>>;
 
 pub struct Streamer {
     pub num_rings: usize,
+    /// Width in chunks of every ring but the finest ...
     pub r: i32,
+    /// ... and of the finest (`--fine-ring`): it can be narrower, since
+    /// its cells are a quarter of the size and stop showing sooner.
+    pub r0: i32,
     /// LOD level of ring 0 (cell size 4^base cm).
     pub base: u32,
     /// Build smooth meshes as well as voxel trees.
@@ -383,11 +387,12 @@ impl Drop for Streamer {
 }
 
 impl Streamer {
-    pub fn new(num_rings: usize, r: i32, base: u32, mesh: bool, gpu: &Renderer) -> Self {
+    pub fn new(num_rings: usize, r0: i32, r: i32, base: u32, mesh: bool, gpu: &Renderer) -> Self {
         assert!((1..=MAX_RINGS).contains(&num_rings));
         assert!(r == 16 || r == 32 || r == 64, "ring size must be 16, 32 or 64 chunks");
-        let n = num_rings * (r * r * r) as usize;
-        let groups = num_rings * ((r / 4) * (r / 4) * (r / 4)) as usize;
+        assert!((r0 == 16 || r0 == 32 || r0 == 64) && r0 <= r, "the finest ring must be 16, 32 or 64 chunks, and no wider than the others");
+        let n = Self::grid_words(num_rings, r0, r);
+        let groups = Self::groups(num_rings, r0 / 4, r / 4);
         let shared = Arc::new(Shared { queue: Mutex::new(BinaryHeap::new()), cv: Condvar::new(), stop: AtomicBool::new(false) });
         let ops = Arc::new(RwLock::new(OpLog::default()));
         let (tx, rx) = channel();
@@ -401,6 +406,7 @@ impl Streamer {
         Streamer {
             num_rings,
             r,
+            r0,
             base,
             mesh,
             origins: vec![IVec3::ZERO; num_rings],
@@ -443,8 +449,30 @@ impl Streamer {
         }
     }
 
-    pub fn grid_words(num_rings: usize, r: i32) -> usize {
-        num_rings * (r * r * r) as usize
+    /// Grid words (chunk slots) of all the rings together.
+    pub fn grid_words(num_rings: usize, r0: i32, r: i32) -> usize {
+        Self::groups(num_rings, r0, r)
+    }
+
+    /// Cubes of `r0` for the finest ring and `r` for each of the others.
+    fn groups(num_rings: usize, r0: i32, r: i32) -> usize {
+        (r0 * r0 * r0) as usize + (num_rings - 1) * (r * r * r) as usize
+    }
+
+    /// Width of a ring in chunks.
+    pub fn width(&self, ring: usize) -> i32 {
+        if ring == 0 { self.r0 } else { self.r }
+    }
+
+    /// First slot of a ring (in `slots`, `grid` and the GPU's grid).
+    fn ring_base(&self, ring: usize) -> usize {
+        if ring == 0 { 0 } else { Self::groups(ring, self.r0, self.r) }
+    }
+
+    /// The ring a slot belongs to.
+    fn ring_of(&self, i: usize) -> usize {
+        let fine = (self.r0 * self.r0 * self.r0) as usize;
+        if i < fine { 0 } else { 1 + (i - fine) / (self.r * self.r * self.r) as usize }
     }
 
     /// Cell size of a ring in cm.
@@ -452,26 +480,28 @@ impl Streamer {
         t::cell_size(self.base + ring as u32)
     }
 
-    fn per_ring(&self) -> usize {
-        (self.r * self.r * self.r) as usize
+    fn per_ring(&self, ring: usize) -> usize {
+        let w = self.width(ring) as usize;
+        w * w * w
     }
 
     fn slot_index(&self, ring: usize, c: IVec3) -> usize {
-        let m = self.r - 1;
-        let r = self.r as usize;
-        ring * r * r * r + (c.x & m) as usize + r * ((c.z & m) as usize + r * (c.y & m) as usize)
+        let m = self.width(ring) - 1;
+        let r = self.width(ring) as usize;
+        self.ring_base(ring) + (c.x & m) as usize + r * ((c.z & m) as usize + r * (c.y & m) as usize)
     }
 
     /// The 4x4x4 chunk group a chunk belongs to (index into the per-group arrays).
     fn group_index(&self, ring: usize, c: IVec3) -> usize {
-        let r4 = self.r / 4;
+        let r4 = self.width(ring) / 4;
         let sc: IVec3 = (c >> 2i32) & IVec3::splat(r4 - 1);
-        ring * (r4 * r4 * r4) as usize + (sc.x + r4 * (sc.z + r4 * sc.y)) as usize
+        let base = if ring == 0 { 0 } else { Self::groups(ring, self.r0 / 4, self.r / 4) };
+        base + (sc.x + r4 * (sc.z + r4 * sc.y)) as usize
     }
 
     fn in_window(&self, ring: usize, c: IVec3) -> bool {
         let o = self.origins[ring];
-        c.cmpge(o).all() && c.cmplt(o + IVec3::splat(self.r)).all()
+        c.cmpge(o).all() && c.cmplt(o + IVec3::splat(self.width(ring))).all()
     }
 
     /// Is this result (or queued request) still the one the slot is waiting for?
@@ -488,7 +518,7 @@ impl Streamer {
             return false;
         }
         self.grid[i] = v;
-        let ring = i / self.per_ring();
+        let ring = self.ring_of(i);
         let g = self.group_index(ring, self.slots[i].coord);
         if !self.full[ring] {
             self.dirty[ring].push(i as u32);
@@ -727,9 +757,10 @@ impl Streamer {
         self.origins[ring] = origin;
         let mut cols = Columns::new();
         let mut turfs = TurfColumns::new();
-        for y in 0..self.r {
-            for z in 0..self.r {
-                for x in 0..self.r {
+        let w = self.width(ring);
+        for y in 0..w {
+            for z in 0..w {
+                for x in 0..w {
                     let c = origin + IVec3::new(x, y, z);
                     let i = self.slot_index(ring, c);
                     if self.slots[i].coord == c {
@@ -781,11 +812,12 @@ impl Streamer {
         for ring in 0..self.num_rings {
             let size = (CHUNK * self.cell(ring)) as f64;
             let cc = (cam / size).floor().as_ivec3();
-            let centre = self.origins[ring] + IVec3::splat(self.r / 2);
+            let half = IVec3::splat(self.width(ring) / 2);
+            let centre = self.origins[ring] + half;
             // Windows move in steps of 4 chunks, with hysteresis, so the
             // coarse occupancy mask stays aligned and nothing thrashes.
             if !self.inited || (cc - centre).abs().max_element() > 2 {
-                let origin = (cc - IVec3::splat(self.r / 2) + IVec3::splat(2)).div_euclid(IVec3::splat(4)) * 4;
+                let origin = (cc - half + IVec3::splat(2)).div_euclid(IVec3::splat(4)) * 4;
                 if !self.inited || origin != self.origins[ring] {
                     self.shift(ring, origin);
                     moved = true;
@@ -854,7 +886,7 @@ impl Streamer {
         let mut cols = TurfColumns::new();
         for (cx, cz) in changed {
             let want = self.blades_wanted(0, cx, cz);
-            for y in o.y.max(0)..o.y + self.r {
+            for y in o.y.max(0)..o.y + self.r0 {
                 let cc = IVec3::new(cx, y, cz);
                 if !self.in_window(0, cc) {
                     continue;
@@ -880,7 +912,7 @@ impl Streamer {
         if ring + 1 >= self.num_rings {
             return 0.0; // the outermost ring never fades out
         }
-        ((self.r / 2 - 3) * CHUNK * self.cell(ring)) as f32 * 0.97
+        ((self.width(ring) / 2 - 3) * CHUNK * self.cell(ring)) as f32 * 0.97
     }
 
     /// Should this chunk fade out toward the camera? Yes if the finer ring has it covered.
@@ -899,6 +931,7 @@ impl Streamer {
             u.cell = s as f32;
             u.fade = self.fade_radius(l);
             u.origin = o.to_array();
+            u.chunks = self.width(l) as u32;
             if l + 1 < self.num_rings {
                 // p(l+1) = p(l) / 4 + to_next
                 u.to_next = (o * 16 - self.origins[l + 1] * 64).as_vec3().to_array();
@@ -997,7 +1030,7 @@ impl Streamer {
         for i in std::mem::take(&mut self.taken_back) {
             // (Unless it left again, or was replaced, before this came round.)
             if self.slots[i].verts.is_some() && self.meshed[i / 64] >> (i % 64) & 1 == 0 {
-                let (ring, c) = (i / self.per_ring(), self.slots[i].coord);
+                let (ring, c) = (self.ring_of(i), self.slots[i].coord);
                 let fade = self.wants_fade(ring, c);
                 self.slots[i].fade = fade;
                 gpu.write_instance(i, [c.x, c.y, c.z, ring as i32 | (fade as i32) << 8]);
@@ -1084,7 +1117,7 @@ impl Streamer {
     /// chunks around it are EMPTY as well. Beyond the ring's edge counts as
     /// empty: a ray that gets there goes on in the next ring anyway.
     fn fill_grid_gpu(&mut self, ring: usize) {
-        let r = self.r as usize;
+        let r = self.width(ring) as usize;
         let o = self.origins[ring];
         // King's moves to the nearest chunk that is not EMPTY, for the window
         // with a border of one chunk all round (so no edge tests below).
@@ -1095,7 +1128,7 @@ impl Streamer {
         for y in 0..r {
             for z in 0..r {
                 let row = self.slot_index(ring, o + IVec3::new(0, y as i32, z as i32)) & !(r - 1);
-                let x0 = (o.x & (self.r - 1)) as usize;
+                let x0 = (o.x & (r as i32 - 1)) as usize;
                 for x in 0..r {
                     let i = row + ((x0 + x) & (r - 1));
                     slot_of[x + r * (z + r * y)] = i as u32;
@@ -1148,10 +1181,9 @@ impl Streamer {
 
     /// Send what changed to the GPU: grid words, the occupancy mask, fade flags.
     fn flush(&mut self, gpu: &Renderer) -> bool {
-        let per_ring = self.per_ring();
         let mut any = false;
         for ring in 0..self.num_rings {
-            let base = ring * per_ring;
+            let (base, per_ring) = (self.ring_base(ring), self.per_ring(ring));
             let mut dirty = std::mem::take(&mut self.dirty[ring]);
             let due = self.near_wait[ring] == 1;
             self.near_wait[ring] = self.near_wait[ring].saturating_sub(1);
@@ -1193,7 +1225,8 @@ impl Streamer {
         }
         for ring in 1..self.num_rings {
             if std::mem::take(&mut self.fade_rescan[ring]) {
-                for i in ring * per_ring..(ring + 1) * per_ring {
+                let base = self.ring_base(ring);
+                for i in base..base + self.per_ring(ring) {
                     self.update_fade(gpu, ring, i);
                 }
             }
@@ -1258,7 +1291,7 @@ impl Streamer {
         for ring in 0..self.num_rings {
             let s = self.cell(ring) as i64;
             let size = CHUNK as i64 * s;
-            let (wlo, whi) = (self.origins[ring].max(IVec3::new(i32::MIN, 0, i32::MIN)), self.origins[ring] + IVec3::splat(self.r - 1));
+            let (wlo, whi) = (self.origins[ring].max(IVec3::new(i32::MIN, 0, i32::MIN)), self.origins[ring] + IVec3::splat(self.width(ring) - 1));
             let mut chunks: HashSet<IVec3> = HashSet::new();
             for (lo, hi) in boxes {
                 // 64-bit, and clamped to the window: a far-away or huge box costs nothing.
@@ -1338,8 +1371,7 @@ impl Streamer {
 
     /// Triangles resident per ring (for diagnostics).
     pub fn ring_triangles(&self) -> Vec<u64> {
-        let per = (self.r * self.r * self.r) as usize;
-        (0..self.num_rings).map(|r| self.slots[r * per..(r + 1) * per].iter().map(|s| (s.idx_count + s.blade_count) as u64 / 3).sum()).collect()
+        (0..self.num_rings).map(|r| self.slots[self.ring_base(r)..self.ring_base(r) + self.per_ring(r)].iter().map(|s| (s.idx_count + s.blade_count) as u64 / 3).sum()).collect()
     }
 
     /// How near the camera (cm, along the axes, as the hand-over between
@@ -1351,9 +1383,10 @@ impl Streamer {
         let size = (CHUNK * self.cell(ring)) as f64 * 4.0;
         let o = self.origins[ring] >> 2i32;
         let mut best = f32::MAX;
-        for y in 0..self.r / 4 {
-            for z in 0..self.r / 4 {
-                for x in 0..self.r / 4 {
+        let w4 = self.width(ring) / 4;
+        for y in 0..w4 {
+            for z in 0..w4 {
+                for x in 0..w4 {
                     let g = o + IVec3::new(x, y, z);
                     if self.group_ready(ring, g * 4) {
                         continue;
@@ -1390,8 +1423,6 @@ impl Streamer {
         let View { pos: cam, fwd, right, up, tan_x, tan_y } = *view;
         out.clear();
         let mut found: Vec<(f32, Draw)> = Vec::new();
-        let r = self.r as usize;
-        let per_ring = r * r * r;
         let (sec_x, sec_y) = ((1.0 + tan_x * tan_x).sqrt(), (1.0 + tan_y * tan_y).sqrt());
         for ring in 0..self.num_rings {
             let s = self.cell(ring) as f64;
@@ -1400,7 +1431,7 @@ impl Streamer {
             let outer = self.fade_radius(ring);
             let inner = if ring > 0 { self.fade_radius(ring - 1) * 0.8 } else { 0.0 };
             // Only the slots that hold a mesh, in slot order.
-            let (first, end) = (ring * per_ring, (ring + 1) * per_ring);
+            let (first, end) = (self.ring_base(ring), self.ring_base(ring) + self.per_ring(ring));
             let words = first / 64..end.div_ceil(64);
             let slots_with_mesh = words.flat_map(|w| {
                 let mut bits = self.meshed[w];

@@ -914,12 +914,12 @@ fn pixel_surface(lp: vec2<u32>) {
             // detail level the mesh pixel came from. Otherwise, where two levels
             // cross-fade, neighbouring pixels would be shadowed by different
             // versions of the same tree, and the shadow would shimmer.
-            let W = f32(params.ring_chunks) * 64.0;
             var finer = 1.0;
             for (var k = 0u; k < 4u; k++) {
                 if (s.ring == 0u) {
                     break;
                 }
+                let W = f32(params.rings[s.ring - 1u].chunks) * 64.0;
                 let q = (s.pos - params.rings[s.ring - 1u].to_next) * 4.0;
                 if (any(q < vec3<f32>(8.0)) || any(q > vec3<f32>(W - 8.0))) {
                     break;
