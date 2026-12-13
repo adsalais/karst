@@ -8,6 +8,15 @@
 - When testing, always run the program headless: pass `--screenshot FILE`,
   which renders to a picture and exits without opening a window. Never
   start the windowed program to check a change.
+- Trees must not have gaps: in the tree generator (`src/trees.rs`) every
+  stick starts on the wood it grows from, so that the whole tree holds
+  together, through its sticks, to the ones in the ground. A gap leaves a
+  bough hanging in the air, and it comes away by itself when the tree is
+  cut. Start a stick on the sticks actually drawn (`along_taper`, `onto`),
+  not on the curve `taper` follows nor below the end of a leaning stick.
+  After any change to how a tree grows, run
+  `cargo test --release every_stick_holds_to_the_ground`, and add any new
+  species to its list. The rule is set out in full at the top of `trees.rs`.
 
 # Performance: what was tried and dropped
 
