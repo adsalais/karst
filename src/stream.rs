@@ -971,6 +971,9 @@ impl Streamer {
             self.slots[i].water = d.water;
             gpu.write_verts(va.0, &d.verts);
             gpu.write_idx(ia.0, &d.idx);
+            if !d.rests.is_empty() {
+                gpu.write_rests(i, &d.rests);
+            }
             let fade = self.wants_fade(ring, c);
             self.slots[i].fade = fade;
             gpu.write_instance(i, [c.x, c.y, c.z, ring as i32 | (fade as i32) << 8]);

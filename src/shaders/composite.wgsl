@@ -270,15 +270,24 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ring = (info >> 16u) & 7u;
         let r = params.rings[ring];
         let pos = r.cam + g1.xyz / r.cell;
-        // A piece on its way down is drawn with its textures where it grew (its
-        // reference position), so that they move with it: `tpos` and `tn` are where
-        // its surface was there and which way it faced. Elsewhere they are `pos`, `n`.
+        // A piece of a felled tree, on its way down or at rest, is drawn with its
+        // textures where it grew (its reference position), so that they move with it
+        // and stay as they were when it lies: `tpos` and `tn` are where its surface
+        // was there and which way it faced, `bp` its pose. Elsewhere they are `pos`, `n`.
         let body = body_of(info);
+        let rest = rest_of(gw);
+        let posed = body != 0u || rest != 0u;
+        var bp: Body;
+        if (body != 0u) {
+            bp = params.bodies[body];
+        } else if (rest != 0u) {
+            bp = rests[rest];
+        }
         var tpos = pos;
         var tn = n;
-        if (body != 0u) {
-            tpos = r.cam + body_back(params.bodies[body], g1.xyz) / r.cell;
-            tn = body_turn_back(params.bodies[body], n);
+        if (posed) {
+            tpos = r.cam + body_back(bp, g1.xyz) / r.cell;
+            tn = body_turn_back(bp, n);
         }
         var alb: vec3<f32>;
         var ns = n;
@@ -299,8 +308,8 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 alb = mesh_albedo(mat, ring, sp, tn, g1.w);
             }
             ns = bumped(mat, ring, tpos, tn, g1.w);
-            if (body != 0u) {
-                ns = body_turn(params.bodies[body], ns);
+            if (posed) {
+                ns = body_turn(bp, ns);
             }
             if (foliage) {
                 // Which tree (see `chunk::shade_kind`).
@@ -553,8 +562,8 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             // (A piece on its way down has it where it grew, and turned as the
             // piece is: the bark's furrows run along the trunk as it falls.)
             var d = surface_detail(rc, ring, tpos, px_cm / sqrt(max(dot(n, v), 0.08)));
-            if (body != 0u) {
-                d = vec4<f32>(body_turn(params.bodies[body], d.xyz), d.w);
+            if (posed) {
+                d = vec4<f32>(body_turn(bp, d.xyz), d.w);
             }
             let tilt = d.xyz - n * dot(d.xyz, n);
             ns = normalize(ns - tilt * rc.relief);

@@ -9,7 +9,16 @@ struct VIn {
     @location(0) pm: vec4<u32>,   // xyz: position in 1/256 cells (+4 cells), w: material | hard << 8 | detail << 9
     @location(1) n: vec4<f32>,
     @location(2) inst: vec4<i32>, // chunk coordinate, ring | fade flag << 8 | body << 16 (0: none, the chunk is the world's)
+    @builtin(instance_index) slot: u32,   // a chunk's: its slot (see `chunk_rests`)
 };
+
+// For each chunk's slot, the pieces of felled trees at rest in it (`felled::rest_number`):
+// a tree vertex of one of them has its place in this list, from 1, in `n.w`. See
+// `tag_rests` in chunk.rs, and `Body` in common.wgsl.
+@group(0) @binding(1) var<storage, read> chunk_rests: array<u32>;
+const RESTS_PER_CHUNK: u32 = 8u;
+// Where those pieces lie (felled.rs: `rest_poses`).
+@group(0) @binding(2) var<storage, read> rests: array<Body>;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -104,7 +113,25 @@ fn vs(v: VIn) -> VOut {
     }
     o.rel = rel;
     o.n = nrm;
-    o.info = v.pm.w | (fade_in << 12u) | (ring << 16u) | (body << 19u);
+    // The piece of a felled tree at rest it is part of (0: none).
+    var rest = 0u;
+    let woody = mat == 13u || mat == 22u || mat == 24u || mat == 25u || mat == 30u;
+    if (body == 0u && (woody || mat == 14u || mat == 15u) && v.n.w > 0.0) {
+        rest = chunk_rests[v.slot * RESTS_PER_CHUNK + u32(round(v.n.w * 127.0)) - 1u];
+    }
+    // A piece at rest has its foliage's patterns (which bits of a crown are cut
+    // away, which leaves have fallen, its season) where it grew, as while it fell:
+    // how far that is from where it lies.
+    var grew = vec3<f32>(0.0);
+    if (rest != 0u) {
+        grew = body_back(rests[rest], rel) - rel;
+    }
+    // (Bits 19 and up: the body, 1 to 15, or 15 + the piece at rest. A vertex is
+    // never both, and `fs` moves the second out of the info. With one more value
+    // passed to the pixel for the piece at rest, the mesh pass measured 4.39 ms
+    // against 4.22 on main, in runs that were disturbed; this way, 4.30 against
+    // 4.22, A B B A, four runs each, at the start view.)
+    o.info = v.pm.w | (fade_in << 12u) | (ring << 16u) | (select(body, rest + 15u, rest != 0u) << 19u);
     o.uv = vec2<f32>(f32((v.pm.w >> 10u) & 1u), f32((v.pm.w >> 11u) & 1u));
     // Grass weight for soft borders; for blades, 2 + how far up the blade (0 root, 1 tip).
     // (Ground under grass carries how well it grows there, 0 at the edge of
@@ -122,9 +149,9 @@ fn vs(v: VIn) -> VOut {
         o.tm = v.n.w;
     }
     if (mat == 14u) {
-        o.tm = tree_month(v.inst.xz * (64 * cell_cm), local.xz * r.cell);
+        o.tm = tree_month(v.inst.xz * (64 * cell_cm), local.xz * r.cell + grew.xz);
     }
-    o.wp = vec3<f32>((v.inst.xyz * (64 * cell_cm)) & vec3<i32>(2047)) + local * r.cell;
+    o.wp = vec3<f32>((v.inst.xyz * (64 * cell_cm)) & vec3<i32>(2047)) + local * r.cell + grew;
     return o;
 }
 
@@ -509,7 +536,8 @@ fn fs(v: VOut) -> FOut {
         }
     }
     var o: FOut;
-    var info = v.info;
+    let rest = select(0u, (v.info >> 19u) - 15u, (v.info >> 19u) > 15u);
+    var info = select(v.info, v.info & 0x7ffffu, rest != 0u);
     if (mat != 14u && mat != 15u) {
         // How far under a crown this bit of ground is, in four steps, their
         // borders broken up so that the triangles do not show.
@@ -518,6 +546,10 @@ fn fs(v: VOut) -> FOut {
     }
     o.pos = vec4<f32>(v.rel, f32(info));
     o.nrm = vec4<f32>(n, v.grass);
+    if (rest != 0u) {
+        // (A tree has no grass weight: there, the number of the piece at rest.)
+        o.nrm.w = rest_to_grass(rest);
+    }
     return o;
 }
 

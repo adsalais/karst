@@ -512,6 +512,31 @@ view, with nothing falling (A B B A, four runs each), the passes took
 trace 4.27 / 4.32 ms, shade 2.35 / 2.40 ms and mesh 4.24 / 4.21 ms
 before / after: no difference beyond the noise.
 
+**And at rest.** A piece at rest is voxels again, made where it lies, and
+voxels are textured where they are: lying, a trunk's furrows ran up, across
+it. So a piece at rest keeps its pose for the textures too. The first time
+the generator makes it, it is given a number (`felled::rest_number`, up to
+8176; past that its textures are the world's). The mesher marks each tree
+vertex nearest to a shape of such a piece with that piece's place in a
+list of the chunk's own (`tag_rests`, up to 8 pieces a chunk), in the
+spare number of the vertex's normal, which only ground, grass and water
+use; the list goes in a buffer by the chunk's slot (4 bytes x 8 a slot).
+The mesh pass turns the mark into the piece's number, draws the
+patterns of its foliage (which bits of a crown are cut away, which leaves
+have fallen, its season) where it grew, and writes the number
+in the G-buffer's grass weight, which a tree has not (as the bits of a
+negative half float: as its value, only numbers up to 2048 were exact). The shading and
+lighting passes find its pose in a table of them, written each frame from
+the camera (48 bytes a piece: 384 KB for all), and draw it as they draw a piece on its way
+down. Nothing is added to a vertex or a voxel. What the weather leaves
+(snow, frost, rain), the wind and the light are the world's, as before.
+At the start view, with nothing felled (A B B A, four runs each): mesh
+4.22 / 4.30 ms, shade 2.42 / 2.47 ms, trace 4.36 / 4.34 ms, before /
+after, with the untouched blur pass 0.03 ms apart between the two; the
+load took 15.5 s either way. The lists by slot are 5.2 MB of GPU memory
+(8 numbers of 4 bytes for each of 163 840 slots), whether anything is
+felled or not.
+
 Two things stand in for what is not modelled yet. A tree sawn straight
 through stands on its stump (its weight is over the cut): a piece that
 stands on a cut end is drawn sideways, the way its weight hangs, by a
@@ -668,8 +693,7 @@ those options and ffmpeg.
   it), and falls on the generated ground: a hole dug under it is not
   fallen into, a block built there is gone through. While it falls it
   casts no shadow and is lit as if alone; there is a small change of
-  shape when it comes to rest and becomes voxels, and its textures change
-  then too: lying, they are drawn where it lies. A piece at rest that is
+  shape when it comes to rest and becomes voxels. A piece at rest that is
   dug into does not fall again, nor does one whose support is cut. It does
   not push the walker, float, or mind the season lying down (it leafs
   each spring). Only trees: a rock overhang or a wall cut loose stays.

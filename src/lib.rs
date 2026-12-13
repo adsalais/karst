@@ -1202,6 +1202,7 @@ impl ApplicationHandler for App {
                 } else {
                     self.hidden = visible(&self.cam, &self.settings, st, r, self.settings.occlusion, &mut self.draws);
                 }
+                r.write_rest_poses(&felled::rest_poses(self.cam.pos));
                 r.render(&p, &self.draws);
                 self.prev_cam = self.cam;
                 self.light_changed = false;
@@ -1851,6 +1852,7 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
                 st.pump(&mut r, Duration::from_millis(2));
                 visible(&cam, &settings, &st, &mut r, settings.occlusion, &mut draws);
                 let p = make_params(&cam, &cam, history_cap(&settings, 0, false).min(if f == 0 { 32.0 } else { 14.0 }), time + n as f32 / 60.0, &settings, &st, w, h, n, 0, 0, ui);
+                r.write_rest_poses(&felled::rest_poses(cam.pos));
                 r.trace_only(&p, &draws);
                 r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
                 n += 1;
@@ -1880,6 +1882,7 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
                 r.write_bodies(&falls.poses(cam.pos));
                 visible(&cam, &settings, &st, &mut r, settings.occlusion, &mut draws);
                 let p = make_params(&cam, &cam, history_cap(&settings, 0, false), time + n as f32 / 60.0, &settings, &st, w, h, n, 0, 0, ui);
+                r.write_rest_poses(&felled::rest_poses(cam.pos));
                 r.trace_only(&p, &draws);
                 r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
                 n += 1;
@@ -1943,6 +1946,7 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
             }
             hidden = visible(&cam, &settings, &st, &mut r, settings.occlusion, &mut draws);
             let p = make_params(&cam, &prev, history_cap(&settings, if hold { i.saturating_sub(moving - settle.min(moving)) } else { 0 }, false), time + if freeze { 0.0 } else { i as f32 / 60.0 }, &settings, &st, w, h, i, if hold { moving - settle.min(moving) } else { i }, 0, ui);
+            r.write_rest_poses(&felled::rest_poses(cam.pos));
             r.trace_only(&p, &draws);
             r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
             if let Some(dir) = &dump
@@ -1977,6 +1981,7 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
         println!("drawing {} chunk meshes, {:.2} M triangles", draws.len(), draws.iter().map(|d| d.index_count as f64 / 3e6).sum::<f64>());
         for i in 0..spp {
             let p = make_params(&cam, &cam, history_cap(&settings, i, i == 0), time, &settings, &st, w, h, i, 0, i, ui);
+            r.write_rest_poses(&felled::rest_poses(cam.pos));
             r.trace_only(&p, &draws);
             if i % 4 == 3 {
                 r.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
