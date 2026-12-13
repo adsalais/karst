@@ -643,11 +643,17 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
 
     if s < BASE_LATTICE {
         // Bilinear interpolation of the base height from a 16 cm lattice.
-        let (lx0, lz0) = (pos(ox, 0).div_euclid(BASE_LATTICE), pos(oz, 0).div_euclid(BASE_LATTICE));
-        let nx = (pos(ox, n - 1).div_euclid(BASE_LATTICE) + 1 - lx0 + 1) as usize;
-        let nz = (pos(oz, n - 1).div_euclid(BASE_LATTICE) + 1 - lz0 + 1) as usize;
+        // The slope is interpolated the same way, from the lattice points'
+        // own slopes (central differences, hence the lattice's extra
+        // border). Taken from the bilinear patches instead, it jumped at
+        // every line of the lattice, and the rock, which begins at a slope,
+        // ended in straight 16 cm steps along those lines.
+        let (lx0, lz0) = (pos(ox, 0).div_euclid(BASE_LATTICE) - 1, pos(oz, 0).div_euclid(BASE_LATTICE) - 1);
+        let nx = (pos(ox, n - 1).div_euclid(BASE_LATTICE) + 2 - lx0 + 1) as usize;
+        let nz = (pos(oz, n - 1).div_euclid(BASE_LATTICE) + 2 - lz0 + 1) as usize;
         let lat = base_height_grid(Grid { x0: lx0 * BASE_LATTICE, z0: lz0 * BASE_LATTICE, step: BASE_LATTICE, nx, nz });
         let inv = 1.0 / BASE_LATTICE as f32;
+        let grad = |i: usize, j: usize| ((lat[i + 1 + j * nx] - lat[i - 1 + j * nx]) * 0.5 * inv, (lat[i + (j + 1) * nx] - lat[i + (j - 1) * nx]) * 0.5 * inv);
         for z in 0..n {
             let pz = pos(oz, z);
             let lj = (pz.div_euclid(BASE_LATTICE) - lz0) as usize;
@@ -659,8 +665,9 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
                 let (b00, b10) = (lat[li + lj * nx], lat[li + 1 + lj * nx]);
                 let (b01, b11) = (lat[li + (lj + 1) * nx], lat[li + 1 + (lj + 1) * nx]);
                 base[x + z * n] = lerp(lerp(b00, b10, fx), lerp(b01, b11, fx), fz);
-                let gx = lerp(b10 - b00, b11 - b01, fz) * inv;
-                let gz = lerp(b01 - b00, b11 - b10, fx) * inv;
+                let (g00, g10, g01, g11) = (grad(li, lj), grad(li + 1, lj), grad(li, lj + 1), grad(li + 1, lj + 1));
+                let gx = lerp(lerp(g00.0, g10.0, fx), lerp(g01.0, g11.0, fx), fz);
+                let gz = lerp(lerp(g00.1, g10.1, fx), lerp(g01.1, g11.1, fx), fz);
                 slope[x + z * n] = (gx * gx + gz * gz).sqrt();
             }
         }
@@ -688,6 +695,9 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
         add_fine_relief_grid(g, &mut detail);
     }
     let (wander_a, wander_b) = (noise_of(g, 130, SEED ^ 0x51A), noise_of(g, 31, SEED ^ 0x51B));
+    // The finer breaking up of the line between grass and rock: outcrops
+    // and patches, as small as the cells can show (see `to_rock` below).
+    let ragged: Vec<Vec<f32>> = ROCK_RAGGED.iter().enumerate().map(|(k, &(period, _))| if period >= 2 * s { noise_of(g, period, SEED ^ (0x51C + k as u32)) } else { Vec::new() }).collect();
     // (Only what the world's ground is made of, not a showcase's lawn.)
     let of = |period: i32, seed: u32| if world { noise_of(g, period, seed) } else { Vec::new() };
     let snow = of(1400, SEED ^ 0x5A0);
@@ -716,7 +726,8 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
             // triangles. `to_rock`: how far this column is from turning to
             // rock, in units of slope.
             let wander = 0.5 + 0.55 * wander_a[i] + 0.30 * wander_b[i];
-            let to_rock = 0.8 - 0.45 * smoothstep(19000.0, 27000.0, h) - (slope[i] + wander * 0.18);
+            let rag: f32 = ROCK_RAGGED.iter().zip(&ragged).filter(|(_, n)| !n.is_empty()).map(|(&(_, amp), n)| n[i] * amp).sum();
+            let to_rock = 0.8 - 0.45 * smoothstep(19000.0, 27000.0, h) - (slope[i] + wander * 0.18) + rag;
             let rocky = to_rock < 0.0;
             let kind = if scene() != Scene::World {
                 crate::showcase::kind_at(px, pz)
@@ -766,6 +777,15 @@ pub fn column_tile(l: u32, cx: i32, cz: i32) -> Tile {
 }
 
 // --------------------------------------------------------------- materials ---
+
+/// Where the grass gives way to rock, the line between them is broken up
+/// by these noises (period in cm, and how far they move it, in units of
+/// slope), as well as by its wander: near the line the rock comes up
+/// through the turf in outcrops, and patches of soil and grass lie on the
+/// rock, smaller and fewer the further from the line. With the wander alone
+/// the two met at one long line, crisp and smooth. Each is left out where
+/// the cells are too coarse to show it (as the ground's relief is).
+const ROCK_RAGGED: [(i32, f32); 3] = [(60, 0.08), (14, 0.05), (5, 0.03)];
 
 /// Natural material of the solid cell (x, y, z) at level `l`, given its column data.
 pub fn natural(l: u32, x: i32, y: i32, z: i32, h: f32, kind: u8, tuft: u8) -> u8 {
