@@ -949,31 +949,6 @@ fn built_pattern(m: u32, c_in: vec3<f32>, w: vec3<i32>, n: vec3<f32>) -> vec3<f3
 
 // Surface colour for the smooth mesh: the material's base colour with soft
 // multi-scale variation instead of per-voxel squares.
-// How much of a stone face moss covers, 0 to 1: on the tops and ledges, in
-// patches, soft green cushions. (Cushions have an edge: a narrow step,
-// broken up by a fine noise up close. As a wide, smooth fade the moss was a
-// green haze on the stone, out of focus beside the stone's own sharp
-// detail.) The cushions' size is not one size: a third noise, 180 cm, makes
-// some patches larger and lets others go. The shading lays it on, with its
-// colour (`moss_colour`): under it the stone's relief and grain are not seen
-// (composite.wgsl). Returns the cover and the 64 cm noise, which the colour
-// uses too. (Worked out here and again for the colour in `mesh_albedo`, the
-// shading pass took 0.2 ms more on a view of a mossy boulder.)
-fn stone_moss(base: vec3<i32>, local: vec3<f32>, n: vec3<f32>, dist_cm: f32) -> vec2<f32> {
-    let mid = vnoise(base, local, 64) - 0.5;
-    let big = vnoise(base, local, 512) - 0.5;
-    let near = clamp(1.5 - dist_cm / 1500.0, 0.0, 1.0);
-    let cushion = big + 0.6 * mid + 0.25 * (vnoise(base, local, 180) - 0.5) + ((vnoise(base, local, 6) - 0.5) * 0.10 + (vnoise(base, local, 2) - 0.5) * 0.05) * near;
-    return vec2<f32>(smoothstep(0.45, 0.85, n.y) * smoothstep(mix(0.08, 0.17, near), mix(0.30, 0.21, near), cushion) * clamp(1.5 - dist_cm / 20000.0, 0.0, 1.0), mid);
-}
-
-// Moss's own colour: not the stone's, under a green veil. Tufted, lighter
-// and darker at two sizes, and yellower in some patches than in others.
-fn moss_colour(base: vec3<i32>, local: vec3<f32>, mid: f32) -> vec3<f32> {
-    let tuft = 0.72 + 0.34 * vnoise(base, local, 3) + 0.16 * (vnoise(base, local, 1) - 0.5);
-    return mix(vec3<f32>(0.15, 0.24, 0.05), vec3<f32>(0.24, 0.27, 0.07), clamp(0.5 + mid * 2.5, 0.0, 1.0)) * tuft;
-}
-
 fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) -> vec3<f32> {
     let r = params.rings[ring];
     let s = i32(r.cell);
@@ -1007,8 +982,15 @@ fn mesh_albedo(m: u32, ring: u32, pos: vec3<f32>, n: vec3<f32>, dist_cm: f32) ->
         }
         // Lichen in broad patches.
         c = mix(c, c * vec3<f32>(0.84, 0.90, 0.70), smoothstep(0.1, 0.5, big * 2.0 + mid));
-        // (Moss on the tops and ledges is a layer of its own, laid on by
-        // the shading: see `stone_moss`.)
+        // Moss on the tops and ledges, in patches: soft green cushions.
+        // (Cushions have an edge: a narrow step, broken up by a fine noise
+        // up close. As a wide, smooth fade the moss was a green haze on the
+        // stone, out of focus beside the stone's own sharp detail.)
+        let near = clamp(1.5 - dist_cm / 1500.0, 0.0, 1.0);
+        let cushion = big + 0.6 * mid + ((vnoise(base, local, 6) - 0.5) * 0.10 + (vnoise(base, local, 2) - 0.5) * 0.05) * near;
+        let moss = smoothstep(0.45, 0.85, n.y) * smoothstep(mix(0.08, 0.17, near), mix(0.30, 0.21, near), cushion) * clamp(1.5 - dist_cm / 20000.0, 0.0, 1.0);
+        // (Tufted: lighter and darker by the same fine noise.)
+        c = mix(c, vec3<f32>(0.17, 0.25, 0.06) * (0.8 + 0.4 * vnoise(base, local, 3)), moss * 0.8);
         if (m == 3u) {
             // (Its beds carry the tone: little of the general mottling on top.)
             return c * (1.0 + fine * 0.18 * fade + mid * 0.10 + big * 0.10);
@@ -1154,7 +1136,6 @@ fn recipe(m: u32, n: vec3<f32>) -> Recipe {
         case 20u: { r = Recipe(2u, vec3<i32>(36), 180, 1.3, 0.45, 0.35, 0.0); }              // leaf litter
         case 5u: { r = Recipe(2u, vec3<i32>(14), 126, 0.7, 0.22, 0.10, 0.2); }               // sand
         case 6u: { r = Recipe(2u, vec3<i32>(20), 160, 0.5, 0.08, 0.0, 0.5); }                // snow
-        case 40u: { r = Recipe(2u, vec3<i32>(10), 70, 1.2, 0.50, 0.30, 0.0); }               // moss (on stone: see `stone_moss`): soft, fine tufts
         case 13u, 22u, 30u: { r = Recipe(3u, vec3<i32>(34, 272, 34), 0, 3.6, 0.80, 0.60, 0.2); }       // bark: furrows run up the trunk
         case 17u: {                                                                          // planks: grain runs along them
             r = Recipe(3u, vec3<i32>(26, 208, 26), 0, 0.9, 0.38, 0.25, 0.4);
