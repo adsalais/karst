@@ -31,6 +31,7 @@ fn roughness(m: u32) -> f32 {
         case 16u, 9u: { return 0.70; }       // masonry
         case 17u: { return 0.38; }           // planks: worn smooth
         case 21u: { return 0.30; }           // lamp glass
+        case 40u: { return 0.95; }           // moss on stone: no sheen
         case 18u: { return 0.70; }           // roof tiles
         default: { return 0.85; }            // grass, dirt, sand, bark
     }
@@ -294,6 +295,14 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         // The material whose relief and sheen the pixel shows: at a border
         // between two grounds, the one that wins there (see below).
         var dmat = mat;
+        // What lies on it (moss, fallen leaves, snow): how much of it they
+        // hide, and how much the one whose look it takes (`dmat`) covers.
+        // The fine detail below is the hidden thing's as far as it shows, and
+        // the cover's as far as that covers. (Before, it was either's whole,
+        // by which covered more than half: thin snow had the full grain of
+        // the stone under it, and half snow the full grain of snow.)
+        var hid = 0.0;
+        var top_w = 0.0;
         var grassy = select(0.0, 1.0, mat == 1u);
         let foliage = mat == 14u || mat == 15u;
         if (params.mode == 1u) {
@@ -455,6 +464,22 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                     alb = mix(alb, fcol, 1.0 - smoothstep(2.5, 5.0, px_cm));
                 }
             }
+            if ((mat == 3u || mat == 4u || mat == 12u) && dmat == mat) {
+                // Moss: a layer of its own on the stone (see `stone_moss`), which
+                // hides the stone's colour, relief and grain, and has its own.
+                // (Not over the soil and turf on the rock's edge: `dmat` says.)
+                let mm = stone_moss(wbase, wlocal, n, g1.w);
+                let moss = mm.x;
+                if (moss > 0.0) {
+                    alb = mix(alb, moss_colour(wbase, wlocal, mm.y), moss);
+                    ns = normalize(mix(ns, n, moss * 0.9));
+                    hid = moss;
+                    if (moss > 0.5) {
+                        dmat = 40u;
+                        top_w = moss;
+                    }
+                }
+            }
             let fall = leaf_fall(params.season.x);
             // (The litter of a wood floor has last year's leaves on it all year.)
             let old = select(0.0, 0.55, mat == 20u);
@@ -492,8 +517,10 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // Nor has it the relief of what it lies on, as far as it hides it,
                     // nor its sheen where it hides most.
                     ns = normalize(mix(ns, n, hidden * 0.85));
+                    hid = 1.0 - (1.0 - hid) * (1.0 - hidden * on);
                     if (hidden > 0.5) {
                         dmat = 20u;
+                        top_w = hidden;
                     }
                 }
             }
@@ -546,10 +573,14 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // (A little blue in the hollows of its surface, so that it is not one flat white.)
                 let snow_c = vec3<f32>(0.90, 0.93, 0.98) * (0.93 + 0.07 * vnoise(wb, wl, 60));
                 alb = mix(alb, snow_c, snowy * select(1.0, 0.9, foliage));
-                ns = normalize(mix(ns, n, snowy * 0.8));
+                // (Thick, it hides the relief of what is under it; at 0.8 of it,
+                // the stone's ripples showed through the whitest snow.)
+                ns = normalize(mix(ns, n, snowy * 0.95));
                 grassy *= 1.0 - snowy;
+                hid = 1.0 - (1.0 - hid) * (1.0 - snowy);
                 if (snowy > 0.5 && !foliage) {
                     dmat = 6u;
+                    top_w = snowy;
                 }
             }
             // Rain: wet things are darker and shine.
@@ -566,6 +597,16 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             rough = 0.95;   // a mass of leaves has no sheen of its own (it looked like plastic)
         }
         var rc = recipe(dmat, tn);
+        let shows = select(1.0 - hid, top_w, top_w > 0.0);
+        rc.relief *= shows;
+        rc.tone *= shows;
+        rc.pit *= shows;
+        if (dmat == 20u && mat != 20u) {
+            // Leaves fallen on stone, snow or soil, not a wood's floor: the
+            // litter's crumbs and pits made it look like gravel between them.
+            rc.relief *= 0.5;
+            rc.pit *= 0.3;
+        }
         if (dmat == 2u) {
             // Soil is cloddy here and trodden smooth there: evenly crumbed
             // all over, it looked like a printed pattern.
