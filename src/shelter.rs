@@ -31,6 +31,16 @@ const OPEN: f32 = -1.0e9;
 const UP: f64 = 1200.0;
 const DOWN: f64 = 400.0;
 const STEP: f64 = 16.0;
+/// The level of the voxels looked up: 4 cm, whatever the finest ring is.
+///
+/// With 1 cm rings (`--base 0`) the map used to read 1 cm voxels too: its
+/// 20 x 20 x 16 m are some 25 000 chunks of 64 cm, and building it took
+/// 6.86 s against 0.37 s at 4 cm, for the same answers (no column differed
+/// in being covered or open, none in height by more than 32 cm). 16 cm was
+/// tried as well (0.09 s) and is too coarse: it misses the thin shell of the
+/// house roof, and some 50 columns under it got the floor as their cover,
+/// 3.4 m lower, so that it rained in the room.
+const LEVEL: u32 = 1;
 
 pub struct Shelter {
     walker: Walker,
@@ -44,9 +54,9 @@ pub struct Shelter {
 }
 
 impl Shelter {
-    pub fn new(level: u32, ops: Arc<RwLock<OpLog>>) -> Self {
-        let mut walker = Walker::new(level, ops);
-        walker.mask_cap = 2400; // the map spans some 600 chunks of the finest level
+    pub fn new(ops: Arc<RwLock<OpLog>>) -> Self {
+        let mut walker = Walker::new(LEVEL, ops);
+        walker.mask_cap = 2400; // the map spans some 600 chunks of 4 cm cells
         let n = (N * N) as usize;
         Shelter { walker, top: vec![OPEN; n], tree: vec![0.0; n], col: vec![(i32::MIN, 0); n], next: 0 }
     }

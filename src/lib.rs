@@ -1459,7 +1459,7 @@ pub fn run(scene: Scene) {
     }
 
     let walker = walk::Walker::new(settings.base, Default::default());
-    let shelter = shelter::Shelter::new(settings.base, Default::default());
+    let shelter = shelter::Shelter::new(Default::default());
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
@@ -1830,7 +1830,7 @@ fn screenshot(mut cam: Camera, mut settings: Settings, args: &[String], out: &st
     }
     // (64: no crosshair, as in the viewer's window.)
     let ui = ui | if terrain::scene() == Scene::Viewer { 64 } else { 0 };
-    let mut shelter = shelter::Shelter::new(settings.base, st.ops.clone());
+    let mut shelter = shelter::Shelter::new(st.ops.clone());
     shelter.update(cam.pos, None);
     r.write_shelter(&shelter.for_gpu());
     // `--film seasons|weather|day --dump DIR [--frames N] [--sub K]`: the

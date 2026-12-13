@@ -87,6 +87,9 @@ Decided against, for the picture:
   away most of the surface points' time and leave 4 cm steps on the ground,
   the trunks and the branches.
 - Foliage of the far rings made only when one comes near.
+- The rain-cover map (`shelter.rs`) at 16 cm rather than 4 cm: 0.09 s to
+  build instead of 0.37 s, but it misses the thin shell of the house roof
+  and some 50 columns get the floor below as their cover: rain in the room.
 - Chunks of the coarser rings kept in the GPU cache when they leave their
   window: they are cheap to make again; only the finest ring is kept.
 
