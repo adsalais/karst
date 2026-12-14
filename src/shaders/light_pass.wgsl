@@ -522,13 +522,25 @@ fn mirror_begin(p: vec3<f32>, ring: u32, rr: vec3<f32>, t_min: f32, sky_detail: 
 // ones skimming the ground toward a low sun, and most of them are on their
 // way into a hillside: counting them as clear let dawn light through the
 // mountain the sun was still behind.
+// Sun rays are traced exactly (lod 0): a node is never taken as one solid
+// block of its main material, however far the ray has gone. Coarsened, a
+// ray 40 to 80 m out took a whole block of a wood as solid foliage, and
+// whether it was then in the 16 cm ring (see-through foliage) or the 64 cm
+// ring (solid leaf clumps) depended on where the ring windows stood, so on
+// the way the camera came: a spot in a wood was lit when loaded there and
+// shaded after walking 5 m back to it (mean ground level 70.9 and 53.2 of
+// 255). Exact, it is 78.5 and 75.9. Cost: 0.24 to 0.73 ms more in the trace
+// pass (start view, wood view). A distance past which rays went on in the
+// 64 cm ring made it steady but darker than exact; a coarser grid made
+// see-through, or the leaf cards added to the 1 to 16 cm rings' foliage,
+// still changed with the way walked.
 fn sun_begin(p: vec3<f32>, ring: u32, t_min: f32, soft: bool, then: u32) {
     sun_then = then;
     sun_soft = soft;
     sun_through = 1.0;
     sun_k = 0u;
     sun_looking = false;
-    ray_begin(p, ring, job_sd, params.lod_secondary, SHADOW_STEPS, t_min);
+    ray_begin(p, ring, job_sd, 0.0, SHADOW_STEPS, t_min);
     job_state = J_SUN_RAY;
 }
 
@@ -643,21 +655,21 @@ fn job_advance() {
             // (A birch's foliage, material 26, is thinner: more gets through.)
             sun_through *= select(0.62, 0.80, sh.mat == 26u);
             sun_k += 1u;
-            ray_begin(sh.pos + job_sd * (70.0 / params.rings[sh.ring].cell), sh.ring, job_sd, params.lod_secondary, SHADOW_STEPS, 0.0);
+            ray_begin(sh.pos + job_sd * (70.0 / params.rings[sh.ring].cell), sh.ring, job_sd, 0.0, SHADOW_STEPS, 0.0);
         } else if (!sun_looking && shade) {
             // Deep in foliage: half of what is left still filters down, however
             // much foliage follows, unless something solid stands behind it. So
-            // look on, coarsely, from beyond each stretch of foliage in turn.
+            // look on, in long skips, from beyond each stretch of foliage in turn.
             sun_looking = true;
             sun_k = 1u;
-            ray_begin(sh.pos + job_sd * (FOLIAGE_SKIP / params.rings[sh.ring].cell), sh.ring, job_sd, params.lod_secondary * 4.0, 128u, 0.0);
+            ray_begin(sh.pos + job_sd * (FOLIAGE_SKIP / params.rings[sh.ring].cell), sh.ring, job_sd, 0.0, 128u, 0.0);
         } else if (!sun_looking) {
             sun_share = select(0.0, sun_through, !sh.hit && !sh.spent);
             job_state = sun_then;
         } else if (shade && sun_k < FOLIAGE_LOOKS) {
             sun_through *= FOLIAGE_DEEPER;
             sun_k += 1u;
-            ray_begin(sh.pos + job_sd * (FOLIAGE_SKIP / params.rings[sh.ring].cell), sh.ring, job_sd, params.lod_secondary * 4.0, 128u, 0.0);
+            ray_begin(sh.pos + job_sd * (FOLIAGE_SKIP / params.rings[sh.ring].cell), sh.ring, job_sd, 0.0, 128u, 0.0);
         } else {
             sun_share = select(sun_through * 0.5, 0.0, sh.spent || (sh.hit && !is_shade(sh.mat)));
             job_state = sun_then;
