@@ -914,34 +914,30 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // deeper. That band beside each crack is what gives the ice
                 // its thickness.
                 let sin_r = length(rd.xz) / 1.31;
-                let run = normalize(rd.xz + vec2<f32>(1e-5, 0.0)) * sin_r / sqrt(max(1.0 - sin_r * sin_r, 0.05)) * thick;
-                let step_cm = length(run) / 5.0;
-                var crack = 1.0 - smoothstep(0.5, 1.0, ice_cracks(ww) / max(1.2, 0.8 * edge_px));
-                var sheet = 0.0;
-                for (var k = 1; k <= 5; k++) {
-                    let d = ice_cracks(ww + run * (f32(k) / 5.0));
-                    sheet = max(sheet, (1.0 - smoothstep(0.5, 1.0, d / max(step_cm * 0.7, edge_px))) * pow(1.0 - f32(k) / 6.0, 2.0));
-                }
-                // (Finer cracks between them, at the surface only, and only close by.)
-                let hair = (1.0 - smoothstep(0.5, 1.0, ice_cracks(ww * 3.3 + vec2<f32>(517.0, 233.0)) / max(1.6, 2.6 * edge_px))) * (1.0 - smoothstep(1.5, 5.0, edge_px));
+                let tan_r = sin_r / sqrt(max(1.0 - sin_r * sin_r, 0.05));
+                // How far the nearest crack is, and how far on, the way the ray runs
+                // under the surface, the next one stands: so how deep down the ray
+                // meets its sheet (0: at the surface, 1: at the underside of the ice).
+                // Worked out, not searched for in steps: the band is one, and fades
+                // evenly. (Five steps down drew five bands.)
+                let ck = ice_cracks(ww, normalize(rd.xz + vec2<f32>(1e-5, 0.0)));
+                let down = ck.y / (tan_r * thick + 1e-3);
                 let seen = (1.0 - smoothstep(8.0, 30.0, edge_px)) * smoothstep(0.15, 0.5, old);
-                crack = max(crack, hair * 0.22) * seen;
-                sheet *= seen;
+                let crack = (1.0 - smoothstep(0.5, 1.0, ck.x / max(1.2, 0.8 * edge_px))) * seen;
+                let sheet = pow(1.0 - clamp(down, 0.0, 1.0), 1.6) * seen;
                 let light = sun_c * max(sun.y, 0.0) * cloud_shadow(cam_xz() + rd.xz * tw, 0.0) + sky_up * 0.95;
                 let body = mix(vec3<f32>(0.06, 0.15, 0.21), vec3<f32>(0.20, 0.33, 0.42), old * (0.6 + 0.4 * vnoise(wb, wl, 310))) * light * 0.55;
                 let see = mix(0.85, 0.5, old);   // how much of the water below shows through
                 var ice_c = mix(body, under, see);
                 ice_c = mix(ice_c, vec3<f32>(0.42, 0.62, 0.78) * light, sheet * 0.55);
                 ice_c = mix(ice_c, vec3<f32>(0.80, 0.90, 0.96) * light, crack * 0.85);
-                // Snow: as on the ground (see `need` there), and later where the
-                // wind sweeps the ice bare, in wide patches.
-                // (A fifth of what lies on the land: the wind sweeps the ice.
-                // With all of it the ice was never seen: by the time the cold
-                // has frozen the lake across, 16 cm lie, and it was white
-                // from shore to shore.)
-                let lying = snow_depth(0.0) * 0.22;
-                let need = 0.4 + 2.6 * vnoise(wb, wl, 43) + 1.4 * vnoise(wb, wl, 9) + 6.0 * vnoise(wb, wl, 900) * vnoise(wb, wl, 260);
-                let white = smoothstep(need, need + 0.8, lying) * smoothstep(0.0, 0.3, old);
+                // Snow: the wind sweeps the ice, and leaves it lying in a few
+                // patches only. While it snows it covers the ice as it covers
+                // the ground (see `need` there).
+                let snowing = params.wx0.y * (1.0 - smoothstep(-0.5, 1.5, params.wx1.x));
+                let need = 0.4 + 2.6 * vnoise(wb, wl, 43) + 1.4 * vnoise(wb, wl, 9);
+                let drift = smoothstep(0.66, 0.72, 0.6 * vnoise(wb, wl, 700) + 0.4 * vnoise(wb, wl, 150)) * smoothstep(1.0, 4.0, snow_depth(0.0));
+                let white = max(drift, smoothstep(need, need + 0.8, snow_depth(0.0) * smoothstep(0.0, 0.4, snowing))) * smoothstep(0.0, 0.3, old);
                 ice_c = mix(ice_c, vec3<f32>(0.90, 0.93, 0.98) * (0.93 + 0.07 * vnoise(wb, wl, 60)) * light, white);
                 ice_c = mix(ice_c, vec3<f32>(0.82, 0.90, 0.95) * light, rapid * select(0.0, 0.85, flow.x > 0.5) * (1.0 - white));
                 // A mirror at a low angle; none under snow.
@@ -1022,29 +1018,57 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     work[i] = vec4<f32>(c, 1.0);
 }
 
-// The lake ice's cracks: how far `w` (world cm) is from the nearest of them,
-// cm. Four sets of lines, each set running one way and bending a little on
-// its way; in each, a line every 7 m or so, and that one only in stretches.
-fn ice_cracks(w: vec2<f32>) -> f32 {
-    var best = 1.0e9;
-    for (var f = 0; f < 4; f++) {
-        let a = 0.35 + 0.93 * f32(f);
-        let across = vec2<f32>(cos(a), sin(a));
-        let v = dot(w, vec2<f32>(-across.y, across.x));
-        let u = dot(w, across) + (vnoise2(vec2<f32>(v / 1100.0 + 7.1 * f32(f), 3.3 * f32(f))) - 0.5) * 320.0;
-        let gap = 640.0 + 170.0 * f32(f);
-        let cell = floor(u / gap);
-        let h = hash_cell(vec3<i32>(i32(cell), f, 91));
-        let along = v / 2600.0 + f32((h >> 8u) & 255u) / 255.0;
-        let hs = hash_cell(vec3<i32>(i32(cell), f + 8, i32(floor(along))));
-        if (f32(hs & 255u) / 255.0 < 0.36) {
-            // (A stretch thins out to nothing at its ends.)
-            let ends = (0.5 - abs(fract(along) - 0.5)) * 2600.0;
-            let at = (cell + 0.2 + 0.6 * f32(h & 255u) / 255.0) * gap;
-            best = min(best, abs(u - at) + max(60.0 - ends, 0.0) * 0.5);
+// The lake ice's cracks, at `w` (world cm): x, how far the nearest is (cm);
+// y, how far on the next one stands going the way `dir` (cm). They are the
+// borders between the plates the ice has broken into, one plate round each
+// of a scatter of points, plates some 9 m by 19: so every crack runs straight, or
+// nearly (the whole is bent a little), until it meets another, and none
+// ends in the middle of the ice.
+fn ice_cracks(w_in: vec2<f32>, dir_in: vec2<f32>) -> vec2<f32> {
+    let bent = w_in + (vec2<f32>(vnoise2(w_in / 1300.0), vnoise2(w_in / 1300.0 + vec2<f32>(17.3, 5.1))) - 0.5) * 300.0;
+    // (The plates are twice as long one way as the other: as wide as long,
+    // they were a honeycomb.)
+    let turn = vec2<f32>(0.825, 0.565);
+    let w = vec2<f32>((turn.x * bent.x + turn.y * bent.y) * 0.5, turn.x * bent.y - turn.y * bent.x);
+    let dir_s = vec2<f32>((turn.x * dir_in.x + turn.y * dir_in.y) * 0.5, turn.x * dir_in.y - turn.y * dir_in.x);
+    let dir = dir_s / max(length(dir_s), 1e-4);
+    let size = 950.0;
+    let g = w / size;
+    let ci = vec2<i32>(floor(g));
+    let fr = g - floor(g);
+    // The plate this point is in: the nearest of the points.
+    var near = 1.0e9;
+    var a = vec2<f32>(0.0);
+    for (var k = 0; k < 9; k++) {
+        let o = vec2<i32>(k % 3 - 1, k / 3 - 1);
+        let h = hash_cell(vec3<i32>(ci.x + o.x, 57, ci.y + o.y));
+        let site = vec2<f32>(o) + 0.04 + 0.92 * vec2<f32>(f32(h & 1023u), f32((h >> 10u) & 1023u)) / 1023.0 - fr;
+        let d = dot(site, site);
+        if (d < near) {
+            near = d;
+            a = site;
         }
     }
-    return best;
+    // Its borders: half way to each of the others.
+    var edge = 1.0e9;
+    var ahead = 1.0e9;
+    for (var k = 0; k < 25; k++) {
+        let o = vec2<i32>(k % 5 - 2, k / 5 - 2);
+        let h = hash_cell(vec3<i32>(ci.x + o.x, 57, ci.y + o.y));
+        let b = vec2<f32>(o) + 0.04 + 0.92 * vec2<f32>(f32(h & 1023u), f32((h >> 10u) & 1023u)) / 1023.0 - fr;
+        let ab = b - a;
+        if (dot(ab, ab) > 1e-4) {
+            let n = normalize(ab);
+            let d = dot((a + b) * 0.5, n);
+            // (Back to true centimetres from the squeezed ones.)
+            edge = min(edge, d / length(vec2<f32>(n.x * 0.5, n.y)));
+            let v = dot(dir, n);
+            if (v > 1e-3) {
+                ahead = min(ahead, d / v / max(length(dir_s), 1e-4));
+            }
+        }
+    }
+    return vec2<f32>(edge, ahead) * size;
 }
 
 // ------------------------------------------- pass 4: anti-aliasing ---
