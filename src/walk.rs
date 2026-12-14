@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 pub const EYE: f64 = 165.0;
+/// The slowest the view goes to its place above the feet, cm/s (see `step`).
+const EYE_LEAST: f64 = 20.0;
 const RADIUS: f64 = 18.0;
 const STEP_UP: f64 = 44.0;
 /// The longest move made in one go, cm. Faster movement is split into
@@ -158,11 +160,25 @@ impl Walker {
             feet = self.substep(feet, wish, jump, dt / n as f64);
         }
 
-        // The view follows the feet smoothly.
+        // The view follows the feet smoothly, but never slower than EYE_LEAST,
+        // so that it arrives. Closing a share of the gap each frame never
+        // quite does: after a run the eye was a few cm from its place and
+        // crept there for half a second. All that time the camera counted as
+        // moving, by far less than a pixel, and the picture, which no longer
+        // moved to the eye, kept the shimmer of a moving one (the speckle
+        // where one ring hands over to the next, fine foliage); then it went
+        // calm all at once. Measured at 144 frames a second on crowns 30 m
+        // off, in 4 px blocks, 1.5 % of them changed by more than 4 of 255
+        // each frame until the camera stood: for 59 frames after the feet
+        // stopped with the eye 4 cm away, and 68 with it 10 cm away. With
+        // this, 21 and 30, in which the eye can be seen to move. (At 8 cm/s,
+        // 30 and 39. Putting the eye in its place once within 0.1 cm: 38
+        // and 47.)
         let first = self.feet_y.is_none();
         self.feet_y = Some(feet.y);
         let target = feet.y + EYE;
-        let view = if first { target } else { eye.y + (target - eye.y) * (dt * 14.0).min(1.0) };
+        let gap = target - eye.y;
+        let view = if first { target } else { eye.y + gap.signum() * (gap.abs() * (dt * 14.0).min(1.0)).max(EYE_LEAST * dt).min(gap.abs()) };
         DVec3::new(feet.x, view, feet.z)
     }
 
@@ -292,6 +308,26 @@ mod tests {
         assert!(w.on_ground);
         // Standing on the ground, or on a boulder or root that happens to be there.
         assert!((eye.y - EYE - ground) > -12.0 && (eye.y - EYE - ground) < 200.0, "feet {} vs ground {}", eye.y - EYE, ground);
+    }
+
+    #[test]
+    fn the_view_comes_to_rest_soon_after_the_feet() {
+        // Down a slope at a run, then standing: the eye must be in its place,
+        // and stay there, well within half a second (see EYE_LEAST).
+        let (x, z) = (t::HOUSE_X as f64 - 1500.0, t::HOUSE_Z as f64 - 1500.0);
+        let ground = t::surface_height(x as i32, z as i32) as f64;
+        let mut w = Walker::new(1, Default::default());
+        let eye = walk(&mut w, DVec3::new(x, ground + 200.0, z), DVec3::ZERO, 2.0);
+        let mut eye = walk(&mut w, eye, DVec3::new(720.0, 0.0, 0.0), 2.0);
+        let mut moved = 0;
+        for k in 0..72 {
+            let next = w.step(eye, DVec3::ZERO, false, 1.0 / 144.0);
+            if next != eye {
+                moved = k + 1;
+            }
+            eye = next;
+        }
+        assert!(moved <= 36, "the eye still moved {moved} frames after the feet stopped");
     }
 
     #[test]
