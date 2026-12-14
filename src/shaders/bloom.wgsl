@@ -47,8 +47,19 @@ fn meter(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var e = goal;
     if (old.y > 0.5) {
-        // Getting used to the dark takes longer than to the light.
-        e = mix(old.x, goal, select(0.025, 0.06, goal < old.x));
+        // Getting used to the dark takes longer than to the light. But only
+        // for a real change of light (out of the sun into a room, a factor
+        // of two or more): small changes, such as the view filling with
+        // leaves as one walks in under a tree, are followed at once. At the
+        // slow rate the exposure lagged behind them, and the picture
+        // brightened for a second after one stopped. Walking in under a
+        // broadleaf at 5 cm a frame, the difference between the picture
+        // walking and 300 frames after stopping (mean over 50 px, of 255)
+        // went from 3.16 to 1.75 (2.1 cm a frame: 1.46 to 1.32); the
+        // brightness pumps by 0.12 of a level from frame to frame while
+        // walking, instead of 0.04.
+        let slow = select(0.025, 0.06, goal < old.x);
+        e = mix(old.x, goal, mix(0.15, slow, smoothstep(0.2, 0.7, abs(log(goal / old.x)))));
     }
     work[cell] = vec4<f32>(e, 1.0, 0.0, 0.0);
 }
