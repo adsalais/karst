@@ -900,23 +900,48 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 old = mix(0.55, 1.0, rapid);
             }
             if (frozen > 0.0) {
-                // Cracks: thin pale lines where two noise fields cross their middle.
-                let crack = (1.0 - smoothstep(0.0, 0.012 + 0.004 * edge_px, abs(vnoise(wb, wl, 230) - 0.5))) * old * (1.0 - smoothstep(4.0, 12.0, edge_px));
-                var ice_c = mix(vec3<f32>(0.20, 0.30, 0.36), vec3<f32>(0.56, 0.68, 0.74), old) * (0.85 + 0.3 * vnoise(wb, wl, 90));
-                ice_c = mix(ice_c, vec3<f32>(0.85, 0.92, 0.96), crack * 0.7);
+                // Clear ice, dark with the water under it and a mirror at a low
+                // angle; a few long cracks; snow over it in patches as it falls.
+                // (It used to be pale all through, with curling lines where a
+                // noise crossed its middle: it read as snow with scribbles on it.)
+                let thick = mix(8.0, 55.0, old);                                // cm
+                let ww = vec2<f32>(wb.xz) + wl.xz;
+                // A crack goes down through the ice as a sheet, and the eye's
+                // ray, bent as it enters, runs on under the surface: where it
+                // meets a sheet lower down the crack shows again, paler the
+                // deeper. That band beside each crack is what gives the ice
+                // its thickness.
+                let sin_r = length(rd.xz) / 1.31;
+                let run = normalize(rd.xz + vec2<f32>(1e-5, 0.0)) * sin_r / sqrt(max(1.0 - sin_r * sin_r, 0.05)) * thick;
+                let step_cm = length(run) / 5.0;
+                var crack = 1.0 - smoothstep(0.5, 1.0, ice_cracks(ww) / max(1.2, 0.8 * edge_px));
+                var sheet = 0.0;
+                for (var k = 1; k <= 5; k++) {
+                    let d = ice_cracks(ww + run * (f32(k) / 5.0));
+                    sheet = max(sheet, (1.0 - smoothstep(0.5, 1.0, d / max(step_cm * 0.7, edge_px))) * pow(1.0 - f32(k) / 6.0, 2.0));
+                }
+                // (Finer cracks between them, at the surface only, and only close by.)
+                let hair = (1.0 - smoothstep(0.5, 1.0, ice_cracks(ww * 3.3 + vec2<f32>(517.0, 233.0)) / max(1.6, 2.6 * edge_px))) * (1.0 - smoothstep(1.5, 5.0, edge_px));
+                let seen = (1.0 - smoothstep(8.0, 30.0, edge_px)) * smoothstep(0.15, 0.5, old);
+                crack = max(crack, hair * 0.22) * seen;
+                sheet *= seen;
+                let light = sun_c * max(sun.y, 0.0) * cloud_shadow(cam_xz() + rd.xz * tw, 0.0) + sky_up * 0.95;
+                let body = mix(vec3<f32>(0.06, 0.15, 0.21), vec3<f32>(0.20, 0.33, 0.42), old * (0.6 + 0.4 * vnoise(wb, wl, 310))) * light * 0.55;
+                let see = mix(0.85, 0.5, old);   // how much of the water below shows through
+                var ice_c = mix(body, under, see);
+                ice_c = mix(ice_c, vec3<f32>(0.42, 0.62, 0.78) * light, sheet * 0.55);
+                ice_c = mix(ice_c, vec3<f32>(0.80, 0.90, 0.96) * light, crack * 0.85);
+                // Snow: as on the ground (see `need` there), and later where the
+                // wind sweeps the ice bare, in wide patches.
                 let lying = snow_depth(0.0);
-                let white = smoothstep(1.0, 3.0, lying - 2.5 * vnoise(wb, wl, 140)) * old;
-                ice_c = mix(ice_c, vec3<f32>(0.90, 0.93, 0.98), white);
-                ice_c = mix(ice_c, vec3<f32>(0.82, 0.90, 0.95), rapid * select(0.0, 0.85, flow.x > 0.5));
-                // (Lit by the open sky and by the sun through the clouds. The
-                // shadows of the shore are not on it: taken from the bed under
-                // the ice, they came out as blue blots where the bed is dark.)
-                let lit_ice = ice_c * (sun_c * max(sun.y, 0.0) * cloud_shadow(cam_xz() + rd.xz * tw, 0.0) + sky_up * 0.95);
-                // Still a mirror at a low angle, a dull one; none under snow.
-                let fres_ice = (0.03 + 0.97 * pow(1.0 - max(-rd.y, 0.0), 5.0)) * (1.0 - white) * 0.6;
+                let need = 0.4 + 2.6 * vnoise(wb, wl, 43) + 1.4 * vnoise(wb, wl, 9) + 6.0 * vnoise(wb, wl, 900) * vnoise(wb, wl, 260);
+                let white = smoothstep(need, need + 0.8, lying) * smoothstep(0.0, 0.3, old);
+                ice_c = mix(ice_c, vec3<f32>(0.90, 0.93, 0.98) * (0.93 + 0.07 * vnoise(wb, wl, 60)) * light, white);
+                ice_c = mix(ice_c, vec3<f32>(0.82, 0.90, 0.95) * light, rapid * select(0.0, 0.85, flow.x > 0.5) * (1.0 - white));
+                // A mirror at a low angle; none under snow.
+                let fres_ice = (0.03 + 0.97 * pow(1.0 - max(-rd.y, 0.0), 5.0)) * (1.0 - white) * (1.0 - 0.6 * crack) * 0.85;
                 let flat = mirror_for(gid.xy);
-                let see = mix(0.75, 0.12, old) * (1.0 - white);   // how much of the water below shows through
-                let frozen_c = mix(mix(lit_ice, under, see), select(flat, refl, dot(flat, vec3<f32>(1.0)) <= 0.0), fres_ice);
+                let frozen_c = mix(ice_c, select(flat, refl, dot(flat, vec3<f32>(1.0)) <= 0.0), fres_ice);
                 surface = mix(surface, frozen_c, frozen);
             }
         }
@@ -952,6 +977,31 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     // This frame's picture, before anti-aliasing: into the first scratch
     // section, which the blur no longer needs.
     work[i] = vec4<f32>(c, 1.0);
+}
+
+// The lake ice's cracks: how far `w` (world cm) is from the nearest of them,
+// cm. Four sets of lines, each set running one way and bending a little on
+// its way; in each, a line every 7 m or so, and that one only in stretches.
+fn ice_cracks(w: vec2<f32>) -> f32 {
+    var best = 1.0e9;
+    for (var f = 0; f < 4; f++) {
+        let a = 0.35 + 0.93 * f32(f);
+        let across = vec2<f32>(cos(a), sin(a));
+        let v = dot(w, vec2<f32>(-across.y, across.x));
+        let u = dot(w, across) + (vnoise2(vec2<f32>(v / 1100.0 + 7.1 * f32(f), 3.3 * f32(f))) - 0.5) * 320.0;
+        let gap = 640.0 + 170.0 * f32(f);
+        let cell = floor(u / gap);
+        let h = hash_cell(vec3<i32>(i32(cell), f, 91));
+        let along = v / 2600.0 + f32((h >> 8u) & 255u) / 255.0;
+        let hs = hash_cell(vec3<i32>(i32(cell), f + 8, i32(floor(along))));
+        if (f32(hs & 255u) / 255.0 < 0.36) {
+            // (A stretch thins out to nothing at its ends.)
+            let ends = (0.5 - abs(fract(along) - 0.5)) * 2600.0;
+            let at = (cell + 0.2 + 0.6 * f32(h & 255u) / 255.0) * gap;
+            best = min(best, abs(u - at) + max(60.0 - ends, 0.0) * 0.5);
+        }
+    }
+    return best;
 }
 
 // ------------------------------------------- pass 4: anti-aliasing ---
