@@ -687,7 +687,7 @@ fn fxaa(fc: vec2<f32>) -> vec3<f32> {
 // With the eye in the lake (composite.wgsl: `dived`): how far aside, in pixels,
 // the picture is looked up for the pixel at `fc`, and how much it is blurred
 // there (pixels). What is seen through the surface from below is bent by its
-// ripples; what is in the water wavers a little,
+// ripples and well out of focus (4 pixels of a picture 720 high); what is in the water wavers a little,
 // and is the less sharp the further off it is.
 fn dive_bend(fc: vec2<f32>) -> vec3<f32> {
     let wy = params.sun_dir.w;
@@ -717,9 +717,9 @@ fn dive_bend(fc: vec2<f32>) -> vec3<f32> {
         let g2 = textureLoad(gpos, vec2<i32>(to), 0);
         let rd2 = view_dir(to);
         if (g2.w >= 0.0 && (rd2.y <= 1e-4 || length(g2.xyz) <= wy / rd2.y)) {
-            return vec3<f32>(0.0, 0.0, 0.0008 * h * lean);
+            return vec3<f32>(0.0, 0.0, 0.0055 * h * lean);
         }
-        return vec3<f32>(bend, 0.0008 * h * lean);
+        return vec3<f32>(bend, 0.0055 * h * lean);
     }
     // (Little of either: at 1.3 pixels of blur from 5 m on, the whole picture was out of focus.)
     let far = clamp(dist / 1500.0, 0.0, 1.0);
@@ -736,7 +736,13 @@ fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     if (params.sky4.w > 0.5 && params.sun_dir.w > 0.0 && params.mode == 0u) {
         let bend = dive_bend(fc.xy);
         let at = fc.xy + bend.xy;
-        c = (tex(at + vec2<f32>(bend.z, 0.0)) + tex(at - vec2<f32>(bend.z, 0.0)) + tex(at + vec2<f32>(0.0, bend.z)) + tex(at - vec2<f32>(0.0, bend.z))) * 0.25;
+        // (Twelve points over a disc: four at its rim showed four pictures, not a blurred one.)
+        c = vec3<f32>(0.0);
+        for (var k = 0; k < 12; k++) {
+            let a = f32(k) * 2.399963;
+            c += tex(at + vec2<f32>(cos(a), sin(a)) * sqrt((f32(k) + 0.5) / 12.0) * bend.z);
+        }
+        c /= 12.0;
     } else if (params.samples < 12u && (u32(params.misc.x) & F_TAA) == 0u) {
         c = fxaa(fc.xy);
     } else {
