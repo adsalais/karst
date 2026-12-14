@@ -712,7 +712,9 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Water: see through it to the bed (tinted with depth), mirror on top,
     // more mirror-like at grazing angles (Fresnel).
-    let tw = water_t(gid.xy, rd, g1.w);
+    // (With the eye in the lake there is no surface in front: see `dived` below.)
+    let dived = params.sky4.w > 0.5 && params.sun_dir.w > 0.0;
+    let tw = select(water_t(gid.xy, rd, g1.w), -1.0, dived);
     let flow = water_flow;
     let tilt = water_slope;
     if (tw > 0.0) {
@@ -963,6 +965,41 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         c += sun_rays(rd, seen_to, jit);
     }
 
+    if (dived) {
+        // The eye is in the lake. Everything is seen through water, which
+        // takes the red out of it within a metre or two and hides it in its
+        // own colour within some ten; what lies deep was lit through the
+        // water above it, too. Looking up there is the surface from below:
+        // steeply, a window on the world above (all of it, squeezed into a
+        // cone 97 degrees wide: the display pass bends it by the ripples);
+        // at a lower angle no light comes in from outside, and the surface
+        // mirrors the water under it.
+        let wy = params.sun_dir.w;                                  // the surface, cm above the eye
+        let ts = select(-1.0, wy / max(rd.y, 1e-4), rd.y > 1e-4);    // to the surface along this ray
+        let fade = vec3<f32>(0.0110, 0.0042, 0.0034);               // as from above: see `through`
+        let murk = vec3<f32>(0.015, 0.085, 0.10) * (sun_c * max(sun.y, 0.0) * 0.35 + sky_up * 0.6) * exp(-wy * fade * 0.25) * 2.2;
+        var path = 1.0e5;
+        if (g1.w > 0.0 && (ts < 0.0 || g1.w < ts)) {
+            let below = max(wy - rd.y * g1.w, 0.0);
+            c *= exp(-below * fade * 0.5);
+            path = g1.w;
+        } else if (ts > 0.0) {
+            let nw = water_normal(params.rings[0].cam + rd * (ts / params.rings[0].cell), ts);
+            // (The ripples wave the window's edge, by half their tilt: by all of it the edge was torn into lobes.)
+            let cosi = clamp(dot(rd, normalize(nw + vec3<f32>(0.0, 1.0, 0.0))), 0.0, 1.0);
+            // (Snell: light gets out where the sine of the angle is under 1 / 1.333.)
+            let sin2 = 1.777 * (1.0 - cosi * cosi);
+            let window = 1.0 - smoothstep(0.86, 1.0, sin2);
+            // (A ripple tilted to the sun gathers its light, one tilted away spreads it: the window flickers.)
+            let glint = 1.0 + 3.0 * dot(nw.xz, normalize(sun.xz + vec2<f32>(1e-4, 0.0)));
+            c = mix(murk, c * (0.7 + 0.3 * window) * clamp(glint, 0.6, 1.6), window);
+            path = ts;
+        } else {
+            c = murk;
+        }
+        let through = exp(-min(path, 1.0e5) * fade);
+        c = c * through + murk * (vec3<f32>(1.0) - through);
+    }
     if (any(c != c)) {
         c = vec3<f32>(0.0);
     }
@@ -1085,7 +1122,7 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     // then blends with exactly itself.
     let g1 = geo_pos(gid.xy);
     let rd = centre_dir(gid.xy);
-    let tw = water_t(gid.xy, rd, g1.w);
+    let tw = select(water_t(gid.xy, rd, g1.w), -1.0, params.sky4.w > 0.5 && params.sun_dir.w > 0.0);
     var q = rd;
     var w_min = 0.05;
     if (tw > 0.0) {

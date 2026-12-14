@@ -49,7 +49,7 @@ struct Params {
     sky1: vec4<f32>,       // its second axis; w = how strong tonight's meteor shower is (0 to 1)
     sky2: vec4<f32>,       // its pole; w = which shower (0 or 1)
     sky3: vec4<f32>,       // toward the moon; w = its size (about 1)
-    sky4: vec4<f32>,       // toward the sun as the sky has it (it lights the moon)
+    sky4: vec4<f32>,       // toward the sun as the sky has it (it lights the moon); w = 1 while the eye is in a lake's water
     vol: vec4<f32>,        // the volume of running water (water_vol.wgsl): its corner from the camera (cm), w = a cell's size (cm)
     vol_at: vec4<f32>,     // the same corner in the world, in cells (wrapped)
     rings: array<Ring, 8>,

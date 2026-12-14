@@ -259,7 +259,10 @@ fn make_params(cam: &Camera, prev: &Camera, history: f32, time: f32, s: &Setting
     // (With the sun placed by hand the sky is that of the hour the clock would start from.)
     let k = sky::at(s.month, s.tod.unwrap_or(17.2));
     let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
-    let sky = [v4(k.axes[0], k.lit), v4(k.axes[1], k.shower), v4(k.axes[2], k.which), v4(k.moon, k.moon_size), v4(k.sun, 0.0)];
+    // Is the eye in a lake's water? (Not merely lower than the lakes stand: a hole dug there is dry.)
+    let (ex, ez) = (cam.pos.x.floor() as i32, cam.pos.z.floor() as i32);
+    let dived = cam.pos.y < terrain::WATER as f64 && (terrain::lake_level(terrain::surface_height(ex, ez)).is_some() || flow::flooded_at(ex, ez));
+    let sky = [v4(k.axes[0], k.lit), v4(k.axes[1], k.shower), v4(k.axes[2], k.which), v4(k.moon, k.moon_size), v4(k.sun, dived as u32 as f32)];
     let lamp = (s.lamp - cam.pos).as_vec3();
     // The lamp flame flickers a little.
     let flame = 0.9 + 0.06 * (time * 9.0).sin() + 0.04 * (time * 23.0).sin();

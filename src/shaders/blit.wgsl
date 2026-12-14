@@ -684,6 +684,34 @@ fn fxaa(fc: vec2<f32>) -> vec3<f32> {
     return b;
 }
 
+// With the eye in the lake (composite.wgsl: `dived`): how far aside, in pixels,
+// the picture is looked up for the pixel at `fc`, and how much it is blurred
+// there (pixels). What is seen through the surface from below is bent by its
+// ripples, the more the lower the angle; what is in the water wavers a little,
+// and is the less sharp the further off it is.
+fn dive_bend(fc: vec2<f32>) -> vec3<f32> {
+    let wy = params.sun_dir.w;
+    let rd = view_dir(fc);
+    let g = textureLoad(gpos, vec2<i32>(fc.xy), 0);
+    let dist = select(length(g.xyz), 1.0e9, g.w < 0.0);
+    let t = params.prev_right.w;
+    let h = f32(params.height);
+    let ts = wy / max(rd.y, 1e-4);
+    if (rd.y > 1e-4 && dist > ts) {
+        let r = params.rings[0];
+        let w = vec2<f32>(r.origin.xz * (64 * i32(r.cell))) + r.cam.xz * r.cell + rd.xz * ts;
+        // Three trains of ripples of unlike size, each running its own way.
+        var s = vec2<f32>(0.940, 0.342) * sin(dot(w, vec2<f32>(0.940, 0.342)) * 0.24 - t * 3.1)
+              + vec2<f32>(0.139, 0.990) * sin(dot(w, vec2<f32>(0.139, 0.990)) * 0.20 - t * 2.6) * 0.8
+              + vec2<f32>(0.545, 0.839) * sin(dot(w, vec2<f32>(0.545, 0.839)) * 0.076 - t * 1.7) * 1.3;
+        s *= 1.0 / (1.0 + ts / 900.0);
+        let lean = 1.0 + 3.0 * (1.0 - rd.y) * (1.0 - rd.y);
+        return vec3<f32>(vec2<f32>(dot(s, params.cam_right.xz), -dot(s, params.cam_fwd.xz + params.cam_up.xz)) * 0.006 * h * lean, 0.0015 * h * lean);
+    }
+    let far = clamp(dist / 500.0, 0.0, 1.0);
+    return vec3<f32>(vec2<f32>(sin(fc.y / h * 19.0 + t * 1.3), sin(fc.x / h * 16.0 + t * 1.1)) * 0.0016 * h * far, 0.0018 * h * far);
+}
+
 @fragment
 fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let x = min(u32(fc.x), params.width - 1u);
@@ -691,7 +719,11 @@ fn fs(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     // FXAA is only for when temporal anti-aliasing is switched off. (A still
     // image is anti-aliased either way, by averaging jittered frames.)
     var c: vec3<f32>;
-    if (params.samples < 12u && (u32(params.misc.x) & F_TAA) == 0u) {
+    if (params.sky4.w > 0.5 && params.sun_dir.w > 0.0 && params.mode == 0u) {
+        let bend = dive_bend(fc.xy);
+        let at = fc.xy + bend.xy;
+        c = (tex(at + vec2<f32>(bend.z, 0.0)) + tex(at - vec2<f32>(bend.z, 0.0)) + tex(at + vec2<f32>(0.0, bend.z)) + tex(at - vec2<f32>(0.0, bend.z))) * 0.25;
+    } else if (params.samples < 12u && (u32(params.misc.x) & F_TAA) == 0u) {
         c = fxaa(fc.xy);
     } else {
         let i = vec2<i32>(i32(x), i32(y));
