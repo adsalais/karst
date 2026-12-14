@@ -19,6 +19,8 @@ const TAA_PULL_STILL: f32 = 0.05;
 const TAA_RANGE: f32 = 1.25; // history is kept within this many standard deviations of the pixel's surroundings
 
 // How rough each material is: 1 = chalky, 0 = mirror.
+const SNOW_SKY: f32 = 0.95;
+
 fn roughness(m: u32) -> f32 {
     switch m {
         case 3u: { return 0.86; }            // limestone: chalky (at 0.62 it shone like wet stone)
@@ -932,13 +934,46 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 ice_c = mix(ice_c, vec3<f32>(0.42, 0.62, 0.78) * light, sheet * 0.55);
                 ice_c = mix(ice_c, vec3<f32>(0.80, 0.90, 0.96) * light, crack * 0.85);
                 // Snow: the wind sweeps the ice, and leaves it lying in a few
-                // patches only. While it snows it covers the ice as it covers
-                // the ground (see `need` there).
+                // drifts only. While it snows it covers the ice as it covers
+                // the ground. And it is the ground's snow: where it lies is
+                // settled the same way (`need`: a dusting in patches at a
+                // drift's rim, all of it inside), and it has the same grain
+                // and relief, the same sun on it, the same sparkle. (It was
+                // one flat white lit from straight above: beside the snow
+                // of the shore it looked painted on.)
                 let snowing = params.wx0.y * (1.0 - smoothstep(-0.5, 1.5, params.wx1.x));
                 let need = 0.4 + 2.6 * vnoise(wb, wl, 43) + 1.4 * vnoise(wb, wl, 9);
-                let drift = smoothstep(0.66, 0.72, 0.6 * vnoise(wb, wl, 700) + 0.4 * vnoise(wb, wl, 150)) * smoothstep(1.0, 4.0, snow_depth(0.0));
-                let white = max(drift, smoothstep(need, need + 0.8, snow_depth(0.0) * smoothstep(0.0, 0.4, snowing))) * smoothstep(0.0, 0.3, old);
-                ice_c = mix(ice_c, vec3<f32>(0.90, 0.93, 0.98) * (0.93 + 0.07 * vnoise(wb, wl, 60)) * light, white);
+                let drift = 7.0 * smoothstep(0.60, 0.78, 0.6 * vnoise(wb, wl, 700) + 0.4 * vnoise(wb, wl, 150)) * smoothstep(1.0, 4.0, snow_depth(0.0));
+                let lying = max(drift, snow_depth(0.0) * smoothstep(0.0, 0.4, snowing));   // cm
+                let white = smoothstep(need, need + 0.8, lying) * smoothstep(0.0, 0.3, old);
+                if (white > 0.0) {
+                    let up = vec3<f32>(0.0, 1.0, 0.0);
+                    let p0 = params.rings[0].cam + rd * (tw / params.rings[0].cell);
+                    var sn = bumped(6u, 0u, p0, up, tw);
+                    var snow_alb = vec3<f32>(0.90, 0.93, 0.98) * (0.93 + 0.07 * vnoise(wb, wl, 60));
+                    var snow_rough = roughness(6u);
+                    if (feat(F_DETAIL) && tw < 6000.0) {
+                        let rc = recipe(6u, up);
+                        let d = surface_detail(rc, 0u, p0, tw * 2.0 * params.cam_fwd.w / f32(params.height) / sqrt(max(-rd.y, 0.08)));
+                        sn = normalize(sn - (d.xyz - up * d.y) * rc.relief);
+                        snow_alb *= (1.0 - rc.tone * 0.5 + rc.tone * d.w) * mix(1.0 - rc.pit, 1.0, smoothstep(0.12, 0.38, d.w));
+                        snow_rough = clamp(snow_rough + (0.5 - d.w) * rc.gloss, 0.25, 0.95);
+                    }
+                    // The shadows of the shore: the bed's own, where the water is
+                    // shallow and the bed lies right under the ice. (The ice has
+                    // none of its own: it is not in the picture the light is worked
+                    // out for.) Further out, the clouds' only.
+                    let clouds = cloud_shadow(cam_xz() + rd.xz * tw, 0.0);
+                    let sun_here = mix(clouds, sun_seen, 1.0 - smoothstep(40.0, 200.0, depth));
+                    var snow_c = (snow_alb * max(dot(sn, sun), 0.0) + vec3<f32>(sun_specular(sn, -rd, sun, snow_rough))) * sun_c * sun_here;
+                    let grain = hash_cell(vec3<i32>(i32(floor(wl.x * 0.7)), 0, i32(floor(wl.z * 0.7))) + wb);
+                    if ((grain & 255u) > 251u) {
+                        snow_c += sun_c * sun_here * 2.5 * pow(max(dot(reflect(rd, sn), sun), 0.0), 24.0);
+                    }
+                    let snow_fres = (0.04 + 0.96 * pow(1.0 - max(dot(sn, -rd), 0.0), 5.0)) * (1.0 - snow_rough) * (1.0 - snow_rough);
+                    snow_c += snow_alb * sky_up * SNOW_SKY + sky(reflect(rd, sn), false) * snow_fres;
+                    ice_c = mix(ice_c, snow_c, white);
+                }
                 ice_c = mix(ice_c, vec3<f32>(0.82, 0.90, 0.95) * light, rapid * select(0.0, 0.85, flow.x > 0.5) * (1.0 - white));
                 // A mirror at a low angle; none under snow.
                 let fres_ice = (0.03 + 0.97 * pow(1.0 - max(-rd.y, 0.0), 5.0)) * (1.0 - white) * (1.0 - 0.6 * crack) * 0.85;
