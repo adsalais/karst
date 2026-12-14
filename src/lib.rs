@@ -34,6 +34,7 @@
 //!   --temp C            the temperature at the lake now, degrees C (left out: the season's and the hour's)
 //!   --flash             (pictures) a stroke of lightning ahead, at its brightest
 //!   --mist M, --fog F, --rays R   (pictures) mist over the low ground, fog and sun rays held at 0 to 1
+//!   --snow CM           (pictures) that much snow lying everywhere, whatever the cold has left
 //!   --ui                (pictures) with the clock and the sliders drawn, as on screen
 //!
 //! Headless screenshot:
@@ -1406,6 +1407,11 @@ pub fn run(scene: Scene) {
     };
     settings.weather.held = [arg(&args, "--mist"), arg(&args, "--fog"), arg(&args, "--rays")];
     settings.weather.hold();
+    // `--snow CM`: that much snow lying, at every height, whatever the cold
+    // has left (0: a frozen lake with its ice bare).
+    if let Some(cm) = arg::<f32>(&args, "--snow") {
+        settings.weather.snow = [cm; weather::BANDS];
+    }
     // (Before the water starts: in a frost it stands still from the first.)
     flow::freeze(settings.weather.ice);
     // 1 cm cells near the camera, then 4 cm and coarser, smoothed (--voxels:
