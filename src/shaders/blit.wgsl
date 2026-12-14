@@ -706,10 +706,11 @@ fn dive_bend(fc: vec2<f32>) -> vec3<f32> {
               + vec2<f32>(0.545, 0.839) * sin(dot(w, vec2<f32>(0.545, 0.839)) * 0.076 - t * 1.7) * 1.3;
         s *= 1.0 / (1.0 + ts / 900.0);
         let lean = 1.0 + 3.0 * (1.0 - rd.y) * (1.0 - rd.y);
-        return vec3<f32>(vec2<f32>(dot(s, params.cam_right.xz), -dot(s, params.cam_fwd.xz + params.cam_up.xz)) * 0.006 * h * lean, 0.0015 * h * lean);
+        return vec3<f32>(vec2<f32>(dot(s, params.cam_right.xz), -dot(s, params.cam_fwd.xz + params.cam_up.xz)) * 0.006 * h * lean, 0.0008 * h * lean);
     }
-    let far = clamp(dist / 500.0, 0.0, 1.0);
-    return vec3<f32>(vec2<f32>(sin(fc.y / h * 19.0 + t * 1.3), sin(fc.x / h * 16.0 + t * 1.1)) * 0.0016 * h * far, 0.0018 * h * far);
+    // (Little of either: at 1.3 pixels of blur from 5 m on, the whole picture was out of focus.)
+    let far = clamp(dist / 1500.0, 0.0, 1.0);
+    return vec3<f32>(vec2<f32>(sin(fc.y / h * 19.0 + t * 1.3), sin(fc.x / h * 16.0 + t * 1.1)) * 0.0010 * h * far, 0.0007 * h * far);
 }
 
 @fragment

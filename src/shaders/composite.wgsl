@@ -985,7 +985,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         var path = 1.0e5;
         if (g1.w > 0.0 && (ts < 0.0 || g1.w < ts)) {
             let below = max(wy - rd.y * g1.w, 0.0);
-            c *= exp(-below * fade * 0.5);
+            c *= exp(-below * fade * 0.33);
             path = g1.w;
         } else if (ts > 0.0) {
             let nw = water_normal(params.rings[0].cam + rd * (ts / params.rings[0].cell), ts);
@@ -1001,7 +1001,10 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             c = murk;
         }
-        let through = exp(-min(path, 1.0e5) * fade);
+        // (A third of what the water takes from above, where it is looked
+        // into at a slant through its mirror: at the full rate nothing was
+        // left of a boulder 5 m off, and a swimmer saw only fog.)
+        let through = exp(-min(path, 1.0e5) * fade * 0.33);
         c = c * through + murk * (vec3<f32>(1.0) - through);
     }
     if (any(c != c)) {
