@@ -214,8 +214,11 @@ fn water_t(px: vec2<u32>, rd: vec3<f32>, dist: f32) -> f32 {
 // Ripple normal at a point on the water (position in ring-0 cells).
 fn water_normal(p: vec3<f32>, t: f32) -> vec3<f32> {
     let r = params.rings[0];
-    let base = r.origin * (64 * i32(r.cell));
-    // The third noise axis is time, so ripples shift and change shape.
+    // The third noise axis is time, so ripples shift and change shape. (So
+    // the ring's own height must stay out of it: with it in, the pattern
+    // jumped to another, 64 cm of that axis or 2.9 s away, each time the
+    // finest ring moved up or down a chunk, as it does going down to a lake.)
+    let base = vec3<i32>(r.origin.x, 0, r.origin.z) * (64 * i32(r.cell));
     let local = vec3<f32>(p.x * r.cell, params.prev_right.w * 22.0, p.z * r.cell);
     var g = vec2<f32>(0.0);
     for (var o = 0; o < 2; o++) {
