@@ -24,10 +24,18 @@ fn surf_from_hit(h: Hit) -> Surf {
     // Snow lying on it: light that bounces off the ground is then white.
     // (Roughly: wherever a surface faces up and a hand's depth lies at that height.)
     let hr = params.rings[h.ring];
-    let lying = smoothstep(2.0, 6.0, snow_depth((h.pos.y - hr.cam.y) * hr.cell - params.sun_dir.w)) * smoothstep(0.4, 0.8, h.normal.y);
+    s.foliage = h.mat == 14u || h.mat == 15u || is_shade(h.mat);
+    let depth = snow_depth((h.pos.y - hr.cam.y) * hr.cell - params.sun_dir.w);
+    var lying = smoothstep(2.0, 6.0, depth) * smoothstep(0.4, 0.8, h.normal.y);
+    if (s.foliage) {
+        // A crown: snow lies on the top of every bough (composite.wgsl), and
+        // from the side one sees those tops, not the side of a block of
+        // leaves. Without this a lake mirrored its shore's trees in their
+        // autumn colours, bare of snow, under trees that stood white.
+        lying = smoothstep(1.0, 7.0, depth) * max(smoothstep(-0.1, 0.5, h.normal.y), 0.5);
+    }
     s.alb = mix(s.alb, vec3<f32>(0.88, 0.91, 0.96), lying * 0.85);
     s.emis = emission(h.mat);
-    s.foliage = h.mat == 14u || h.mat == 15u || is_shade(h.mat);
     s.crown = s.foliage;
     s.lift = 0.02;
     s.t_min = 0.0;
