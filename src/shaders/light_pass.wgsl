@@ -244,8 +244,8 @@ fn water_normal(p: vec3<f32>, t: f32) -> vec3<f32> {
     // of it. (Before, two square noises of 32 and 128 cm, only flattened
     // by 1 / (1 + t / 25 m): standing by the lake, in the water just under
     // the far shore, 2.50 % of the pixels jumped by more than 6 of 255 and
-    // back from one frame to the next; now 0.09 %. Half way there, 0.79 %
-    // and 0.09 %. Fading from 0.6 of the spacing to twice it: 0.30 % and
+    // back from one frame to the next; now 0.09 %, which is what is left
+    // there with no ripples at all. Half way there, 0.79 % and 0.06 %. Fading from 0.6 of the spacing to twice it: 0.30 % and
     // 1.15 %. The shading pass: 2.52 ms before, 2.68 ms now, four runs each.)
     let px = t * 2.0 * params.cam_fwd.w / f32(params.height);
     let strip = px / max(abs(p.y - r.cam.y) * r.cell / max(t, 1.0), 0.02);
@@ -285,12 +285,13 @@ fn water_normal(p: vec3<f32>, t: f32) -> vec3<f32> {
         let ring = exp(-pow((dist - age * 11.0) / 1.3, 2.0)) * (1.0 - age) * on;
         g += off / dist * ring * 1.6 * (1.0 - t / 3000.0);
     }
-    // And all of them flatten with distance, to a fifth at 50 m: a tilt
-    // bends the mirror image by as many pixels far off as close by, and
-    // far water that swings as wide as the water at one's feet looks rough,
-    // where a real lake seen from afar lies almost still.
+    // And all of them flatten with distance, little by little, down to
+    // nothing 45 m off: a tilt bends the mirror image by as many pixels far
+    // off as close by, and far water that swings as wide as the water at
+    // one's feet looks rough, where a real lake seen from afar lies still.
     let far = t / 2500.0;
-    return normalize(vec3<f32>(-g.x, 0.0, -g.y) * 0.22 / (1.0 + far * far) + vec3<f32>(0.0, 1.0, 0.0));
+    let flat = (1.0 - smoothstep(1500.0, 4500.0, t)) / (1.0 + far * far);
+    return normalize(vec3<f32>(-g.x, 0.0, -g.y) * 0.22 * flat + vec3<f32>(0.0, 1.0, 0.0));
 }
 
 // How far (in lighting pixels) the water's mirror rays are spread around
