@@ -935,7 +935,11 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
                 ice_c = mix(ice_c, vec3<f32>(0.80, 0.90, 0.96) * light, crack * 0.85);
                 // Snow: as on the ground (see `need` there), and later where the
                 // wind sweeps the ice bare, in wide patches.
-                let lying = snow_depth(0.0);
+                // (A fifth of what lies on the land: the wind sweeps the ice.
+                // With all of it the ice was never seen: by the time the cold
+                // has frozen the lake across, 16 cm lie, and it was white
+                // from shore to shore.)
+                let lying = snow_depth(0.0) * 0.22;
                 let need = 0.4 + 2.6 * vnoise(wb, wl, 43) + 1.4 * vnoise(wb, wl, 9) + 6.0 * vnoise(wb, wl, 900) * vnoise(wb, wl, 260);
                 let white = smoothstep(need, need + 0.8, lying) * smoothstep(0.0, 0.3, old);
                 ice_c = mix(ice_c, vec3<f32>(0.90, 0.93, 0.98) * (0.93 + 0.07 * vnoise(wb, wl, 60)) * light, white);
