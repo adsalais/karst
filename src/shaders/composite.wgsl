@@ -1125,14 +1125,24 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     // moved, a hole just dug) is still gone within a quarter of a second.
     let kept = last_at(fp);
     var old = clamp(kept, low, high);
-    if (camera_still() && tw <= 0.0) {
-        old = mix(kept, old, TAA_PULL_STILL);
+    // (Water moves, so it is left out of all this, but only as far as its
+    // ripples go: from 15 m they fade, and beyond 45 m it lies still, see
+    // `water_normal`. Taken as moving there too, the far water never
+    // settled: a fifth of each new frame, each drawn a part of a pixel
+    // aside, kept its mirror image wandering. Measured standing by the
+    // lake, time held, in 4 px blocks just under the far shore: 9.4 of 255
+    // between the least and the most in a second, the land above it 1.1;
+    // now 1.65. And of the pixels of the shoreline itself 0.35 % jumped by
+    // more than 6 and back from one frame to the next; now none.)
+    let lively = select(0.0, 1.0 - smoothstep(1500.0, 4500.0, tw), tw > 0.0);
+    if (camera_still()) {
+        old = mix(kept, old, mix(TAA_PULL_STILL, 1.0, lively));
     }
     // Standing still, each new frame also counts for less: what differs
     // from frame to frame is then mostly the sub-pixel shift itself, and the
     // less of it gets through, the steadier fine detail is.
     var share = select(TAA_NEW, TAA_NEW_WATER, tw > 0.0);
-    if (camera_still() && tw <= 0.0) {
+    if (camera_still() && lively < 1.0) {
         // Very little, and the same from the first frame: the picture one
         // stops on is the moving one, and it turns into the standing one
         // (sharper, each pixel the average of many frames) too slowly to be
@@ -1148,7 +1158,7 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
         // one stands (the hour, a leaf the wind moved) still arrives, three
         // times slower than at 0.006; the range above is what clears stale
         // colour.
-        share = TAA_NEW_STILL;
+        share = mix(TAA_NEW_STILL, share, lively);
     }
     if (camera_still() && g1.w <= 0.0 && tw <= 0.0
         && geo_pos(min(gid.xy + vec2<u32>(2u, 0u), vec2<u32>(params.width - 1u, params.height - 1u))).w <= 0.0
