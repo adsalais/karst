@@ -973,11 +973,9 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         // The eye is in the lake. Everything is seen through water, which
         // takes the red out of it within a metre or two and hides it in its
         // own colour within some ten; what lies deep was lit through the
-        // water above it, too. Looking up there is the surface from below:
-        // steeply, a window on the world above (all of it, squeezed into a
-        // cone 97 degrees wide: the display pass bends it by the ripples);
-        // at a lower angle no light comes in from outside, and the surface
-        // mirrors the water under it.
+        // water above it, too. Looking up there is the surface from below,
+        // and the world above through it, which the display pass bends by
+        // the ripples.
         let wy = params.sun_dir.w;                                  // the surface, cm above the eye
         let ts = select(-1.0, wy / max(rd.y, 1e-4), rd.y > 1e-4);    // to the surface along this ray
         let fade = vec3<f32>(0.0110, 0.0042, 0.0034);               // as from above: see `through`
@@ -989,14 +987,15 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
             path = g1.w;
         } else if (ts > 0.0) {
             let nw = water_normal(params.rings[0].cam + rd * (ts / params.rings[0].cell), ts);
-            // (The ripples wave the window's edge, by half their tilt: by all of it the edge was torn into lobes.)
-            let cosi = clamp(dot(rd, normalize(nw + vec3<f32>(0.0, 1.0, 0.0))), 0.0, 1.0);
-            // (Snell: light gets out where the sine of the angle is under 1 / 1.333.)
-            let sin2 = 1.777 * (1.0 - cosi * cosi);
-            let window = 1.0 - smoothstep(0.86, 1.0, sin2);
-            // (A ripple tilted to the sun gathers its light, one tilted away spreads it: the window flickers.)
-            let glint = 1.0 + 3.0 * dot(nw.xz, normalize(sun.xz + vec2<f32>(1e-4, 0.0)));
-            c = mix(murk, c * (0.7 + 0.3 * window) * clamp(glint, 0.6, 1.6), window);
+            // All of the world above shows through it, a little dimmer the
+            // lower the angle, and its ripples catch the sun's light or turn
+            // from it. (Real water shows it only inside a cone 97 degrees
+            // wide and is a dark mirror outside: drawn so, with the picture
+            // itself not squeezed into the cone, it was a bright patch in a
+            // dark field, and read as a lamp, not as a surface.)
+            let low = 1.0 - smoothstep(0.1, 0.7, rd.y);
+            let glint = clamp(1.0 + 1.5 * dot(nw.xz, normalize(sun.xz + vec2<f32>(1e-4, 0.0))), 0.85, 1.2);
+            c = mix(c * glint, murk, 0.25 * low);
             path = ts;
         } else {
             c = murk;

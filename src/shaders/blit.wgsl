@@ -687,7 +687,7 @@ fn fxaa(fc: vec2<f32>) -> vec3<f32> {
 // With the eye in the lake (composite.wgsl: `dived`): how far aside, in pixels,
 // the picture is looked up for the pixel at `fc`, and how much it is blurred
 // there (pixels). What is seen through the surface from below is bent by its
-// ripples, the more the lower the angle; what is in the water wavers a little,
+// ripples; what is in the water wavers a little,
 // and is the less sharp the further off it is.
 fn dive_bend(fc: vec2<f32>) -> vec3<f32> {
     let wy = params.sun_dir.w;
@@ -704,9 +704,22 @@ fn dive_bend(fc: vec2<f32>) -> vec3<f32> {
         var s = vec2<f32>(0.940, 0.342) * sin(dot(w, vec2<f32>(0.940, 0.342)) * 0.24 - t * 3.1)
               + vec2<f32>(0.139, 0.990) * sin(dot(w, vec2<f32>(0.139, 0.990)) * 0.20 - t * 2.6) * 0.8
               + vec2<f32>(0.545, 0.839) * sin(dot(w, vec2<f32>(0.545, 0.839)) * 0.076 - t * 1.7) * 1.3;
-        s *= 1.0 / (1.0 + ts / 900.0);
-        let lean = 1.0 + 3.0 * (1.0 - rd.y) * (1.0 - rd.y);
-        return vec3<f32>(vec2<f32>(dot(s, params.cam_right.xz), -dot(s, params.cam_fwd.xz + params.cam_up.xz)) * 0.006 * h * lean, 0.0008 * h * lean);
+        // (Less with distance, as the ripples themselves: far along the surface they
+        // are smaller than a pixel, and bent each pixel its own way, in steps.)
+        s *= 1.0 / (1.0 + ts * ts / 250000.0);
+        // (No more at a low angle than straight up: three times as much there tore the
+        // trees on the shore into steps.)
+        let lean = 1.0;
+        let bend = vec2<f32>(dot(s, params.cam_right.xz), -dot(s, params.cam_fwd.xz + params.cam_up.xz)) * 0.0045 * h * lean;
+        // (Not onto what is in the water: where the surface meets the bed or a boulder,
+        // pieces of them were carried up into the trees behind, in steps.)
+        let to = clamp(fc + bend, vec2<f32>(0.5), vec2<f32>(f32(params.width), h) - 0.5);
+        let g2 = textureLoad(gpos, vec2<i32>(to), 0);
+        let rd2 = view_dir(to);
+        if (g2.w >= 0.0 && (rd2.y <= 1e-4 || length(g2.xyz) <= wy / rd2.y)) {
+            return vec3<f32>(0.0, 0.0, 0.0008 * h * lean);
+        }
+        return vec3<f32>(bend, 0.0008 * h * lean);
     }
     // (Little of either: at 1.3 pixels of blur from 5 m on, the whole picture was out of focus.)
     let far = clamp(dist / 1500.0, 0.0, 1.0);
