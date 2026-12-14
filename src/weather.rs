@@ -176,7 +176,7 @@ impl Weather {
         for (i, s) in w.snow.iter_mut().enumerate() {
             *s = Self::settled_snow(cold - LAPSE * BAND_CM * i as f32);
         }
-        w.ice = ((-cold - 0.5) * 0.25).clamp(0.0, 1.0);
+        w.ice = Self::settled_ice(cold);
         w.wet = if w.precip() > 0.0 { 1.0 } else { 0.0 };
         let (m, f) = w.haze_wanted(hour);
         (w.mist, w.fog) = (m, f);
@@ -295,9 +295,19 @@ impl Weather {
     }
 
     /// Set the temperature at the lake by hand: from now on the natural one, shifted by the difference.
+    /// The lake's ice follows at once, in any season, as it follows the
+    /// calendar when that is turned by hand: left to itself it takes a
+    /// minute at -8 degrees to close and more than three at -3, and one who
+    /// had just pulled the cold down in July saw open water and no ice.
     pub fn set_temp(&mut self, t: f32) {
         self.temp_offset += t - self.temp;
         self.temp = t;
+        self.ice = Self::settled_ice(t);
+    }
+
+    /// How far the lake is frozen once it has been this cold for long.
+    fn settled_ice(cold: f32) -> f32 {
+        ((-cold - 0.5) * 0.25).clamp(0.0, 1.0)
     }
 
     /// Strike now (for pictures of lightning: `--flash`).
@@ -360,7 +370,7 @@ impl Weather {
         } else if self.temp > 0.5 {
             self.ice -= (self.temp - 0.5) * 0.0045 * dt;
         }
-        self.ice += (((-(Self::mean_temp(month) + self.temp_offset) - 0.5) * 0.25).clamp(0.0, 1.0) - self.ice) * (jump.abs() * 2.5).min(1.0);
+        self.ice += (Self::settled_ice(Self::mean_temp(month) + self.temp_offset) - self.ice) * (jump.abs() * 2.5).min(1.0);
         self.ice = self.ice.clamp(0.0, 1.0);
         // The ground gets wet in rain and dries in half a minute or so, sooner in the sun.
         let rain = precip * smoothstep(-0.5, 1.5, self.temp);
@@ -545,6 +555,22 @@ mod tests {
     }
 
     /// A cold, wet spell lays snow and closes the lake; a warm one clears both. Nothing jumps on the way.
+    #[test]
+    fn the_lake_freezes_with_the_thermometer_in_any_season() {
+        for month in [0.5f32, 3.5, 6.5, 9.5] {
+            let mut w = Weather::new(month, Some(12.0), Some(0.1), None);
+            w.set_temp(-8.0);
+            assert!(w.ice == 1.0, "month {month}: at -8 the ice is {}", w.ice);
+            // And it stays, while the cold is held.
+            for _ in 0..600 {
+                w.update(0.1, month, Some(12.0), 0.5, DVec3::ZERO, 0.0);
+            }
+            assert!(w.ice == 1.0, "month {month}: a minute later the ice is {}", w.ice);
+            w.set_temp(6.0);
+            assert!(w.ice == 0.0, "month {month}: at +6 the ice is {}", w.ice);
+        }
+    }
+
     #[test]
     fn snow_and_ice_come_and_go_gradually() {
         let mut w = Weather::new(6.5, Some(12.0), Some(0.85), Some(-8.0));
