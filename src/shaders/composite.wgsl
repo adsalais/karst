@@ -1141,7 +1141,12 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Standing still, each new frame also counts for less: what differs
     // from frame to frame is then mostly the sub-pixel shift itself, and the
     // less of it gets through, the steadier fine detail is.
-    var share = select(TAA_NEW, TAA_NEW_WATER, tw > 0.0);
+    // (Far water, while one walks, takes in the new frame as the land does:
+    // with a fifth of it, its mirror image flickered more than what it
+    // mirrors. Walking sideways by the lake, 5 cm a frame, pixels of the far
+    // water jumping by more than 6 of 255 and back: 0.13 %, now 0.05 %; of
+    // the land beyond, 0.09 %.)
+    var share = mix(TAA_NEW, TAA_NEW_WATER, lively);
     if (camera_still() && lively < 1.0) {
         // Very little, and the same from the first frame: the picture one
         // stops on is the moving one, and it turns into the standing one
