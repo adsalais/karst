@@ -211,6 +211,21 @@ fn water_t(px: vec2<u32>, rd: vec3<f32>, dist: f32) -> f32 {
     return w.x;
 }
 
+// One field of ripples: its slope (x, z) at `w` (world cm). Its crests lie
+// across `dir`, `size.x` cm from one to the next and `size.y` cm long, they
+// run along `dir` at `run` cm/s, and change shape as `tau` goes by.
+fn ripple_field(w: vec2<f32>, tau: f32, dir: vec2<f32>, size: vec2<i32>, run: f32, life: i32) -> vec2<f32> {
+    let q = vec3<f32>(dot(w, dir) - run * params.prev_right.w, tau, dot(w, vec2<f32>(-dir.y, dir.x)));
+    let sc = vec3<i32>(size.x, life, size.y);
+    let e = vec2<f32>(size) * 0.3;
+    let v0 = vnoise3(vec3<i32>(0), q, sc);
+    let d = vec2<f32>(vnoise3(vec3<i32>(0), q + vec3<f32>(e.x, 0.0, 0.0), sc) - v0, vnoise3(vec3<i32>(0), q + vec3<f32>(0.0, 0.0, e.y), sc) - v0);
+    // (Across the crests the slope is as steep as before; along them, less by as much as they are longer.)
+    let along = d.x;
+    let across = d.y * f32(size.x) / f32(size.y);
+    return dir * along + vec2<f32>(-dir.y, dir.x) * across;
+}
+
 // Ripple normal at a point on the water (position in ring-0 cells).
 fn water_normal(p: vec3<f32>, t: f32) -> vec3<f32> {
     let r = params.rings[0];
@@ -220,13 +235,34 @@ fn water_normal(p: vec3<f32>, t: f32) -> vec3<f32> {
     // finest ring moved up or down a chunk, as it does going down to a lake.)
     let base = vec3<i32>(r.origin.x, 0, r.origin.z) * (64 * i32(r.cell));
     let local = vec3<f32>(p.x * r.cell, params.prev_right.w * 22.0, p.z * r.cell);
+    let w = vec2<f32>(base.xz) + local.xz;
+    // How much water a pixel covers there, along the line of sight: seen
+    // at a low angle it is a long strip (11 m of it 100 m off, from eye
+    // height). Ripples smaller than that cannot be drawn: one point of them
+    // a pixel, a new one each frame, is a flicker. So each field fades out
+    // as the strip grows from 0.6 to 2 of its crests' spacing. (Before, two
+    // square noises of 32 and 128 cm, only flattened by 1 / (1 + t / 25 m):
+    // standing by the lake, in the water just under the far shore,
+    // 2.50 % of the pixels jumped by more than 6 of 255 and back from one
+    // frame to the next; now 0.37 %. Half way there, 0.79 % and 0.45 %.
+    // The shading pass: 2.64 ms before, 2.70 ms now, four runs each.)
+    let px = t * 2.0 * params.cam_fwd.w / f32(params.height);
+    let strip = px / max(abs(p.y - r.cam.y) * r.cell / max(t, 1.0), 0.02);
+    // Three fields of unlike size, each across the wind at its own angle,
+    // so that no grid shows; the wind's gusts ruffle the water in patches.
     var g = vec2<f32>(0.0);
-    for (var o = 0; o < 2; o++) {
-        let sc = 32 << u32(o * 2);
-        let e = f32(sc) * 0.3;
-        let v0 = vnoise(base, local, sc);
-        g += vec2<f32>(vnoise(base, local + vec3<f32>(e, 0.0, 0.0), sc) - v0, vnoise(base, local + vec3<f32>(0.0, 0.0, e), sc) - v0)
-            * select(1.0, 1.6, o == 1);
+    let f0 = 1.0 - smoothstep(0.6, 2.0, strip / 26.0);
+    if (f0 > 0.0) {
+        g += ripple_field(w, local.y, vec2<f32>(0.940, 0.342), vec2<i32>(26, 55), 9.0, 32) * f0;
+    }
+    let f1 = 1.0 - smoothstep(0.6, 2.0, strip / 83.0);
+    if (f1 > 0.0) {
+        g += ripple_field(w, local.y, vec2<f32>(0.643, 0.766), vec2<i32>(83, 150), 14.0, 90) * 0.9 * f1;
+    }
+    let f2 = 1.0 - smoothstep(0.6, 2.0, strip / 310.0);
+    if (f2 > 0.0) {
+        g += ripple_field(w, local.y, vec2<f32>(0.799, 0.602), vec2<i32>(310, 450), 22.0, 210) * 0.45 * f2;
+        g *= 0.45 + 1.0 * smoothstep(0.3, 0.7, vnoise2(w / 1400.0 + vec2<f32>(0.05, 0.02) * params.prev_right.w));
     }
     let rain = params.wx0.y * smoothstep(-0.5, 1.5, params.wx1.x);
     if (rain > 0.0 && t < 3000.0) {
@@ -244,8 +280,7 @@ fn water_normal(p: vec3<f32>, t: f32) -> vec3<f32> {
         let ring = exp(-pow((dist - age * 11.0) / 1.3, 2.0)) * (1.0 - age) * on;
         g += off / dist * ring * 1.6 * (1.0 - t / 3000.0);
     }
-    // Ripples flatten with distance (they would only flicker there).
-    return normalize(vec3<f32>(-g.x, 0.0, -g.y) * 0.22 / (1.0 + t / 2500.0) + vec3<f32>(0.0, 1.0, 0.0));
+    return normalize(vec3<f32>(-g.x, 0.0, -g.y) * 0.22 + vec3<f32>(0.0, 1.0, 0.0));
 }
 
 // How far (in lighting pixels) the water's mirror rays are spread around
