@@ -5,8 +5,7 @@
 // flicker less: at 0.1 twice as many pixels flipped back and forth as at
 // 0.06, measured turning slowly with `--turn`), higher is crisper in motion.
 const TAA_NEW: f32 = 0.075;
-const TAA_NEW_STILL: f32 = 0.025;  // the same for solid things just after the camera stops (then less and less: see `taa`)
-const TAA_NEW_FLOOR: f32 = 0.006;  // ...but never less than this, so that slow changes (the hour, the season) still arrive
+const TAA_NEW_STILL: f32 = 0.002;  // the same for solid things while the camera stands (see `taa`)
 const TAA_NEW_WATER: f32 = 0.2;
 // A river's ripples and foam are carried along by its flow for this many
 // seconds at a time (see the two copies in the water's shading).
@@ -1134,15 +1133,22 @@ fn taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     // less of it gets through, the steadier fine detail is.
     var share = select(TAA_NEW, TAA_NEW_WATER, tw > 0.0);
     if (camera_still() && tw <= 0.0) {
-        // And the longer it stands, the less: the picture becomes the plain
-        // average of all the frames since it stopped (1/2, 1/3, 1/4 ...).
-        // A fixed share never settles on a leaf against the sky: one frame
-        // that catches the sky lifts the pixel, the next ones let it sink,
-        // and it wanders for ever by a fifth of its brightness. (History is
-        // 32 frames long at the moment the camera stops, and grows by one a
-        // frame: see `history_cap` in main.rs. After a change of light it is
-        // short again, and so is the memory here.)
-        share = clamp(1.0 / (max(params.cam_delta.w - 32.0, 0.0) + 2.0), TAA_NEW_FLOOR, TAA_NEW_STILL);
+        // Very little, and the same from the first frame: the picture one
+        // stops on is the moving one, and it turns into the standing one
+        // (sharper, each pixel the average of many frames) too slowly to be
+        // seen doing it. The share used to start at 0.025 and come down to
+        // 0.006 as 1/2, 1/3, 1/4 ... of the frames stood: the flicker went at
+        // once, but the picture sharpened in the first half second, which
+        // showed at every stop. Measured after a run, time held, fine detail
+        // (4 px blocks against their 5 x 5 surroundings, of 255) 2.65 while
+        // moving: 60 frames after the stop 3.08 before, 2.68 now; 300 frames
+        // after, 3.23 and 2.87. Blocks changing by more than 4 from one frame
+        // to the next, 20 to 40 frames after the stop: none, before and now.
+        // (At 0.006 from the first frame: 2.77 and 3.14.) What changes while
+        // one stands (the hour, a leaf the wind moved) still arrives, three
+        // times slower than at 0.006; the range above is what clears stale
+        // colour.
+        share = TAA_NEW_STILL;
     }
     if (camera_still() && g1.w <= 0.0 && tw <= 0.0
         && geo_pos(min(gid.xy + vec2<u32>(2u, 0u), vec2<u32>(params.width - 1u, params.height - 1u))).w <= 0.0
